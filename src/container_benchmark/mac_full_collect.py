@@ -1,4 +1,4 @@
-"""Collect public Mac full evidence from actual, independent owners only.
+"""Collect public compound evidence from actual, independent owners only.
 
 This module performs no I/O. Preparation describes intent; absent runtime
 observations remain None, and neither process exit nor a status label grants a
@@ -17,6 +17,7 @@ from .mac_full_plan import (
     COMPARISON_CONTEXT_FIELDS,
     DRAIN_SECONDS,
     HTTP_FAMILIES,
+    LINUX_PACKET_PATH,
     PACKET_PATH,
     UDP_PAYLOAD_BYTES,
     WORKLOAD_VERSION,
@@ -87,6 +88,58 @@ def native_tun_verified(tun, extension_pid):
             all(_count(value) and value > 0 for value in counts),
         ]
     )
+
+
+def _linux_tun_verified(tun, execution, pid):
+    if not tun:
+        return None
+    flags = _mapping(tun.get("fd_before")).get("iff_flags_actual")
+    counters = _mapping(tun.get("packet_deltas"))
+    borrowed = _mapping(execution.get("borrowedTunFD"))
+    fd = borrowed.get("fd")
+    return _all(
+        [
+            _eq(tun.get("kind"), LINUX_PACKET_PATH),
+            _flag(execution.get("borrowedTunFDVerified")),
+            _flag(borrowed.get("verified")),
+            _eq(borrowed.get("pid"), pid),
+            _count(fd) and fd > 2 if fd is not None else None,
+            _flag(tun.get("host_tun_preserved")),
+            _flag(tun.get("routes_preserved")),
+            _flag(tun.get("traffic_seen")),
+            # IFF_TUN | IFF_NO_PI with neither TAP nor a multi-queue fd.
+            flags & 0x110F == 0x1001 if _count(flags) else None,
+            *[
+                _count(counters[key]) and counters[key] > 0 if key in counters else None
+                for key in ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes")
+            ],
+        ]
+    )
+
+
+def _linux_memory(process):
+    hwm = process.get("proc_vm_hwm_peak_bytes")
+    sampled = process.get("sampled_current_max_bytes")
+    peak_kind, peak = (
+        ("kernel_lifetime", hwm)
+        if _count(hwm) and hwm > 0
+        else ("sampled_max", sampled)
+    )
+    available = process.get("memory_available") is True and _count(peak) and peak > 0
+    return {
+        "available": available,
+        "metric": "rss",
+        "unit": "bytes",
+        "peakKind": peak_kind if available else None,
+        "peakBytes": peak if available else None,
+        "currentBytes": _mapping(process.get("last_sample")).get("rss")
+        if available
+        else None,
+        "scope": "linux-core-process",
+        "pid": process.get("pid"),
+        "rssSampledMaxBytes": sampled,
+        "observationWindow": process.get("observation_window"),
+    }
 
 
 def _http_admission(row):
@@ -389,6 +442,11 @@ def semantic_inputs(planmanifest, prepared, build_record):
         "profileSHA256": digest(planmanifest["profile"]),
         "processing": deepcopy(planmanifest["processing"]),
         "processingMode": planmanifest["processingMode"],
+        **(
+            {"httpPluginSHA256": prepared["httpPluginSHA256"]}
+            if prepared.get("httpPluginSHA256") is not None
+            else {}
+        ),
         "workload": deepcopy(planmanifest["workload"]),
         "geoData": _public(prepared.get("geoData")),
         "ports": deepcopy(prepared.get("ports")),
@@ -413,7 +471,7 @@ def bind_window(planmanifest, prepared, build_record, core_binary_sha256, run_re
     """Return a fresh bound public manifest, preserving exact per-run hashes."""
     validate_manifest(planmanifest)
     if not is_sha256(core_binary_sha256):
-        raise ValueError("actual Network Extension Core SHA256 is required")
+        raise ValueError("actual client Core SHA256 is required")
     prepared, run_record = _mapping(prepared), _mapping(run_record)
     build = _mapping(build_record.get("record", build_record))
     semantic = semantic_inputs(planmanifest, prepared, build_record)
@@ -431,16 +489,22 @@ def bind_window(planmanifest, prepared, build_record, core_binary_sha256, run_re
     result["identity"] = identity
     environment = _mapping(run_record.get("environment"))
     supplied = _mapping(run_record.get("comparisonContext"))
-    driver = _mapping(run_record.get("driver"))
+    driver = _mapping(
+        run_record.get(
+            "linuxGuest"
+            if planmanifest["packetPath"] == LINUX_PACKET_PATH
+            else "driver"
+        )
+    )
     tun = _mapping(driver.get("tun"))
     target = build.get("target")
     architecture = environment.get("architecture")
     if architecture is None and isinstance(target, str):
         architecture = (
             "arm64"
-            if target.startswith("aarch64-apple-")
+            if target.startswith(("aarch64-apple-", "aarch64-unknown-linux-"))
             else "x86_64"
-            if target.startswith("x86_64-apple-")
+            if target.startswith(("x86_64-apple-", "x86_64-unknown-linux-"))
             else None
         )
     peer = _mapping(run_record.get("peer"))
@@ -500,6 +564,7 @@ def bind_window(planmanifest, prepared, build_record, core_binary_sha256, run_re
     result["bindingStatus"] = (
         "COMPLETE"
         if all(is_sha256(identity.get(key)) for key in BUILD_IDENTITY_FIELDS)
+        and context["tunKind"] == planmanifest["packetPath"]
         and valid_comparison_context(context)
         else "INCOMPLETE"
     )
@@ -1072,8 +1137,15 @@ def collect(public_manifest, driver_manifest, run_record):
     validate_manifest(public_manifest)
     driver_manifest, run_record = _mapping(driver_manifest), _mapping(run_record)
     prepared = _mapping(run_record.get("preparation"))
-    driver = _mapping(run_record.get("driver"))
-    client = _mapping(driver.get("client"))
+    linux = public_manifest["packetPath"] == LINUX_PACKET_PATH
+    if linux:
+        from .mac_full_linux_reference import _routing_checks
+
+        driver = _mapping(run_record.get("linuxGuest"))
+        client = _mapping(driver.get("driver"))
+    else:
+        driver = _mapping(run_record.get("driver"))
+        client = _mapping(driver.get("client"))
     native = _mapping(client.get("evidence"))
     evidence = {
         key: _public(deepcopy(native.get(key, {})))
@@ -1336,7 +1408,7 @@ def collect(public_manifest, driver_manifest, run_record):
             _flag(relay.get("healthy")) if relay else True,
         ]
     )
-    routing = _mapping(run_record.get("routing"))
+    routing = _mapping(driver.get("routing") if linux else run_record.get("routing"))
     targets = _rows(driver_manifest.get("targets"))
     witnessed = set()
     udp_definitions = {
@@ -1453,6 +1525,26 @@ def collect(public_manifest, driver_manifest, run_record):
         "activeStartUnixNS": active_start,
         "uncertaintyNS": uncertainty,
     }
+    if linux and routing:
+        checks = _routing_checks(driver, driver_manifest)
+        evidence["cnRouting"]["bothBranchWitnesses"] = checks["actualCNAndOtherRouting"]
+        evidence["cnRouting"]["actualRouting"] = _all(checks.values())
+        evidence["cnRouting"]["witnessedTargets"] = routing.get("actualWitnesses")
+        evidence["controller"].update(
+            idleThroughoutActive=checks["controllerIdleBeforeActive"],
+            requiredWitnesses=routing.get("requiredWitnesses"),
+            actualWitnesses=routing.get("actualWitnesses"),
+            activeStartUnixNS=client.get("activeStartUnixNS"),
+            uncertaintyNS=client.get("activeStartUncertaintyNS"),
+            lastQueryFinishedUnixNS=max(
+                (
+                    value
+                    for query in _rows(routing.get("queries"))
+                    if _count(value := _mapping(query).get("finishedUnixNS"))
+                ),
+                default=None,
+            ),
+        )
     peer = _mapping(run_record.get("peer"))
     snapshots = _mapping(peer.get("snapshots"))
     direct = public_manifest["profileID"] == "direct"
@@ -1654,6 +1746,72 @@ def collect(public_manifest, driver_manifest, run_record):
             ]
         ),
     }
+    if linux:
+        process = _mapping(driver.get("memory"))
+        evidence["memory"] = _linux_memory(process)
+        cleanup = _mapping(driver.get("cleanup"))
+        dns_origin = _mapping(run_record.get("linuxDNSOrigin"))
+        normal_stop = _all(
+            [
+                _flag(process.get("sigint_requested")),
+                process.get("exited_before_close", False) is False,
+                _flag(cleanup.get("coreSIGINT")),
+            ]
+        )
+        evidence["lifecycle"] = {
+            "available": bool(driver),
+            "normalStop": normal_stop,
+            "coreExited": _all(
+                [_eq(process.get("exit_code"), 0), _flag(cleanup.get("coreExit0"))]
+            ),
+            "observerJoined": _flag(process.get("cleanup")),
+            "allOwnersJoined": _all(
+                [
+                    _flag(run_record.get("linuxGuestJoined")),
+                    _flag(process.get("cleanup")),
+                    *[
+                        _flag(cleanup.get(key))
+                        for key in (
+                            "coreJoined",
+                            "coreGroupEmpty",
+                            "clientJoined",
+                            "clientGroupEmpty",
+                            "nativeIOJoined",
+                            "nativePreparationCleaned",
+                            "realTunCleaned",
+                        )
+                    ],
+                    _flag(tun.get("cleanup")),
+                    _flag(_mapping(client.get("owners")).get("joined")),
+                    connection_drivers,
+                    _flag(routing.get("joined")),
+                    _flag(dns_origin.get("stoppedByOwner")),
+                    _flag(dns_origin.get("normalExit")),
+                    origin_joins,
+                    peer_joined,
+                ]
+            ),
+            "noForcedKill": _all(
+                [
+                    _eq(process.get("forced_signals"), []),
+                    *[
+                        _flag(cleanup.get(key))
+                        for key in (
+                            "noForcedSignals",
+                            "noForcedCoreGroupCleanup",
+                            "noForcedClientGroupCleanup",
+                        )
+                    ],
+                ]
+            ),
+            "noAbnormalExit": _all(
+                [
+                    _eq(process.get("status"), "PASS"),
+                    _flag(cleanup.get("coreExit0")),
+                    _flag(cleanup.get("clientExit0")),
+                ]
+            ),
+        }
     if public_manifest["coverage"]["visionUpstreamTLS13Required"]:
         https_remote = [
             row
@@ -1691,7 +1849,12 @@ def collect(public_manifest, driver_manifest, run_record):
     build = _mapping(run_record.get("build"))
     build_eligibility = _build_eligibility(build)
     observed_identity = _mapping(run_record.get("identityVerification"))
-    native_tun = native_tun_verified(tun, extension.get("pid"))
+    execution = _mapping(driver.get("execution"))
+    native_tun = (
+        _linux_tun_verified(tun, execution, process.get("pid"))
+        if linux
+        else native_tun_verified(tun, extension.get("pid"))
+    )
     evidence["identity"] = {
         "available": bool(build),
         **deepcopy(public_manifest.get("identity", {})),
@@ -1714,6 +1877,75 @@ def collect(public_manifest, driver_manifest, run_record):
         "productionBuild": build_eligibility["productionBuild"],
         "buildEligibility": build_eligibility,
     }
+    if linux:
+        wrapper = _mapping(driver.get("workload"))
+        process_identity = _mapping(process.get("identity"))
+        frozen = _mapping(public_manifest.get("identity"))
+        generator_sha = run_record.get("linuxGeneratorSHA256")
+        pid = process.get("pid")
+        start = process_identity.get("start")
+        image = process_identity.get("executable_device_inode")
+        core_owner = _mapping(execution.get("coreProcess"))
+        generator_owner = _mapping(execution.get("driverProcess"))
+        generator_pid = generator_owner.get("pid")
+        generator_image = generator_owner.get("executableDeviceInode")
+        evidence["identity"].update(
+            platform="Linux"
+            if execution.get("packetPath") == LINUX_PACKET_PATH
+            else None,
+            packetPath=LINUX_PACKET_PATH if native_tun is True else None,
+            corePID=pid,
+            windowID=public_manifest["windowID"]
+            if isinstance(driver_manifest.get("runID"), str)
+            and driver.get("runID") == driver_manifest["runID"]
+            and isinstance(driver_manifest.get("windowID"), str)
+            and driver.get("windowID")
+            == client.get("windowID")
+            == driver_manifest["windowID"]
+            else None,
+            freshLinuxProcess=_all(
+                [
+                    _flag(execution.get("ready")),
+                    _count(pid) and pid > 0,
+                    _count(start) and start > 0,
+                    isinstance(image, str)
+                    and re.fullmatch(r"\d+:\d+", image) is not None,
+                    _eq(core_owner.get("pid"), pid),
+                    _eq(core_owner.get("executableDeviceInode"), image),
+                    _count(process.get("samples")) and process["samples"] > 0,
+                ]
+            ),
+            nativeExecutionVerified=_all(
+                [
+                    _eq(execution.get("client"), "vole"),
+                    _flag(execution.get("inputsVerified")),
+                    _eq(wrapper.get("executionDriver"), "linux-vole"),
+                    _eq(wrapper.get("client"), "vole"),
+                    _eq(wrapper.get("packetPath"), LINUX_PACKET_PATH),
+                    _eq(
+                        wrapper.get("processingMode"), public_manifest["processingMode"]
+                    ),
+                    _eq(
+                        client.get("processingMode"), public_manifest["processingMode"]
+                    ),
+                    _eq(client.get("status"), "MEASURED"),
+                    "referenceClient" in client and client["referenceClient"] is None,
+                    "referenceMeasurementPolicy" not in client,
+                    "referenceMeasurementPolicy" not in wrapper,
+                    _eq(wrapper.get("driver"), client),
+                    _count(generator_pid) and generator_pid > 0,
+                    _eq(_mapping(driver.get("client")).get("pid"), generator_pid),
+                    isinstance(generator_image, str)
+                    and re.fullmatch(r"\d+:\d+", generator_image) is not None,
+                    _eq(execution.get("coreSHA256"), frozen["coreBinarySHA256"])
+                    if is_sha256(frozen.get("coreBinarySHA256"))
+                    else None,
+                    _eq(execution.get("driverSHA256"), generator_sha)
+                    if is_sha256(generator_sha)
+                    else None,
+                ]
+            ),
+        )
     if (
         build.get("verified") is not True
         or _mapping(run_record.get("inputVerification")).get("after") is not True
@@ -1729,6 +1961,16 @@ def collect(public_manifest, driver_manifest, run_record):
         ),
         "separateScopes": True,
     }
+    if linux:
+        evidence["cpuReference"] = {
+            "linuxCore": {
+                "userCPUSeconds": process.get("user_seconds"),
+                "systemCPUSeconds": process.get("system_seconds"),
+                "source": "owned-child-wait4",
+                "referenceOnly": True,
+            },
+            "separateScopes": True,
+        }
     evidence["audit"] = {
         "schemaVersion": 1,
         "driverWindowID": driver_manifest.get("windowID"),

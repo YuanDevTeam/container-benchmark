@@ -8,6 +8,7 @@ publish = false
 
 [features]
 linux-reference = []
+linux-vole = []
 
 [dependencies]
 bytes = "=1.12.2"

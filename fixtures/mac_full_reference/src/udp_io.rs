@@ -392,11 +392,11 @@ pub(crate) struct Owner {
     interface_scoped: bool,
 }
 impl Owner {
-    #[cfg(feature = "linux-reference")]
+    #[cfg(any(feature = "linux-reference", target_os = "linux"))]
     pub(crate) async fn bind(client: Ipv4Addr, ports: &[u16]) -> io::Result<(UdpIo, Self)> {
         Self::bind_for_measurement(client, ports, false).await
     }
-    #[cfg(feature = "linux-reference")]
+    #[cfg(any(feature = "linux-reference", target_os = "linux"))]
     pub(crate) async fn bind_for_measurement(
         client: Ipv4Addr,
         ports: &[u16],

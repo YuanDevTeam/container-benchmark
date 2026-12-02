@@ -17,6 +17,12 @@ SCHEMA_VERSION = 1
 WORKLOAD_VERSION = "mac-compound-http-https-udp-1000-mitm-js-ne-v1"
 PACKET_PATH = "macos-ne-utun"
 ACCEPTANCE_SCOPE = "macOS Network Extension with real utun"
+LINUX_PACKET_PATH = "linux-real-tun"
+LINUX_ACCEPTANCE_SCOPE = "linux-real-tun-mitm-js-v1"
+ACCEPTANCE_SCOPES = {
+    PACKET_PATH: ACCEPTANCE_SCOPE,
+    LINUX_PACKET_PATH: LINUX_ACCEPTANCE_SCOPE,
+}
 PROCESSING_MODES = ("js", "mixed")
 ACTUAL_SEND_ACCOUNTING = "actual-sent-v2"
 HTTP_FAMILIES = ("http-plain", "https-h1", "https-h2")
@@ -151,12 +157,16 @@ def workload(udp_capable: bool, udp_destinations: int = 64) -> dict:
     }
 
 
-def manifest_for_profile(profile, processing_mode: str, *, group_id=1) -> dict:
+def manifest_for_profile(
+    profile, processing_mode: str, *, group_id=1, packet_path=PACKET_PATH
+) -> dict:
     from .pressure_planning import protocol_family
 
     identifier = window_id(profile.name, processing_mode)
     if type(group_id) is not int or group_id < 1:
         raise ValueError("group ID must be positive")
+    if packet_path not in ACCEPTANCE_SCOPES:
+        raise ValueError("full workload requires a supported real TUN path")
     case = deepcopy(profile.case or {})
     udp_capable = "udp" in profile.modes
     vision = case.get("vision") is True
@@ -170,8 +180,8 @@ def manifest_for_profile(profile, processing_mode: str, *, group_id=1) -> dict:
         "processingMode": processing_mode,
         "groupID": group_id,
         "executionRound": (group_id - 1) // GROUPS_PER_ROUND + 1,
-        "packetPath": PACKET_PATH,
-        "acceptanceScope": ACCEPTANCE_SCOPE,
+        "packetPath": packet_path,
+        "acceptanceScope": ACCEPTANCE_SCOPES[packet_path],
         "processing": {
             "mitm": True,
             "js": True,
@@ -191,8 +201,12 @@ def manifest_for_profile(profile, processing_mode: str, *, group_id=1) -> dict:
         "coverage": {
             "visionUpstreamTLS13Required": vision,
             "visionDirectModeInferred": False,
-            "nativeMPTCP": "DARWIN_FALLBACK_REQUIRES_WITNESS",
-            "nativeTCPBrutal": "UNAVAILABLE_ON_DARWIN",
+            "nativeMPTCP": "DARWIN_FALLBACK_REQUIRES_WITNESS"
+            if packet_path == PACKET_PATH
+            else "LINUX_NEGOTIATION_REQUIRES_WITNESS",
+            "nativeTCPBrutal": "UNAVAILABLE_ON_DARWIN"
+            if packet_path == PACKET_PATH
+            else "LINUX_SOCKET_REQUIRES_WITNESS",
             "remoteMPTCPOrBrutal": "SCENARIO_SPECIFIC_EVIDENCE_REQUIRED",
             "hysteriaQUICBrutal": "RETAIN_PROFILE_BEHAVIOR",
             "hop": "ACTUAL_CANDIDATE_AND_TRAFFIC_EVIDENCE_REQUIRED",
@@ -201,7 +215,11 @@ def manifest_for_profile(profile, processing_mode: str, *, group_id=1) -> dict:
             "senderAccounting": ACTUAL_SEND_ACCOUNTING,
             "minimumEffectiveMbps": 800,
             "maximumWeightedUDPLoss": 0.01,
-            "networkExtensionPhysFootprintMaximumBytes": MEMORY_LIMIT_BYTES,
+            **(
+                {"networkExtensionPhysFootprintMaximumBytes": MEMORY_LIMIT_BYTES}
+                if packet_path == PACKET_PATH
+                else {}
+            ),
             "maximumCandidatePorts": 50,
             "maximumProductionCandidatesPerWindow": 20,
         },
@@ -210,7 +228,7 @@ def manifest_for_profile(profile, processing_mode: str, *, group_id=1) -> dict:
     }
 
 
-def build_plan(profiles=None) -> dict:
+def build_plan(profiles=None, *, packet_path=PACKET_PATH) -> dict:
     """Expand the current shared catalogue; importing this module does no work."""
     from .pressure_catalog import catalogue
     from .pressure_planning import profile_batches, protocol_family
@@ -224,7 +242,9 @@ def build_plan(profiles=None) -> dict:
         profile_batches(selected, isolated_at_end=False), 1
     ):
         group_windows = [
-            manifest_for_profile(profile, mode, group_id=group_id)
+            manifest_for_profile(
+                profile, mode, group_id=group_id, packet_path=packet_path
+            )
             for profile in profiles_in_group
             for mode in PROCESSING_MODES
         ]
@@ -281,8 +301,13 @@ def bind_manifest(manifest: dict, *, identity: dict, comparison_context: dict) -
         raise ValueError(
             "four exact frozen source/build/benchmark/input hashes required"
         )
-    if not valid_comparison_context(comparison_context):
-        raise ValueError("complete macOS Network Extension comparison context required")
+    if (
+        not valid_comparison_context(comparison_context)
+        or comparison_context["tunKind"] != manifest["packetPath"]
+    ):
+        raise ValueError(
+            "complete comparison context for the declared real TUN required"
+        )
     result = deepcopy(manifest)
     result["identity"] = deepcopy(identity)
     result["comparisonContext"] = deepcopy(comparison_context)
@@ -297,7 +322,11 @@ def valid_comparison_context(context: object) -> bool:
         return False
     if context["architecture"] not in ("arm64", "x86_64"):
         return False
-    if context["addressFamily"] != 4 or context["tunKind"] != PACKET_PATH:
+    if (
+        context["addressFamily"] != 4
+        or not isinstance(context["tunKind"], str)
+        or context["tunKind"] not in ACCEPTANCE_SCOPES
+    ):
         return False
     return all(context[field] != "" for field in COMPARISON_CONTEXT_FIELDS)
 
@@ -320,11 +349,13 @@ def validate_manifest(manifest: dict) -> None:
     )
     if manifest.get("workload") != expected:
         raise ValueError("workload differs from the exact versioned family quotas")
+    packet_path = manifest.get("packetPath")
     if (
-        manifest.get("packetPath") != PACKET_PATH
-        or manifest.get("acceptanceScope") != ACCEPTANCE_SCOPE
+        not isinstance(packet_path, str)
+        or packet_path not in ACCEPTANCE_SCOPES
+        or (manifest.get("acceptanceScope") != ACCEPTANCE_SCOPES[packet_path])
     ):
-        raise ValueError("Mac full workload requires a real Network Extension utun")
+        raise ValueError("full workload requires its declared real TUN path")
     mode = manifest["processingMode"]
     if manifest.get("processing") != {
         "mitm": True,

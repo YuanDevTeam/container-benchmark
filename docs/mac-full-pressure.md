@@ -1,6 +1,10 @@
-# Mac 全负载压力
+# MITM＋JS 综合压测
 
 macOS 综合压力使用独立的包隧道 Network Extension（NE）进程和真实 utun。原站、DNS 后端与协议服务端运行在自有 Linux VM。P0 使用常规 Packet Tunnel App Extension，沿用 VoleVPN macOS 的 Bundle ID 和自动签名。 [测试宿主](../fixtures/macos_ne/README.md) · [VM 服务端](server-vm.md)
+
+Linux 入口 `python -m container_benchmark.linux_compound` 共用负载、插件 YAML、原站和业务验收。它使用正常 Release Vole CLI，在自有来宾内借用网络命名空间中的真实 TUN fd。`--list` 离线列出共用目录。`--build all --source vole=PATH --root PATH --image REF` 生成 Core、发生器和原站的构建记录，也可按组件单独构建。正式运行提供 `--core-build`、`--driver-build`、`--origin-build`、`--assets` 和 `--revision`。Core、发生器、原站和 GeoData 在两窗间冻结。默认运行 DIRECT 的 `js` 和 `mixed`，也可通过 `--mode` 单独选择。
+
+Linux 核验运行中 Core 和发生器的实际可执行文件、PID 和真实 TUN 流量。Core 的 DIRECT DNS 上游指向本窗的 CN Linux 原站，由原站按来宾来源、查询序号和回包计数独立封账。峰值 RSS 随结论记录。正式结论写入 `conclusions/<运行目录名>/`，通过窗清理运行中间文件。Linux 原始传输压力和 Mihomo 容量参考保持各自入口和指标。
 
 ## 负载与指标
 

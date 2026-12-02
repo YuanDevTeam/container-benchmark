@@ -1,8 +1,8 @@
-"""Independent, evidence-driven gates for the versioned Mac full workload.
+"""Independent, evidence-driven gates for the versioned compound workload.
 
 No collector or launcher is imported here. Missing counters and native receipts
 remain UNKNOWN; a successful preparation or a caller's status string is not a
-measurement. Linux thresholds and previous Mac workload policies are untouched.
+measurement. Legacy Linux transport and Mac workload policies remain separate.
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ from .mac_full_plan import (
     ACTIVE_SECONDS,
     BUILD_IDENTITY_FIELDS,
     HTTP_FAMILIES,
+    LINUX_PACKET_PATH,
     MEMORY_LIMIT_BYTES,
-    PACKET_PATH,
     UDP_PAYLOAD_BYTES,
     WORKLOAD_VERSION,
     digest,
@@ -27,6 +27,7 @@ from .mac_full_plan import (
     validate_manifest,
 )
 from .mac_memory import MEMORY_COVERAGE, PROCESS_SCOPE
+from .memory_policy import assess_memory
 
 LINUX_REFERENCE_TYPE = "linux-real-tun-protocol-path-v1"
 RAW_DELIVERY_POLICY = "mihomo-raw-delivery-v1"
@@ -429,7 +430,8 @@ def assess_protocol_reference(manifest: dict, reference: dict | None) -> dict:
         == ACTUAL_IO_QUALIFICATION,
         "profileAndMode": row.get("windowID") == manifest["windowID"],
         "workloadVersion": row.get("workloadVersion") == WORKLOAD_VERSION,
-        "contextComplete": valid_comparison_context(context),
+        "contextComplete": valid_comparison_context(context)
+        and context["tunKind"] == manifest["packetPath"],
         "contextMatches": shared_context_matches,
         "platformDifferencesDisclosed": sides_disclosed,
         "linuxTunKind": isinstance(reference_context, dict)
@@ -683,33 +685,40 @@ def assess_window(
     gates["ports"] = _ports(manifest, evidence)
     identity = evidence.get("identity", {})
     production_build = _flag(identity, "productionBuild")
-    gates["memory"] = _memory(
-        evidence,
-        input_qualified=gates["input"]["status"] == "PASS" and production_build is True,
+    linux = manifest["packetPath"] == LINUX_PACKET_PATH
+    input_qualified = gates["input"]["status"] == "PASS" and production_build is True
+    gates["memory"] = (
+        assess_memory("linux", evidence.get("memory"), qualified=input_qualified)
+        if linux
+        else _memory(evidence, input_qualified=input_qualified)
     )
     frozen = manifest.get("identity", {})
+    context = manifest.get("comparisonContext")
     checks = {
         "available": True if identity.get("available") is True else None,
-        "platform": identity.get("platform") == "Darwin"
+        "platform": identity.get("platform") == ("Linux" if linux else "Darwin")
         if "platform" in identity
         else None,
-        "packetPath": identity.get("packetPath") == PACKET_PATH
+        "packetPath": identity.get("packetPath") == manifest["packetPath"]
         if "packetPath" in identity
         else None,
         "nativeTunVerified": _flag(identity, "nativeTunVerified"),
         "windowID": identity.get("windowID") == manifest["windowID"]
         if "windowID" in identity
         else None,
-        "contextFrozen": True
-        if valid_comparison_context(manifest.get("comparisonContext"))
+        "contextFrozen": context["tunKind"] == manifest["packetPath"]
+        if valid_comparison_context(context)
         else None,
-        "contextMatches": identity.get("comparisonContext")
-        == manifest["comparisonContext"]
+        "contextMatches": identity.get("comparisonContext") == context
         if "comparisonContext" in identity
         else None,
-        "freshExtension": _flag(identity, "freshExtension"),
         "productionBuild": production_build,
     }
+    if linux:
+        checks["freshLinuxProcess"] = _flag(identity, "freshLinuxProcess")
+        checks["nativeExecutionVerified"] = _flag(identity, "nativeExecutionVerified")
+    else:
+        checks["freshExtension"] = _flag(identity, "freshExtension")
     for field in BUILD_IDENTITY_FIELDS:
         checks[field] = (
             identity[field] == frozen[field]
@@ -721,7 +730,7 @@ def assess_window(
         evidence.get("lifecycle"),
         (
             "normalStop",
-            "coreDestroyed",
+            "coreExited" if linux else "coreDestroyed",
             "allOwnersJoined",
             "noForcedKill",
             "noAbnormalExit",

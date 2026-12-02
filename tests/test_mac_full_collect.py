@@ -12,6 +12,7 @@ from container_benchmark.mac_full_collect import (
 )
 from container_benchmark.mac_full_inputs import full_flows
 from container_benchmark.mac_full_plan import (
+    LINUX_PACKET_PATH,
     MEMORY_LIMIT_BYTES,
     PACKET_PATH,
     manifest_for_profile,
@@ -625,6 +626,73 @@ class MacFullCollectTests(unittest.TestCase):
         self.assertFalse(invalid["memory"]["available"])
         self.assertNotIn("peakBytes", invalid["memory"])
         self.assertFalse(invalid["identity"]["nativeTunVerified"])
+
+    def test_linux_receipts_require_borrowed_tun_and_strict_vole_execution(self):
+        _, manifest, record, _ = fixture()
+        profile = Profile("direct", "direct", modes=("tcp",))
+        public = manifest_for_profile(profile, "js", packet_path=LINUX_PACKET_PATH)
+        core_sha, generator_sha = "1" * 64, "2" * 64
+        public["identity"] = {"coreBinarySHA256": core_sha}
+        client = record["driver"].pop("client")
+        client.update(processingMode="js", referenceClient=None, status="MEASURED")
+        wrapper = {
+            "executionDriver": "linux-vole",
+            "client": "vole",
+            "packetPath": LINUX_PACKET_PATH,
+            "processingMode": "js",
+            "driver": deepcopy(client),
+        }
+        guest = {
+            "driver": client,
+            "workload": wrapper,
+            "client": {"pid": 4321},
+            "execution": {
+                "client": "vole",
+                "packetPath": LINUX_PACKET_PATH,
+                "coreSHA256": core_sha,
+                "driverSHA256": generator_sha,
+                "inputsVerified": True,
+                "ready": True,
+                "borrowedTunFDVerified": True,
+                "borrowedTunFD": {"fd": 3, "pid": 4242, "verified": True},
+                "coreProcess": {"pid": 4242, "executableDeviceInode": "7:12"},
+                "driverProcess": {"pid": 4321, "executableDeviceInode": "7:13"},
+            },
+            "tun": {
+                "kind": LINUX_PACKET_PATH,
+                "fd_before": {"iff_flags_actual": 0x1001},
+                "packet_deltas": dict.fromkeys(
+                    ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes"), 1
+                ),
+                "host_tun_preserved": True,
+                "routes_preserved": True,
+                "traffic_seen": True,
+            },
+            "memory": {
+                "pid": 4242,
+                "identity": {"start": 312, "executable_device_inode": "7:12"},
+                "samples": 80,
+                "memory_available": True,
+                "proc_vm_hwm_peak_bytes": 100 * 1024**2,
+                "sampled_current_max_bytes": 90 * 1024**2,
+            },
+        }
+        record.update(linuxGuest=guest, linuxGeneratorSHA256=generator_sha)
+        evidence = collect(public, manifest, record)
+        self.assertEqual(evidence["identity"]["packetPath"], LINUX_PACKET_PATH)
+        self.assertTrue(evidence["identity"]["nativeTunVerified"])
+        self.assertTrue(evidence["identity"]["nativeExecutionVerified"])
+        self.assertTrue(evidence["identity"]["freshLinuxProcess"])
+        self.assertEqual(evidence["memory"]["scope"], "linux-core-process")
+        self.assertEqual(evidence["memory"]["peakBytes"], 100 * 1024**2)
+        guest["execution"]["borrowedTunFDVerified"] = False
+        forged = collect(public, manifest, record)
+        self.assertFalse(forged["identity"]["nativeTunVerified"])
+        self.assertNotIn("packetPath", forged["identity"])
+        guest["execution"]["borrowedTunFDVerified"] = True
+        client["referenceClient"] = wrapper["driver"]["referenceClient"] = "mihomo"
+        forged = collect(public, manifest, record)
+        self.assertFalse(forged["identity"]["nativeExecutionVerified"])
 
     def test_public_export_excludes_dynamic_tokens_keys_and_raw_runtime(self):
         public, manifest, record, build = fixture()

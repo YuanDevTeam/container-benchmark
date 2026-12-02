@@ -41,6 +41,30 @@ pub(crate) const WORKLOAD_VERSION: &str = "mac-compound-http-https-udp-1000-mitm
 const MAC_TUN_PATH: &str = "macos-ne-utun";
 const LINUX_TUN_PATH: &str = "linux-real-tun";
 
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_vole_manifest(value: &Value) -> bool {
+    cfg!(feature = "linux-vole")
+        && value["executionDriver"] == "linux-vole"
+        && matches!(value["mode"].as_str(), Some("js" | "mixed"))
+        && value["path"] == LINUX_TUN_PATH
+        && value["fixtureClientIPv4"] == "198.18.0.2"
+        && value["generatorThreadPolicy"] == "inherit"
+        && value["generatorTimerBackend"] == "ordinary"
+        && value["generatorTimerScheduling"] == "qos"
+        && [
+            "referenceClient",
+            "referenceForProcessingMode",
+            "referenceMeasurementPolicy",
+        ]
+        .iter()
+        .all(|key| value.get(*key).is_none())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_vole_manifest(_: &Value) -> bool {
+    false
+}
+
 fn error(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
@@ -146,6 +170,7 @@ impl Config {
         let mode = text(value, "mode")?;
         let reference = mode == "off"
             && cfg!(feature = "linux-reference")
+            && value.get("executionDriver").is_none()
             && value["referenceClient"] == "mihomo"
             && matches!(
                 value["referenceForProcessingMode"].as_str(),
@@ -189,15 +214,15 @@ impl Config {
             }
         };
         let client_ipv4 = fixture_client_ipv4(value)?;
+        let path_valid = if reference || linux_vole_manifest(value) {
+            value["path"] == LINUX_TUN_PATH
+        } else {
+            value.get("executionDriver").is_none() && value["path"] == MAC_TUN_PATH
+        };
         if (!matches!(mode.as_str(), "js" | "mixed") && !reference)
             || value["workloadVersion"] != WORKLOAD_VERSION
             || value["generatorTimerScheduling"] != "qos"
-            || value["path"]
-                != if reference {
-                    LINUX_TUN_PATH
-                } else {
-                    MAC_TUN_PATH
-                }
+            || !path_valid
             || !hex_id(&token, 64)
             || window.is_empty()
             || window.len() > 96
@@ -824,7 +849,7 @@ pub async fn run(
     let config = Arc::new(Config::parse(manifest)?);
     if !config.reference && control_dialer.is_none() {
         return Err(error(
-            "Mac origin control requires an explicit physical socket dialer",
+            "Vole origin control requires an explicit out-of-tunnel socket dialer",
         ));
     }
     let owned_stop = stop.child_token();
@@ -1044,7 +1069,7 @@ pub async fn run(
             "drivers":closed,"evidence":{},"originCleanupRequired":true}),
         );
     }
-    let attest_boundaries = !config.preflight && manifest["path"] == MAC_TUN_PATH;
+    let attest_boundaries = !config.preflight && !config.reference;
     let boundary_owner = attest_boundaries.then(|| {
         ClockBoundaryOwner::start(
             &controls,
@@ -1417,6 +1442,8 @@ pub async fn run(
         "owners":{"joined":joined,"stopObserved":owned_stop.is_cancelled(),"originProcessCleanupOwner":"root"},
         "evidence":evidence,"acceptanceScope":if config.reference{
             "Linux real-TUN raw protocol reference; explicit platform/stack/scheduler differences"
+        }else if manifest["path"] == LINUX_TUN_PATH {
+            "Linux real-TUN Vole strict rewrite workload; finite preflight is diagnostic"
         }else{"macOS NE real-TUN workload; finite preflight is diagnostic"}});
     if attest_boundaries {
         let control = &controls[0];
@@ -1492,6 +1519,28 @@ mod tests {
         value["referenceMeasurementPolicy"] = Value::Null;
         assert!(Config::parse(&value).is_err());
         value["referenceMeasurementPolicy"] = json!("unknown");
+        assert!(Config::parse(&value).is_err());
+    }
+
+    #[test]
+    fn linux_vole_uses_the_strict_workload_and_rejects_raw_reference_fields() {
+        let mut value = manifest(true);
+        value["path"] = json!(LINUX_TUN_PATH);
+        assert!(Config::parse(&value).is_err());
+        value["executionDriver"] = json!("linux-vole");
+        if linux_vole_manifest(&value) {
+            let config = Config::parse(&value).unwrap();
+            assert!(!config.reference && !config.raw_reference);
+            assert_eq!(config.mode, "js");
+        } else {
+            assert!(Config::parse(&value).is_err());
+        }
+        for key in ["referenceClient", "referenceMeasurementPolicy"] {
+            let mut invalid = value.clone();
+            invalid[key] = Value::Null;
+            assert!(Config::parse(&invalid).is_err());
+        }
+        value["mode"] = json!("off");
         assert!(Config::parse(&value).is_err());
     }
     fn manifest(udp: bool) -> Value {

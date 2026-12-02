@@ -27,7 +27,7 @@ from .linux_builder import LinuxGuest, install_tools
 from .mac_full_acceptance import RAW_DELIVERY_POLICY
 from .mac_full_collect import native_tun_verified
 from .mac_full_peer import observe_peer_window
-from .mac_full_plan import digest
+from .mac_full_plan import LINUX_PACKET_PATH, digest
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 from .pressure_peers import PeerLab
 from .server_vm import ServerGuest
@@ -377,9 +377,15 @@ class Origin:
             }
         ]
         if self.branch == "hit":
+            dns_bind = (
+                ["env", f"BENCHMARK_ORIGIN_IPV4={self.guest.ipv4}"]
+                if manifest.get("path") == LINUX_PACKET_PATH
+                else []
+            )
             commands.append(
                 {
-                    "argv": [
+                    "argv": dns_bind
+                    + [
                         "python3",
                         "-B",
                         "/src/benchmark/fixtures/workload/dns_origin.py",

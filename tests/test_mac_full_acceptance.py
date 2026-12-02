@@ -14,6 +14,7 @@ from container_benchmark.mac_full_plan import (
     BUILD_IDENTITY_FIELDS,
     COMPARISON_CONTEXT_FIELDS,
     HTTP_FAMILIES,
+    LINUX_PACKET_PATH,
     MEMORY_LIMIT_BYTES,
     PACKET_PATH,
     WORKLOAD_VERSION,
@@ -25,7 +26,7 @@ from container_benchmark.mac_full_rounds import CandidateLedger
 from container_benchmark.mac_memory import MEMORY_COVERAGE, PROCESS_SCOPE
 
 
-def example_manifest(mode="js", *, udp=True, vision=False):
+def example_manifest(mode="js", *, udp=True, vision=False, packet_path=PACKET_PATH):
     profile = SimpleNamespace(
         name="vless-test",
         backend="custom",
@@ -34,13 +35,13 @@ def example_manifest(mode="js", *, udp=True, vision=False):
         udp_destinations=64,
         note="synthetic offline evidence",
     )
-    manifest = manifest_for_profile(profile, mode)
+    manifest = manifest_for_profile(profile, mode, packet_path=packet_path)
     context = dict.fromkeys(COMPARISON_CONTEXT_FIELDS, "frozen-test-input")
     context.update(
         architecture="arm64",
         addressFamily=4,
         candidatePorts=[23000],
-        tunKind=PACKET_PATH,
+        tunKind=packet_path,
     )
     return bind_manifest(
         manifest,
@@ -415,6 +416,39 @@ class MacFullAcceptanceTests(unittest.TestCase):
         result = assess_window(manifest, evidence)
         self.assertEqual(result["gates"]["memory"]["observationStatus"], "PASS")
         self.assertEqual(result["gates"]["memory"]["status"], "UNKNOWN")
+
+    def test_linux_retains_strict_rewrite_and_native_identity_with_reference_memory(
+        self,
+    ):
+        for mode in ("js", "mixed"):
+            with self.subTest(mode=mode):
+                manifest = example_manifest(mode, packet_path=LINUX_PACKET_PATH)
+                evidence = closed_evidence(manifest)
+                evidence["identity"].update(
+                    platform="Linux",
+                    freshLinuxProcess=True,
+                    nativeExecutionVerified=True,
+                )
+                evidence["lifecycle"]["coreExited"] = True
+                evidence["memory"].update(
+                    metric="rss", unit="bytes", peakBytes=100 * 1024**2
+                )
+                result = assess_window(manifest, evidence)
+                self.assertEqual(result["status"], "PASS_DEFAULT")
+                self.assertEqual(result["gates"]["memory"]["status"], "NOT_APPLICABLE")
+                self.assertEqual(result["gates"]["memory"]["peakBytes"], 100 * 1024**2)
+                evidence["httpCells"][0]["jsSucceeded"] = False
+                result = assess_window(manifest, evidence)
+                self.assertEqual(result["gates"]["processing"]["status"], "FAIL")
+                evidence["httpCells"][0]["jsSucceeded"] = True
+                evidence["identity"]["nativeExecutionVerified"] = False
+                result = assess_window(manifest, evidence)
+                self.assertEqual(result["gates"]["identity"]["status"], "FAIL")
+                evidence["identity"]["nativeExecutionVerified"] = True
+                manifest["comparisonContext"]["tunKind"] = PACKET_PATH
+                evidence["identity"]["comparisonContext"]["tunKind"] = PACKET_PATH
+                result = assess_window(manifest, evidence)
+                self.assertEqual(result["gates"]["identity"]["status"], "FAIL")
 
     def test_new_raw_reference_ignores_dns_supply_and_uses_only_sent_packets(self):
         manifest = example_manifest()

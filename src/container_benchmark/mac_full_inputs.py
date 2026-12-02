@@ -22,6 +22,7 @@ from .inputs import save, sha256, source_identity
 from .mac_driver import _private_text, _root, _save_private
 from .mac_full_plan import (
     HTTP_FAMILIES,
+    LINUX_PACKET_PATH,
     PACKET_PATH,
     WORKLOAD_VERSION,
     digest,
@@ -211,7 +212,7 @@ def full_flows(public_manifest):
     return result
 
 
-def http_policy(mode, targets, flows, window_id):
+def http_policy(mode, targets, flows):
     """Two original-URL-selected body phases, using the existing native API.
 
     POST upload bodies are processed on request; GET download bodies on response.
@@ -227,9 +228,9 @@ def http_policy(mode, targets, flows, window_id):
     prefix = (
         "^(?:"
         + "|".join(map(re.escape, origins))
-        + ")/v1/data/"
-        + re.escape(window_id)
-        + "/"
+        # The origin ledger validates the exact per-window nonce. Matching its
+        # shape here keeps the plugin bytes identical across platform runs.
+        + ")/v1/data/w[0-9a-f]{32}/"
     )
     rules = []
     for phase, direction, native_header, js_header in (
@@ -306,6 +307,8 @@ def prepare(
     preflight_only=False,
     group_id=1,
     native_hop_ack_witness=False,
+    packet_path=PACKET_PATH,
+    linux_dns_source_ipv4=None,
 ):
     """Freeze one fresh full window; resource execution belongs to its caller."""
     # The complete profile budget is checked before even validating a destination
@@ -317,6 +320,7 @@ def prepare(
         native_hop_ack_witness
         and (
             preflight_only
+            or packet_path != PACKET_PATH
             or profile.backend != "hysteria2"
             or profile.name not in NATIVE_HOP_ACK_PROFILES
         )
@@ -326,16 +330,21 @@ def prepare(
         )
     if type(controller_port) is not int or not 1024 <= controller_port <= 65535:
         raise ValueError("controller requires a private nonprivileged loopback port")
-    public = manifest_for_profile(profile, mode, group_id=group_id)
+    public = manifest_for_profile(
+        profile, mode, group_id=group_id, packet_path=packet_path
+    )
     flows = full_flows(public)
     origins = _branch_addresses(origin_ipv4)
     expected_sources = _branch_addresses(expected_origin_source_ipv4)
+    linux = packet_path == LINUX_PACKET_PATH
+    if linux != (linux_dns_source_ipv4 is not None):
+        raise ValueError("Linux DNS requires the exact owned client source IPv4")
     if not isinstance(dns_upstream, (tuple, list)) or len(dns_upstream) != 2:
-        raise ValueError("DNS requires an explicit owned relay endpoint")
+        raise ValueError("DNS requires an explicit owned transport endpoint")
     dns_host, dns_port = dns_upstream
     dns_host = _private_ipv4(dns_host)
     if type(dns_port) is not int or not 1 <= dns_port <= 65535:
-        raise ValueError("DNS relay port must be in 1..65535")
+        raise ValueError("DNS transport port must be in 1..65535")
     if guest_root != GUEST_ROOT or str(PurePosixPath(guest_root)) != guest_root:
         raise ValueError(
             "guest inputs must use the explicit /run/benchmark/inputs mount"
@@ -386,6 +395,8 @@ def prepare(
                 "actual proxy candidates differ from the pre-resource preflight"
             )
     selected_ports = _ports(ports, (*profile_ports, *node_ports))
+    if linux and (dns_host, dns_port) != (origins["hit"], selected_ports["dns"]):
+        raise ValueError("Linux pressure DNS must use its owned CN origin")
     root = _root(root, new=True)
     source_record = source_identity(Path(source))
     benchmark_record = source_identity(BENCHMARK_ROOT)
@@ -409,6 +420,7 @@ def prepare(
         raise ValueError("owned origin IPv4 must be outside the full CN GeoIP category")
     names = {"hit": geo["domain_positive"], "miss": geo["domain_negative"]}
     run_id, driver_window_id = uuid.uuid4().hex, "w" + uuid.uuid4().hex
+    dns_nonce = hashlib.sha256((run_id + driver_window_id).encode()).hexdigest()[:16]
     window_token = secrets.token_hex(32)
     controller_token = secrets.token_hex(32)
     tokens = {branch: secrets.token_hex(32) for branch in BRANCHES}
@@ -500,6 +512,13 @@ def prepare(
     }
     if dns_socket_priority is not None:
         dns_config["socket_priority"] = dns_socket_priority
+    if linux:
+        dns_config["pressure_receipt"] = {
+            "run_id": run_id,
+            "nonce": dns_nonce,
+            "source_ipv4": _private_ipv4(linux_dns_source_ipv4),
+            "result_path": "/run/benchmark/dns-origin-result.json",
+        }
     _save_private(root / "dns-origin.json", dns_config)
     _save_private(root / "dns-config.json", dns_config)
     compound = {
@@ -509,17 +528,24 @@ def prepare(
         "h2Port": selected_ports["tlsH2"],
         "dnsServerPort": selected_ports["dns"],
         "dnsQPS": 1000,
-        "dnsNonce": hashlib.sha256((run_id + driver_window_id).encode()).hexdigest()[
-            :16
-        ],
+        "dnsNonce": dns_nonce,
         "dnsExpectedIPv4": "192.0.2.254",
     }
     carrier = {
-        "kind": "mac-owned-dns-udp-relay-v1",
+        "kind": "linux-owned-dns-origin-v1" if linux else "mac-owned-dns-udp-relay-v1",
         "frontAddress": [dns_host, dns_port],
         "backendAddress": [origins["hit"], selected_ports["dns"]],
-        "fixtureSHA256": sha256(FIXTURE_ROOT / "workload/dns_relay.py"),
-        "scope": "owned relay to explicitly configured isolated DNS owner",
+        **(
+            {"sourceIPv4": dns_config["pressure_receipt"]["source_ipv4"]}
+            if linux
+            else {}
+        ),
+        "fixtureSHA256": sha256(
+            FIXTURE_ROOT / "workload" / ("dns_origin.py" if linux else "dns_relay.py")
+        ),
+        "scope": "direct DNS to the isolated CN origin owner"
+        if linux
+        else "owned relay to explicitly configured isolated DNS owner",
     }
     manifest = {
         "schemaVersion": 1,
@@ -533,7 +559,12 @@ def prepare(
         "kind": "text",
         "transport": "http-https-udp-full",
         "workloadVersion": WORKLOAD_VERSION,
-        "path": PACKET_PATH,
+        "path": packet_path,
+        **(
+            {"executionDriver": "linux-vole"}
+            if packet_path == LINUX_PACKET_PATH
+            else {}
+        ),
         "serverBackend": "native-linux-vm",
         "offeredMbps": 1000,
         "flows": 64,
@@ -643,13 +674,12 @@ def prepare(
     if proxy_node is not None:
         config["proxies"] = [deepcopy(proxy_node)]
         manifest["proxyNodeName"] = node_name
+    plugin = json.dumps(http_policy(mode, targets, flows))
     _save_private(
         root / "core-config.json",
         {
             "config": config,
-            "httpPluginYaml": json.dumps(
-                http_policy(mode, targets, flows, driver_window_id)
-            ),
+            "httpPluginYaml": plugin,
             "dataDir": str(root),
             "httpContext": {
                 "mitmEnabled": True,
@@ -673,7 +703,9 @@ def prepare(
     prepared = {
         "schemaVersion": 1,
         "runID": run_id,
-        "scope": SCOPE,
+        "scope": "Linux Vole CLI with real TUN and owned Linux VM endpoints"
+        if packet_path == LINUX_PACKET_PATH
+        else SCOPE,
         "workloadVersion": WORKLOAD_VERSION,
         "source": source_record,
         "benchmarkSource": benchmark_record,
@@ -684,7 +716,7 @@ def prepare(
         "status": "PREPARED_NOT_MEASURED",
         "diagnostic": preflight_only,
         "preflightOnly": preflight_only,
-        "path": PACKET_PATH,
+        "path": packet_path,
         "serverBackend": "native-linux-vm",
         "ports": selected_ports,
         "acceptanceManifest": public,
@@ -715,6 +747,7 @@ def prepare(
         "inputMount": {"hostRoot": str(root), "guestRoot": guest_root},
         "frozenInputs": frozen,
         "inputsSHA256": digest(frozen),
+        "httpPluginSHA256": hashlib.sha256(plugin.encode()).hexdigest(),
         "proxyPorts": {
             "declaredCandidates": list(profile_ports),
             "actualCandidates": sorted(set(node_ports)),

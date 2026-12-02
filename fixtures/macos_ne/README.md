@@ -42,7 +42,7 @@ writes one JSON object on stdout.
 The staging envelope contains `runID`, `coreConfig`, `geoIPBase64`,
 `geoSiteBase64`, `includedIPv4`, `physicalInterface`, `fixtureClientIPv4` and
 `fixtureDnsIPv4`. PROXY windows also supply `proxyEndpointIPv4` and
-`proxyEndpointPorts` for the owned VM ingress. The endpoint stays outside the
+`proxyEndpointPorts` for the owned proxy endpoint. The endpoint stays outside the
 captured origin and synthetic DNS routes. The Provider verifies the single
 owned proxy node and its protocol-specific fields, the CN/OTHER split, and the
 DIRECT DNS relay on the selected physical interface. XHTTP download inherits

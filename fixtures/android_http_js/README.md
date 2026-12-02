@@ -7,7 +7,7 @@ a package-specific VpnService with a route for the emulator host alias
 `10.0.2.2`, allowing only the test package into the tunnel. Startup logs
 the actual ABI and guest page size; use a 16 KiB image for that coverage.
 
-Build the origin for the architecture of the [isolated Linux VM](../../docs/server-vm.md).
+Build the origin for the architecture of the [isolated server container](../../docs/server-containers.md).
 
 ```sh
 mkdir -p .work
@@ -15,8 +15,8 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath \
   -o .work/http-js-origin fixtures/android_http_js/origin.go
 ```
 
-Use `GOARCH=amd64` for an x86-64 VM. Run `http-js-origin cert.pem key.pem`
-in the test-owned VM scope. Use a certificate for `js-rewrite.test` signed
+Use `GOARCH=amd64` for an x86-64 container. Run `http-js-origin cert.pem key.pem`
+inside the test-owned container. Use a certificate for `js-rewrite.test` signed
 by the fixture CA. Forward ports 18080 (HTTP/1.1), 18443 (TLS HTTP/1.1), and
 18444 (TLS HTTP/2) to emulator host loopback. On POST `/rewrite`, the
 origin verifies `x-vole-native: ready`, `x-vole-request: js` and body

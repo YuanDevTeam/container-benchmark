@@ -1010,15 +1010,53 @@ def _cpu(usage, wall):
 
 def hop_business_evidence(peer, driver_manifest, public_manifest):
     """Use the actual joined application's window proof, keeping UNKNOWN intact."""
+    from .mac_native_hop import CORE_FEATURE, PEER_COUNTER_BASIS, PROFILES, SOURCE
+
     business = _mapping(peer.get("hopBusiness"))
     if not business or (
         business.get("status") == "UNKNOWN"
         and business.get("businessAcrossHops") is None
     ):
         return None
+    source = business.get("source")
+    if driver_manifest.get("nativeHopAckWitness") is True and source != SOURCE:
+        return None
+    if source == SOURCE:
+        profile = public_manifest.get("profileID")
+        candidates = {str(port) for port in PROFILES.get(profile, ())}
+        proofs = _rows(business.get("generationProofs"))
+        qualified = []
+        for proof in proofs:
+            proof = _mapping(proof)
+            by_port = _mapping(proof.get("acceptedSamplesByPort"))
+            keys = {str(port) for port in by_port}
+            qualified.append(
+                _count(proof.get("generation"))
+                and proof["generation"] > 0
+                and 2 <= len(keys) == len(by_port)
+                and keys <= candidates
+                and all(_count(count) and count > 0 for count in by_port.values())
+            )
+        source_verified = all(
+            (
+                bool(candidates),
+                driver_manifest.get("nativeHopAckWitness") is True,
+                business.get("profileID")
+                == profile
+                == driver_manifest.get("profileID"),
+                business.get("processingMode")
+                == public_manifest.get("processingMode")
+                == driver_manifest.get("mode"),
+                business.get("coreFeature") == CORE_FEATURE,
+                business.get("peerCounterBasis") == PEER_COUNTER_BASIS,
+                bool(qualified) and all(qualified),
+            )
+        )
+    else:
+        source_verified = _eq(source, "owned-server-application-port-accounting-v1")
     return _all(
         [
-            _eq(business.get("source"), "owned-server-application-port-accounting-v1"),
+            source_verified,
             _eq(business.get("runID"), driver_manifest.get("runID")),
             _eq(business.get("windowID"), driver_manifest.get("windowID")),
             _eq(business.get("acceptanceWindowID"), public_manifest.get("windowID")),
@@ -1506,6 +1544,12 @@ def collect(public_manifest, driver_manifest, run_record):
         if hopping
         else None,
     }
+    if hopping and driver_manifest.get("nativeHopAckWitness") is True:
+        from .mac_native_hop import SOURCE
+
+        proof = _mapping(peer.get("hopBusiness"))
+        if proof.get("source") == SOURCE:
+            evidence["ports"]["nativeHopWitness"] = _public(deepcopy(proof))
     extension = _mapping(driver.get("networkExtension"))
     memory = evaluate_memory(extension, qualified=False)
     available = (

@@ -408,10 +408,13 @@ def setup_hop_witness(guest, case):
     )
 
 
-def collect_hop_witness(guest, case):
+def collect_hop_witness(guest, case, *, mac_boundary=None):
     """Return fail-closed evidence; incomplete random port coverage is not PASS."""
     directory, table, ports = _hop_fixture(guest, case)
-    log = directory / "hop-witness.json"
+    if mac_boundary not in (None, "before", "after"):
+        raise ValueError("invalid Mac hop witness boundary")
+    suffix = "" if mac_boundary is None else f"-mac-{mac_boundary}"
+    log = directory / f"hop-witness{suffix}.json"
     guest.execute(["nft", "-j", "list", "table", "ip", table], log, timeout=30)
     rules = json.loads(log.read_text())["nftables"]
     counts = {}

@@ -87,6 +87,34 @@ enum TunnelTest {
     }
 }
 
+struct Hy2HopWitnessLaunch: Codable {
+    static let environment = "VOLE_HY2_HOP_OBSERVER"
+    static let filename = "hy2-hop-paths.jsonl"
+    static let maxRows = 4096
+    static let maxRowBytes = 256
+
+    let windowID: String
+    let acceptanceWindowID: String
+
+    static func ports(for profileID: String) -> [Int]? {
+        switch profileID {
+        case "hysteria2-native-hop": return Array(25020..<25036)
+        case "hysteria2-native-hop-salamander": return Array(25040..<25056)
+        default: return nil
+        }
+    }
+
+    func scope() throws -> (profileID: String, mode: String, ports: [Int]) {
+        let parts = acceptanceWindowID.components(separatedBy: "::")
+        guard windowID.range(of: #"^w[0-9a-f]{32}$"#, options: .regularExpression) != nil,
+              parts.count == 2, ["js", "mixed"].contains(parts[1]),
+              let ports = Self.ports(for: parts[0]) else {
+            throw TestFailure("Invalid Hysteria2 hop witness window")
+        }
+        return (parts[0], parts[1], ports)
+    }
+}
+
 struct LaunchSpec: Codable {
     let runID: String
     let coreConfigFile: String
@@ -99,9 +127,13 @@ struct LaunchSpec: Codable {
     let proxyEndpointPorts: [Int]?
     let tunnelRemoteIPv4: String?
     let maxSessionSeconds: Int?
+    let hy2HopWitness: Hy2HopWitnessLaunch?
 
     var inputDirectory: URL { URL(fileURLWithPath: coreConfigFile).deletingLastPathComponent() }
     var receiptURL: URL { URL(fileURLWithPath: receiptFile) }
+    var hy2HopReceiptURL: URL {
+        receiptURL.deletingLastPathComponent().appendingPathComponent(Hy2HopWitnessLaunch.filename)
+    }
     var remoteIPv4: String { tunnelRemoteIPv4 ?? fixtureClientIPv4 }
     var leaseSeconds: Int { maxSessionSeconds ?? 180 }
 
@@ -145,21 +177,30 @@ struct LaunchSpec: Codable {
         try TunnelTest.requireBenchmarkPath(receiptURL)
         try PrivateFiles.requireDirectory(inputDirectory, owner: uid)
         try PrivateFiles.requireDirectory(receiptURL.deletingLastPathComponent(), owner: uid)
+        if let witness = hy2HopWitness {
+            let scope = try witness.scope()
+            guard proxyEndpointIPv4 != nil, proxyEndpointPorts?.sorted() == scope.ports,
+                  receiptURL == inputDirectory.deletingLastPathComponent().appendingPathComponent("receipt.json") else {
+                throw TestFailure("Hysteria2 hop witness requires the owned full port range and window root")
+            }
+            try PrivateFiles.requireDirectory(hy2HopReceiptURL.deletingLastPathComponent(), owner: uid, mode: 0o700)
+        }
     }
 }
 
 enum PrivateFiles {
-    static func requireDirectory(_ url: URL, owner: uid_t) throws {
+    static func requireDirectory(_ url: URL, owner: uid_t, mode: mode_t? = nil) throws {
         var info = stat()
         let resolved = url.resolvingSymlinksInPath().standardizedFileURL
         guard url.path == resolved.path, url.path != "/",
               lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-              info.st_mode & 0o077 == 0, info.st_uid == owner else {
+              info.st_mode & 0o077 == 0, info.st_uid == owner,
+              mode == nil || info.st_mode & 0o777 == mode else {
             throw TestFailure("Expected canonical private window directory owned by benchmark user")
         }
     }
 
-    static func read(_ url: URL, owner: uid_t, limit: Int) throws -> Data {
+    static func read(_ url: URL, owner: uid_t, limit: Int, mode: mode_t? = nil) throws -> Data {
         guard url.path == url.resolvingSymlinksInPath().standardizedFileURL.path else {
             throw TestFailure("Expected a canonical private input path")
         }
@@ -170,6 +211,7 @@ enum PrivateFiles {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               info.st_mode & 0o077 == 0, info.st_uid == owner,
+              mode == nil || info.st_mode & 0o777 == mode,
               info.st_size > 0, info.st_size <= limit,
               let bytes = try handle.read(upToCount: limit + 1),
               bytes.count == info.st_size else {

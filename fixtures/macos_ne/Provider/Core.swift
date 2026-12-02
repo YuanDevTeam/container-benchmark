@@ -4,6 +4,7 @@ import Foundation
 final class BenchmarkCore {
     private var id: String?
     private var h2MuxCreditWitness = false
+    private var hy2HopWitnessArmed = false
 
     private func armH2MuxCreditWitness(_ config: [String: Any]) {
         guard let nodes = config["proxies"] as? [[String: Any]], nodes.count == 1,
@@ -87,6 +88,7 @@ final class BenchmarkCore {
         config["tun"] = tunConfig
         config["interface-name"] = launch.physicalInterface
         let configData = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
+        try armHy2HopWitness(launch: launch, config: config)
         _ = try invoke("initialize", payload: ["dataDir": launch.inputDirectory.path])
         let created = try invoke("createInstance")
         guard let instance = created["instanceId"] as? String, !instance.isEmpty else {
@@ -98,6 +100,24 @@ final class BenchmarkCore {
             "httpConfigYaml": plugin,
             "httpContext": httpContext,
         ], instance: instance)
+    }
+
+    private func armHy2HopWitness(launch: LaunchSpec, config: [String: Any]) throws {
+        guard let witness = launch.hy2HopWitness else { return }
+        let scope = try witness.scope()
+        let environment = Hy2HopWitnessLaunch.environment
+        guard getenv(environment) == nil,
+              let nodes = config["proxies"] as? [[String: Any]], nodes.count == 1, let node = nodes.first,
+              node["type"] as? String == "hysteria2", node["server"] as? String == launch.proxyEndpointIPv4,
+              OwnedProxyNode.hasHy2Hop(node, ports: scope.ports) else {
+            throw TestFailure("Hysteria2 hop witness does not match the scoped node")
+        }
+        var info = stat()
+        let path = launch.hy2HopReceiptURL.path
+        guard lstat(path, &info) != 0, errno == ENOENT, setenv(environment, path, 0) == 0 else {
+            throw TestFailure("Could not arm the exact owned Hysteria2 hop observer")
+        }
+        hy2HopWitnessArmed = true
     }
 
     private func requireOwnedProxy(
@@ -148,6 +168,12 @@ final class BenchmarkCore {
     }
 
     func stop() -> (stopped: Bool, destroyed: Bool) {
+        defer {
+            if id == nil, hy2HopWitnessArmed {
+                _ = unsetenv(Hy2HopWitnessLaunch.environment)
+                hy2HopWitnessArmed = false
+            }
+        }
         guard let id else { return (true, true) }
         let stopped = (try? invoke("stop", instance: id)) != nil
         let destroyed = (try? invoke("destroyInstance", instance: id)) != nil
@@ -178,7 +204,7 @@ enum OwnedProxyNode {
         "hysteria2": [
             "password", "sni", "fingerprint", "skip-cert-verify", "alpn", "up", "down", "obfs",
             "obfs-password", "obfs-min-packet-size", "obfs-max-packet-size",
-            "realm-opts", "certificate", "private-key",
+            "realm-opts", "certificate", "private-key", "ports", "hop-interval",
         ],
         "tuic": [
             "uuid", "password", "sni", "fingerprint", "skip-cert-verify", "alpn", "udp-relay-mode",
@@ -214,6 +240,11 @@ enum OwnedProxyNode {
         } else if node["server"] as? String != peer || !ports.contains(port) {
             throw TestFailure("PROXY server must match the exact owned endpoint")
         }
+        if type == "hysteria2", node["ports"] != nil || node["hop-interval"] != nil {
+            guard hasHy2Hop(node, ports: ports.sorted()) else {
+                throw TestFailure("PROXY Hysteria2 hopping must use the exact owned ports")
+            }
+        }
         try requireTransportOptions(node)
         if type == "vless" || type == "hysteria2" {
             try requireInlineTLSIdentity(node, bounded: type != "vless")
@@ -238,6 +269,17 @@ enum OwnedProxyNode {
            options["host"] as? [String] != [fixtureIdentity] {
             throw TestFailure("PROXY H2 authority must identify the fixture")
         }
+    }
+
+    static func hasHy2Hop(_ node: [String: Any], ports: [Int]) -> Bool {
+        let profile = node["obfs"] as? String == "salamander"
+            ? "hysteria2-native-hop-salamander" : "hysteria2-native-hop"
+        guard ports == Hy2HopWitnessLaunch.ports(for: profile),
+              let first = ports.first, let last = ports.last,
+              node["port"] as? Int == first, node["ports"] as? String == "\(first)-\(last)",
+              node["hop-interval"] as? Int == 5, node["udp"] as? Bool == true,
+              node["realm-opts"] == nil else { return false }
+        return profile == "hysteria2-native-hop-salamander" || node["obfs"] == nil
     }
 
     private static func requireInlineTLSIdentity(_ node: [String: Any], bounded: Bool) throws {

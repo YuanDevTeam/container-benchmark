@@ -47,6 +47,9 @@ DEFAULT_PORTS = {
 CONTROLLER_PORT = 29090
 GUEST_ROOT = "/run/benchmark/inputs"
 SCOPE = "macOS packet tunnel Network Extension with owned Linux VM endpoints"
+NATIVE_HOP_ACK_PROFILES = frozenset(
+    {"hysteria2-native-hop", "hysteria2-native-hop-salamander"}
+)
 
 
 def _private_ipv4(value):
@@ -302,6 +305,7 @@ def prepare(
     guest_root=GUEST_ROOT,
     preflight_only=False,
     group_id=1,
+    native_hop_ack_witness=False,
 ):
     """Freeze one fresh full window; resource execution belongs to its caller."""
     # The complete profile budget is checked before even validating a destination
@@ -309,6 +313,17 @@ def prepare(
     profile_ports = validate_profiles_ports([profile])[profile.name]
     if type(preflight_only) is not bool:
         raise ValueError("preflight_only must be an explicit boolean")
+    if type(native_hop_ack_witness) is not bool or (
+        native_hop_ack_witness
+        and (
+            preflight_only
+            or profile.backend != "hysteria2"
+            or profile.name not in NATIVE_HOP_ACK_PROFILES
+        )
+    ):
+        raise ValueError(
+            "native-hop ACK witness requires a formal macOS HY2 hop window"
+        )
     if type(controller_port) is not int or not 1024 <= controller_port <= 65535:
         raise ValueError("controller requires a private nonprivileged loopback port")
     public = manifest_for_profile(profile, mode, group_id=group_id)
@@ -527,6 +542,7 @@ def prepare(
         "drainSeconds": 10,
         "diagnostic": preflight_only,
         "preflightOnly": preflight_only,
+        **({"nativeHopAckWitness": True} if native_hop_ack_witness else {}),
         "mitmEnabled": True,
         "generatorThreadPolicy": "inherit",
         "generatorTimerBackend": "ordinary",

@@ -135,6 +135,7 @@ struct Config {
     preflight: bool,
     reference: bool,
     raw_reference: bool,
+    native_hop_ack_witness: bool,
     backend: Backend,
     policy: ThreadPolicy,
     client_ipv4: Ipv4Addr,
@@ -168,6 +169,25 @@ impl Config {
         let window = text(value, "windowID")?;
         let token = text(value, "token")?;
         let preflight = value["preflightOnly"].as_bool().unwrap_or(false);
+        let native_hop_ack_witness = match value.get("nativeHopAckWitness") {
+            None => false,
+            Some(Value::Bool(true))
+                if cfg!(target_os = "macos")
+                    && !preflight
+                    && !reference
+                    && matches!(
+                        value["profileID"].as_str(),
+                        Some("hysteria2-native-hop" | "hysteria2-native-hop-salamander")
+                    ) =>
+            {
+                true
+            }
+            _ => {
+                return Err(error(
+                    "native-hop ACK witness requires a formal macOS HY2 hop window",
+                ));
+            }
+        };
         let client_ipv4 = fixture_client_ipv4(value)?;
         if (!matches!(mode.as_str(), "js" | "mixed") && !reference)
             || value["workloadVersion"] != WORKLOAD_VERSION
@@ -325,6 +345,9 @@ impl Config {
             });
         }
         let udp = flows.iter().any(|row| row.family == "udp");
+        if native_hop_ack_witness && !udp {
+            return Err(error("native-hop ACK witness requires business UDP"));
+        }
         for (family, count) in if udp {
             vec![
                 ("http-plain", 16),
@@ -389,6 +412,7 @@ impl Config {
             preflight,
             reference,
             raw_reference,
+            native_hop_ack_witness,
             client_ipv4,
             backend: Backend::from_manifest(value)?,
             policy: ThreadPolicy::from_manifest(value)?,
@@ -888,6 +912,9 @@ pub async fn run(
     let active_end = start + Duration::from_secs(60);
     let drain_end = active_end + Duration::from_secs(10);
     let udp_flows = config.udp_flows();
+    let native_hop_ack_witness = config
+        .native_hop_ack_witness
+        .then(|| Arc::new(full_udp::NativeHopWitness::new(&udp_flows)));
     let wire = full_udp::Wire::new(&config.window, &config.token)?
         .with_raw_measurement(config.raw_reference);
     #[cfg(target_os = "linux")]
@@ -1098,6 +1125,7 @@ pub async fn run(
             active_end,
             observed_end,
             owned_stop.clone(),
+            native_hop_ack_witness.clone(),
         ));
         let sender_stop = owned_stop.child_token();
         let mut sender_jobs = Vec::with_capacity(8);
@@ -1117,6 +1145,7 @@ pub async fn run(
                     active_end,
                     sender_stop.clone(),
                     planned_final,
+                    native_hop_ack_witness.clone(),
                 ));
             }
         }
@@ -1400,6 +1429,19 @@ pub async fn run(
     if config.raw_reference {
         result["referenceMeasurementPolicy"] = json!(RAW_REFERENCE_POLICY);
         result["contentChecked"] = json!(false);
+    }
+    if let Some(witness) = native_hop_ack_witness {
+        let mut receipt = witness.receipt(
+            udp_sender_runtime["healthy"] == true
+                && udp_received["joined"] == true
+                && udp_received["interrupted"] == false
+                && udp_received["fixedDrainObserved"] == true,
+        );
+        for key in ["runID", "windowID", "acceptanceWindowID", "profileID"] {
+            receipt[key] = manifest[key].clone();
+        }
+        receipt["processingMode"] = manifest["mode"].clone();
+        result["nativeHopAckWitness"] = receipt;
     }
     Ok(result)
 }

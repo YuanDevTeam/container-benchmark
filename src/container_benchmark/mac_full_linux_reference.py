@@ -440,6 +440,7 @@ def prepare_reference(
         raise ValueError("reference origin CA must be bounded public material")
     shutil.copyfile(origin_ca, root / "origin-ca.pem")
     value = deepcopy(manifest)
+    value.pop("nativeHopAckWitness", None)
     original_mode = value["mode"]
     original_window = value["windowID"]
     declared_server_runs = {

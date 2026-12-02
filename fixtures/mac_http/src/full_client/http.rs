@@ -1547,6 +1547,7 @@ mod tests {
             preflight: false,
             reference: false,
             raw_reference: false,
+            native_hop_ack_witness: false,
             backend: crate::critical_timer::Backend::Ordinary,
             policy: crate::generator_policy_observation::ThreadPolicy::Inherit,
             client_ipv4: std::net::Ipv4Addr::LOCALHOST,

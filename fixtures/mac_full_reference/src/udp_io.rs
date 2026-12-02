@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     io,
+    mem::MaybeUninit,
     net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket},
     os::fd::AsFd,
     sync::{
@@ -144,6 +145,20 @@ pub(crate) struct UdpSender {
 }
 pub(crate) type BoundDestinations = BTreeMap<SocketAddr, BTreeSet<SocketAddr>>;
 
+pub(crate) fn monotonic_ns() -> Option<u64> {
+    let mut time = MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime initializes the supplied timespec on success.
+    let time = unsafe {
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) != 0 {
+            return None;
+        }
+        time.assume_init()
+    };
+    let seconds = u64::try_from(time.tv_sec).ok()?;
+    let nanos = u64::try_from(time.tv_nsec).ok()?;
+    seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
 impl UdpSender {
     /// One owned duplicate of this job's existing source socket, never all sockets.
     pub(crate) fn bind_transmit_to_current_runtime(&self, source: SocketAddr) -> io::Result<Self> {
@@ -172,30 +187,33 @@ impl UdpSender {
         })
     }
 
-    async fn send_native(
+    async fn send_native<const OBSERVE: bool>(
         &self,
         source: SocketAddr,
         destination: SocketAddr,
         payload: &[u8],
-    ) -> io::Result<usize> {
+    ) -> io::Result<(usize, Option<u64>)> {
         match &self.transmit {
             Some((bound, transmit)) if *bound == source => {
                 transmit
                     .async_io(tokio::io::Interest::WRITABLE, |socket| {
-                        socket.send_to(payload, destination)
+                        // Discard timestamps for unsuccessful syscall attempts.
+                        let before = if OBSERVE { monotonic_ns() } else { None };
+                        let length = socket.send_to(payload, destination)?;
+                        Ok((length, before))
                     })
                     .await
             }
             Some(_) => Err(io::Error::other(
                 "native UDP transmit source differs from owned registration",
             )),
-            None => {
-                self.sockets
-                    .get(&source)
-                    .ok_or_else(|| io::Error::other("native UDP source is not owned"))?
-                    .send_to(payload, destination)
-                    .await
-            }
+            None => self
+                .sockets
+                .get(&source)
+                .ok_or_else(|| io::Error::other("native UDP source is not owned"))?
+                .send_to(payload, destination)
+                .await
+                .map(|length| (length, None)),
         }
     }
 
@@ -235,6 +253,19 @@ impl UdpSender {
         deadline: tokio::time::Instant,
         stop: &CancellationToken,
     ) -> io::Result<()> {
+        self.send_to_before_observed::<false>(source, destination, payload, deadline, stop)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn send_to_before_observed<const OBSERVE: bool>(
+        &self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        payload: &[u8],
+        deadline: tokio::time::Instant,
+        stop: &CancellationToken,
+    ) -> io::Result<Option<u64>> {
         let deadline =
             deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(100));
         if self.stop.is_cancelled() || stop.is_cancelled() {
@@ -269,12 +300,12 @@ impl UdpSender {
             return Err(io::Error::other("native UDP source changed"));
         }
         let began = tokio::time::Instant::now();
-        let length = tokio::select! {
+        let (length, before) = tokio::select! {
             biased;
             _ = self.stop.cancelled() => return Err(io::Error::new(io::ErrorKind::Interrupted,"native UDP owner stopped")),
             _ = stop.cancelled() => return Err(io::Error::new(io::ErrorKind::Interrupted,"native UDP caller stopped")),
             _ = tokio::time::sleep_until(deadline) => return Err(io::Error::new(io::ErrorKind::TimedOut,"native UDP send deadline expired")),
-            result = self.send_native(source, destination, payload) => result?,
+            result = self.send_native::<OBSERVE>(source, destination, payload) => result?,
         };
         if let Some(raw) = self.raw.get() {
             raw.record(
@@ -290,7 +321,7 @@ impl UdpSender {
             return Err(io::Error::other("native UDP partial datagram send"));
         }
         self.sent.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(before)
     }
 }
 

@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import contextlib
 import re
+import subprocess
 from copy import deepcopy
 from pathlib import Path
 
 from . import pressure_peers
+from .interop.hysteria2_interop import collect_hop_witness
 from .mac_container_peer import (
     _process_cleanup,
     _stage_tls_paths,
     health_delta,
 )
+from .mac_native_hop import PROFILES as NATIVE_HOP_PROFILES
 from .port_budget import validate_profile_ports
 from .pressure_catalog import catalogue
 from .pressure_peer_health import verify_peer_identity
@@ -127,6 +130,36 @@ def reject_historical_hop_artifacts(artifacts):
             raise ValueError("instrumented HY2 artifacts are historical only")
 
 
+def observe_macos_hop_ports(peer, profile, identity):
+    """Read owned pre-NAT counters around Mac work, before any comparator."""
+    if (
+        profile.name not in NATIVE_HOP_PROFILES
+        or identity.get("kind") != "mac"
+        or identity.get("phase") not in ("before", "after")
+        or identity.get("verified") is not True
+    ):
+        return
+    owner = peer["_identityOwner"]
+    if owner.apple_container is not True:
+        return
+    phase = identity["phase"]
+    snapshot = {key: identity[key] for key in ("runID", "windowID", "kind", "phase")}
+    try:
+        snapshot.update(
+            collect_hop_witness(owner.guest, profile.case, mac_boundary=phase)
+        )
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ) as error:
+        snapshot.update(status="UNKNOWN", failureKind=type(error).__name__)
+    peer["_identityRecord"].setdefault("macHopPortSnapshots", {})[phase] = snapshot
+
+
 @contextlib.contextmanager
 def serving(
     root,
@@ -196,8 +229,6 @@ def serving(
                     yield {**selected, "node": node, "_identityRecord": record}
                 finally:
                     if (profile.case or {}).get("variant", "").startswith("hop"):
-                        from .interop.hysteria2_interop import collect_hop_witness
-
                         record["hopWitness"] = collect_hop_witness(
                             pressure_peers.NativeGuest(
                                 selected["guest"], lab.root / "profiles" / profile.name

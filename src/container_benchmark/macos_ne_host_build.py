@@ -10,11 +10,13 @@ import sys
 from pathlib import Path
 
 from .inputs import save, sha256, source_identity
+from .mac_native_hop import CORE_FEATURE as HY2_HOP_WITNESS_FEATURE
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 
 APP_ID = "net.yuandev.vole"
 PROVIDER_ID = APP_ID + ".tun"
 APP_NAME = "VoleMacNETest"
+HY2_HOP_WITNESS_SYMBOL = "_VOLE_INTEROP_HY2_HOP_WITNESS_V1"
 
 
 def _bundle(bundle, identifier):
@@ -81,7 +83,9 @@ def _install(app):
     return target
 
 
-def build(root, source, core_lib, *, unsigned=False, install=False):
+def build(
+    root, source, core_lib, *, unsigned=False, install=False, hy2_hop_witness=False
+):
     if sys.platform != "darwin" or (unsigned and install):
         raise ValueError("benchmark installation requires a signed macOS build")
     root = Path(root).resolve()
@@ -90,6 +94,16 @@ def build(root, source, core_lib, *, unsigned=False, install=False):
     core_identity = source_identity(source)
     benchmark_identity = source_identity(BENCHMARK_ROOT)
     archive_digest = sha256(core_lib)
+    if hy2_hop_witness:
+        symbols = subprocess.check_output(
+            ["/usr/bin/nm", "--no-llvm-bc", "-g", "-U", "-j", str(core_lib)],
+            text=True,
+            timeout=30,
+        )
+        if HY2_HOP_WITNESS_SYMBOL not in symbols.splitlines():
+            raise ValueError(
+                "the Core archive does not contain the requested HY2 hop witness"
+            )
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     derived = root / "derived"
     command = [
@@ -150,6 +164,9 @@ def build(root, source, core_lib, *, unsigned=False, install=False):
         "unsigned": unsigned,
         "httpDiagnostics": False,
         "diagnosticSymbols": False,
+        **(
+            {"hy2HopWitnessFeature": HY2_HOP_WITNESS_FEATURE} if hy2_hop_witness else {}
+        ),
         "projectSHA256": hashlib.sha256(
             (
                 FIXTURE_ROOT / "macos_ne/VoleMacNETest.xcodeproj/project.pbxproj"
@@ -166,6 +183,7 @@ def main(argv=None):
         parser.add_argument("--" + field, required=True, type=Path)
     parser.add_argument("--unsigned", action="store_true")
     parser.add_argument("--install", action="store_true")
+    parser.add_argument("--hy2-hop-witness", action="store_true")
     args = parser.parse_args(argv)
     record = build(
         args.root,
@@ -173,6 +191,7 @@ def main(argv=None):
         args.core_lib,
         unsigned=args.unsigned,
         install=args.install,
+        hy2_hop_witness=args.hy2_hop_witness,
     )
     print(record["hostPath"])
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import fcntl
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -13,6 +14,7 @@ import platform
 import re
 import signal
 import socket
+import stat
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager, suppress
@@ -25,10 +27,17 @@ from .inputs import redact, save, sha256, source_identity
 from .mac_dns_relay import MacDNSRelay
 from .mac_driver import MacDriverProcess, _json, verify_inputs
 from .mac_full_campaign import _fatal_measurement_reasons, _main_measurement_complete
-from .mac_full_peer import observe_peer_window
+from .mac_full_collect import _origins as collect_origin_receipts
+from .mac_full_peer import observe_macos_hop_ports, observe_peer_window
 from .mac_full_plan import build_plan
 from .mac_http_h2_source import h2_source
-from .macos_ne_host_build import PROVIDER_ID, registered_provider
+from .mac_native_hop import PATH_RECEIPT, verify_native_hop_business
+from .mac_native_hop import PROFILES as HY2_HOP_WITNESS_PROFILES
+from .macos_ne_host_build import (
+    HY2_HOP_WITNESS_FEATURE,
+    PROVIDER_ID,
+    registered_provider,
+)
 from .macos_ne_isolation import NetworkIsolation, _route_lookup
 from .paths import BENCHMARK_ROOT
 from .port_budget import validate_profile_ports
@@ -41,6 +50,8 @@ FIXTURE_CLIENT = "198.18.0.2"
 FIXTURE_DNS = "198.18.0.1"
 DARWIN_IP_BOUND_IF = 25
 SERVER_ARTIFACTS = {"x86_64": ("linux-amd64", 62), "aarch64": ("linux-arm64", 183)}
+HY2_HOP_MAX_ROWS = 4096
+HY2_HOP_MAX_ROW_BYTES = 256
 
 
 def _command(host, *args, timeout=45, input_data=None):
@@ -347,7 +358,9 @@ def _execute_generator(
     return result
 
 
-def _provider_inputs(host, root, manifest, physical, proxy=None):
+def _provider_inputs(
+    host, root, manifest, physical, proxy=None, *, hy2_hop_witness=False
+):
     encoded = {}
     for name, field in (("geoip.dat", "geoIPBase64"), ("geosite.dat", "geoSiteBase64")):
         source = root / "inputs/geodata" / name
@@ -367,6 +380,22 @@ def _provider_inputs(host, root, manifest, physical, proxy=None):
             proxyEndpointIPv4=proxy["peerIPv4"],
             proxyEndpointPorts=proxy["peerPorts"],
         )
+    if hy2_hop_witness:
+        if (
+            proxy is None
+            or manifest["profileID"] not in HY2_HOP_WITNESS_PROFILES
+            or manifest.get("preflightOnly") is not False
+            or manifest["mode"] not in ("js", "mixed")
+            or manifest["acceptanceWindowID"]
+            != manifest["profileID"] + "::" + manifest["mode"]
+        ):
+            raise ValueError(
+                "Hysteria2 hop witness requires an exact formal hop window"
+            )
+        spec["hy2HopWitness"] = {
+            "windowID": manifest["windowID"],
+            "acceptanceWindowID": manifest["acceptanceWindowID"],
+        }
     receipt = _command(host, "stage", input_data=json.dumps(spec | encoded).encode())
     window = Path(receipt["windowPath"])
     launch, final = Path(receipt["launchFile"]), Path(receipt["receiptFile"])
@@ -379,6 +408,100 @@ def _provider_inputs(host, root, manifest, physical, proxy=None):
     ):
         raise ValueError("App Group staging returned a different benchmark owner")
     return window, launch, final
+
+
+def _export_hy2_hop_witness(root, manifest, proxy, final, epoch):
+    if epoch is None:
+        raise ValueError(
+            "Hysteria2 hop witness requires the admitted provider identity"
+        )
+    extension = final["networkExtension"]
+    lifecycle = final["coreLifecycle"]
+    provider = dict(
+        zip(
+            ("pid", "processStartSeconds", "processStartMicroseconds"),
+            epoch,
+            strict=True,
+        )
+    )
+    if (
+        any(extension.get(key) != value for key, value in provider.items())
+        or extension.get("joined") is not True
+        or extension.get("disconnected") is not True
+        or extension.get("freshWindow") is not True
+        or extension.get("forcedTermination") is not False
+        or extension.get("shutdown", {}).get("utunFlagsRestored") is not True
+        or lifecycle.get("stopOK") is not True
+        or lifecycle.get("destroyOK") is not True
+    ):
+        raise ValueError("Hysteria2 hop witness requires the joined window provider")
+    expected = {
+        "windowID": manifest["windowID"],
+        "acceptanceWindowID": manifest["acceptanceWindowID"],
+        "profileID": manifest["profileID"],
+        "processingMode": manifest["mode"],
+        "peerIPv4": proxy["peerIPv4"],
+        "candidatePorts": proxy["peerPorts"],
+    }
+    witness = final.get("hy2HopWitness")
+    if (
+        not isinstance(witness, dict)
+        or set(witness) != expected.keys() | {"receiptBase64"}
+        or any(witness[key] != value for key, value in expected.items())
+    ):
+        raise ValueError("Hysteria2 hop witness does not match the owned run")
+    encoded = witness["receiptBase64"]
+    limit = HY2_HOP_MAX_ROWS * HY2_HOP_MAX_ROW_BYTES
+    if not isinstance(encoded, str) or not 0 < len(encoded) <= 4 * ((limit + 2) // 3):
+        raise ValueError("Hysteria2 hop witness exceeds its transfer bound")
+    data = base64.b64decode(encoded, validate=True)
+    rows = data.splitlines(keepends=True)
+    if (
+        not 0 < len(data) <= limit
+        or not 0 < len(rows) <= HY2_HOP_MAX_ROWS
+        or any(
+            not row.endswith(b"\n") or not 1 < len(row) <= HY2_HOP_MAX_ROW_BYTES
+            for row in rows
+        )
+    ):
+        raise ValueError("Invalid bounded Hysteria2 hop witness file")
+    directory = os.open(
+        root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    )
+    try:
+        metadata = os.fstat(directory)
+        if metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o700:
+            raise ValueError(
+                "Hysteria2 hop witness export requires the private run root"
+            )
+        descriptor = os.open(
+            PATH_RECEIPT,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=directory,
+        )
+        try:
+            with os.fdopen(descriptor, "wb") as output:
+                os.fchmod(output.fileno(), 0o600)
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+        except BaseException:
+            os.unlink(PATH_RECEIPT, dir_fd=directory)
+            raise
+    finally:
+        os.close(directory)
+    return expected | {
+        "schemaVersion": 1,
+        "runID": manifest["runID"],
+        "clock": "CLOCK_MONOTONIC",
+        "sourceFile": PATH_RECEIPT,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "observerJoined": True,
+        "owned": True,
+        "stopped": True,
+        "provider": provider,
+    }
 
 
 def _wait_restored(guard, baseline, interface):
@@ -405,9 +528,11 @@ def _run_tunnel(
     epochs,
     proxy=None,
     clock_boundaries=(),
+    *,
+    hy2_hop_witness=False,
 ):
     window, launch_file, receipt_file = _provider_inputs(
-        host, root, manifest, physical, proxy
+        host, root, manifest, physical, proxy, hy2_hop_witness=hy2_hop_witness
     )
     record["providerScratch"] = str(window)
     interface = None
@@ -480,6 +605,15 @@ def _run_tunnel(
                 }
             )
             record["driver"] = driver
+            if hy2_hop_witness:
+                try:
+                    record["hy2HopClientWitness"] = _export_hy2_hop_witness(
+                        root / "inputs", manifest, proxy, final, epoch
+                    )
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    record["hy2HopClientWitness"] = {
+                        "failureKind": type(error).__name__
+                    }
         except (
             OSError,
             ValueError,
@@ -602,6 +736,7 @@ def run_window(
         },
     }
     prepared = manifest = None
+    hy2_hop_witness = getattr(args, "hy2_hop_witness", False) and not preflight
     try:
         record["candidatePorts"] = list(validate_profile_ports(profile))
         record["portPreflightBeforeResources"] = True
@@ -693,6 +828,7 @@ def run_window(
                     controller_port=controller_port,
                     preflight_only=preflight,
                     group_id=group_id,
+                    native_hop_ack_witness=hy2_hop_witness,
                 )
                 record["preparation"] = prepared
                 manifest = _json(root / "inputs/manifest.json")
@@ -720,6 +856,8 @@ def run_window(
                 observed = observe_peer_window(peer, manifest, "before")
                 if observed["verified"] is not True:
                     raise ValueError("proxy peer identity failed before the window")
+                if hy2_hop_witness:
+                    observe_macos_hop_ports(peer, profile, observed)
                 baseline = guard.preflight()
                 record["isolation"]["before"] = baseline.receipt
                 try:
@@ -735,9 +873,12 @@ def run_window(
                         args.provider_epochs,
                         peer,
                         clock_boundaries,
+                        hy2_hop_witness=hy2_hop_witness,
                     )
                 finally:
-                    observe_peer_window(peer, manifest, "after")
+                    observed = observe_peer_window(peer, manifest, "after")
+                    if hy2_hop_witness:
+                        observe_macos_hop_ports(peer, profile, observed)
             for origin in origins:
                 origin.observe("after")
             if not preflight and args.reference_build is not None:
@@ -778,6 +919,20 @@ def run_window(
                 mac_full_runtime.attach_observations(
                     record, manifest, actual_sends=True
                 )
+                if hy2_hop_witness:
+                    client = record["driver"].get("client") or {}
+                    receipts, receipt_identity = collect_origin_receipts(
+                        client, manifest
+                    )
+                    record["peer"]["hopBusiness"] = verify_native_hop_business(
+                        root / "inputs",
+                        record,
+                        manifest,
+                        prepared["acceptanceManifest"],
+                        receipts,
+                        receipt_identity,
+                    )
+                    client.pop("nativeHopAckWitness", None)
                 if preflight and profile.name != "direct":
                     diagnostic = record["diagnosticCheck"]
                     diagnostic["checks"]["proxyPeerIdentityAndLifecycle"] = (
@@ -995,6 +1150,7 @@ def main(argv=None):
     parser.add_argument("--physical-interface")
     parser.add_argument("--mode", choices=("js", "mixed"))
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--hy2-hop-witness", action="store_true")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--profile", default="direct")
     selection.add_argument("--first-round", action="store_true")
@@ -1036,6 +1192,14 @@ def main(argv=None):
         queue = [(True, *row) for row in formal]
         if not args.preflight_only:
             queue.extend((False, *row) for row in formal)
+    if args.hy2_hop_witness and (
+        not args.apple_container_image
+        or not any(not row[0] for row in queue)
+        or any(row[1] not in HY2_HOP_WITNESS_PROFILES for row in queue)
+    ):
+        parser.error(
+            "--hy2-hop-witness requires formal Apple Container HY2 hop windows"
+        )
     proxy = any(row[1] != "direct" for row in queue)
     if proxy and args.peer_artifacts is None:
         parser.error("proxy pressure requires the frozen official --peer-artifacts")
@@ -1104,6 +1268,10 @@ def main(argv=None):
     if args.vm_config and args.physical_interface is None:
         args.physical_interface = _route_lookup(aliases[0]).interface
     ne_build, extension = _build_record(args.ne_build, args.source, generator=False)
+    if args.hy2_hop_witness != (
+        ne_build.get("hy2HopWitnessFeature") == HY2_HOP_WITNESS_FEATURE
+    ):
+        raise ValueError("the signed NE build and requested HY2 hop witness differ")
     if (
         Path(ne_build["hostPath"]) != args.host
         or sha256(args.host) != ne_build["hostSHA256"]
@@ -1135,6 +1303,11 @@ def main(argv=None):
         "peerArtifactsSHA256": args.peer_artifact_inventory,
         "referenceSHA256": (args.reference_build or {}).get("binarySHA256"),
         "referenceImage": args.reference_image,
+        **(
+            {"hy2HopWitnessFeature": HY2_HOP_WITNESS_FEATURE}
+            if args.hy2_hop_witness
+            else {}
+        ),
         "excluded": ["direct::js", "direct::mixed"] if batch else [],
         "startAt": args.start_at,
         "skippedPrefix": skipped_prefix,

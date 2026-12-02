@@ -2,7 +2,7 @@
 use crate::{
     full_pacer::{Admission, Slot},
     generator_policy_observation::{FreshOwnedThreadRole, OwnedThreadStartReceipt, ThreadPolicy},
-    udp_io::{UdpIo, UdpSendScratch, UdpSender},
+    udp_io::{UdpIo, UdpSendScratch, UdpSender, monotonic_ns},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -12,7 +12,10 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -60,6 +63,102 @@ impl Flow {
             self.origin,
             self.base_port + (sequence % u32::from(self.destinations)) as u16,
         ))
+    }
+}
+
+// A 60-second window has fewer than 98,304 packets per upload flow. Sample
+// every 128th packet, staggering the four proxied upload flows.
+const HOP_SAMPLE_STRIDE: u32 = 128;
+const HOP_SAMPLES_PER_FLOW: usize = 768;
+
+#[derive(Default)]
+struct HopSample {
+    send_ns: AtomicU64,
+    ack_ns: AtomicU64,
+    ack_in_active: AtomicBool,
+}
+
+struct HopFlowSamples {
+    flow: usize,
+    source: SocketAddr,
+    offset: u32,
+    samples: Box<[HopSample]>,
+}
+
+pub(crate) struct NativeHopWitness {
+    flows: Vec<HopFlowSamples>,
+    timestamp_errors: AtomicU64,
+}
+
+impl NativeHopWitness {
+    pub(crate) fn new(flows: &[Flow]) -> Self {
+        Self {
+            flows: flows
+                .iter()
+                .filter(|flow| flow.branch == "miss" && flow.direction == "up")
+                .enumerate()
+                .map(|(index, flow)| HopFlowSamples {
+                    flow: flow.flow,
+                    source: flow.source(),
+                    offset: index as u32 * HOP_SAMPLE_STRIDE / 4,
+                    samples: (0..HOP_SAMPLES_PER_FLOW)
+                        .map(|_| HopSample::default())
+                        .collect(),
+                })
+                .collect(),
+            timestamp_errors: AtomicU64::new(0),
+        }
+    }
+
+    fn sample(&self, flow: usize, sequence: u32) -> Option<&HopSample> {
+        let flow = self.flows.iter().find(|row| row.flow == flow)?;
+        let sequence = sequence.checked_sub(flow.offset)?;
+        if sequence % HOP_SAMPLE_STRIDE != 0 {
+            return None;
+        }
+        flow.samples.get((sequence / HOP_SAMPLE_STRIDE) as usize)
+    }
+
+    fn record_timestamp(&self, field: &AtomicU64, time: Option<u64>) {
+        if let Some(ns) = time.filter(|ns| *ns != 0) {
+            // Each field has one writer. Preserve the earliest validated ACK.
+            let _ = field.compare_exchange(0, ns, Ordering::Relaxed, Ordering::Relaxed);
+        } else {
+            self.timestamp_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn receipt(&self, observer_joined: bool) -> Value {
+        // Active membership comes from the existing local sender/receiver
+        // boundaries. The timestamps and Core path events share the Mac clock.
+        let samples = self
+            .flows
+            .iter()
+            .flat_map(|flow| {
+                flow.samples
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, sample)| {
+                        let send = sample.send_ns.load(Ordering::Relaxed);
+                        let ack = sample.ack_ns.load(Ordering::Relaxed);
+                        (send != 0).then(|| {
+                            json!({
+                                "source": flow.source.to_string(), "flow": flow.flow,
+                                "sequence": index as u32 * HOP_SAMPLE_STRIDE + flow.offset,
+                                "sendNS": send, "ackNS": (ack != 0).then_some(ack),
+                                "sendInActive": true,
+                                "ackInActive": (ack != 0).then(|| sample.ack_in_active.load(Ordering::Relaxed)),
+                            })
+                        })
+                    })
+            })
+            .collect::<Vec<_>>();
+        json!({"schemaVersion": 1, "clock": "CLOCK_MONOTONIC",
+            "scope": "miss-up", "observerJoined": observer_joined,
+            "sendTimestampBasis": "before-successful-native-send",
+            "ackTimestampBasis": "after-validation-of-first-origin-business-ack",
+            "sampleStride": HOP_SAMPLE_STRIDE, "sampleLimitPerFlow": HOP_SAMPLES_PER_FLOW,
+            "timestampErrors": self.timestamp_errors.load(Ordering::Relaxed), "samples": samples})
     }
 }
 
@@ -333,6 +432,7 @@ pub(crate) fn start_receiver(
     active_end: Instant,
     drain_end: Instant,
     stop: CancellationToken,
+    witness: Option<Arc<NativeHopWitness>>,
 ) -> JoinHandle<Value> {
     tokio::spawn(async move {
         let mut seen: Vec<_> = if wire.raw_measurement {
@@ -406,6 +506,20 @@ pub(crate) fn start_receiver(
             if flow.direction == "up" {
                 if kind == 4 && matches!(status, 1 | 2) {
                     ack[index] += 1;
+                    // Status 1 is the origin's first accepted business data,
+                    // after the existing exact endpoint/tag/token/hash checks.
+                    if status == 1
+                        && let Some(witness) = &witness
+                        && let Some(sample) = witness.sample(id, sequence)
+                        && sample.ack_ns.load(Ordering::Relaxed) == 0
+                    {
+                        let timestamp = monotonic_ns();
+                        sample.ack_in_active.store(
+                            now >= start && Instant::now() < active_end,
+                            Ordering::Relaxed,
+                        );
+                        witness.record_timestamp(&sample.ack_ns, timestamp);
+                    }
                 } else {
                     bad += 1;
                 }
@@ -478,6 +592,7 @@ struct BusinessSlotSender {
     planned_final: Option<Slot>,
     stop: CancellationToken,
     scratch: UdpSendScratch,
+    witness: Option<Arc<NativeHopWitness>>,
 }
 impl SlotSender for BusinessSlotSender {
     fn final_slot_plan(&self) -> Option<Slot> {
@@ -487,6 +602,25 @@ impl SlotSender for BusinessSlotSender {
         async move {
             // Queued slots contain no bodies. Only this datagram holds the borrow.
             let record = self.wire.packet(1, self.flow.flow, slot.sequence);
+            if let Some(witness) = &self.witness
+                && let Some(sample) = witness.sample(self.flow.flow, slot.sequence)
+            {
+                let before = self
+                    .sender
+                    .send_to_before_observed::<true>(
+                        self.flow.source(),
+                        self.flow.destination(slot.sequence),
+                        &record,
+                        self.active_end,
+                        &self.stop,
+                    )
+                    .await?;
+                // The ordinary slot guard already proved the start edge.
+                if Instant::now() < self.active_end {
+                    witness.record_timestamp(&sample.send_ns, before);
+                }
+                return Ok(());
+            }
             self.sender
                 .send_to_before_with_scratch(
                     self.flow.source(),
@@ -535,6 +669,7 @@ pub(crate) fn sender_job_planned(
     active_end: Instant,
     stop: CancellationToken,
     planned_final: Option<Slot>,
+    witness: Option<Arc<NativeHopWitness>>,
 ) -> SenderJob {
     let id = flow.flow;
     let branch = flow.branch.clone();
@@ -548,6 +683,7 @@ pub(crate) fn sender_job_planned(
         // Preallocate one bounded pair during owner construction, never one
         // body/frame per queued Slot. Linux uses a zero-storage native marker.
         scratch: UdpSendScratch::new(),
+        witness,
     };
     // Construct only: consume_slots and its timers are first polled by the
     // selected owner, never tokio::spawn on the original parent runtime.

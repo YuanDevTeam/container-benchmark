@@ -53,6 +53,9 @@ private enum Controller {
             LaunchSpec.self, from: PrivateFiles.read(launchURL, owner: getuid(), limit: 65536)
         )
         try launch.validate(owner: getuid())
+        if launch.hy2HopWitness != nil {
+            _ = try StagedWindow.checkedWindow(launchURL)
+        }
         guard !FileManager.default.fileExists(atPath: launch.receiptFile) else {
             throw TestFailure("Benchmark receipt already exists")
         }
@@ -196,7 +199,57 @@ private enum Controller {
         provider["disconnected"] = true
         receipt["networkExtension"] = provider
         receipt["receiptFile"] = launch.receiptFile
+        if let witness = launch.hy2HopWitness {
+            do {
+                receipt["hy2HopWitness"] = try hy2HopReceipt(launch, witness, receipt, provider)
+            } catch {
+                // Preserve the independently collected stop and cleanup receipt.
+                receipt["hy2HopWitnessUnavailable"] = true
+            }
+        }
         return receipt
+    }
+
+    private static func hy2HopReceipt(
+        _ launch: LaunchSpec, _ witness: Hy2HopWitnessLaunch,
+        _ receipt: [String: Any], _ provider: [String: Any]
+    ) throws -> [String: Any] {
+        let scope = try witness.scope()
+        let lifecycle = receipt["coreLifecycle"] as? [String: Any]
+        let shutdown = provider["shutdown"] as? [String: Any]
+        guard provider["disconnected"] as? Bool == true,
+              provider["joined"] as? Bool == true, provider["freshWindow"] as? Bool == true,
+              provider["forcedTermination"] as? Bool == false,
+              lifecycle?["stopOK"] as? Bool == true, lifecycle?["destroyOK"] as? Bool == true,
+              shutdown?["utunFlagsRestored"] as? Bool == true,
+              let peer = launch.proxyEndpointIPv4 else {
+            throw TestFailure("Hysteria2 hop witness provider did not join cleanly")
+        }
+        let receiptURL = launch.hy2HopReceiptURL
+        try TunnelTest.requireBenchmarkPath(receiptURL)
+        let data = try PrivateFiles.read(
+            receiptURL, owner: getuid(),
+            limit: Hy2HopWitnessLaunch.maxRows * Hy2HopWitnessLaunch.maxRowBytes, mode: 0o600
+        )
+        let lines = data.split(separator: 0x0a, omittingEmptySubsequences: false)
+        guard (2...(Hy2HopWitnessLaunch.maxRows + 1)).contains(lines.count), lines.last?.isEmpty == true,
+              lines.dropLast().allSatisfy({ (1..<Hy2HopWitnessLaunch.maxRowBytes).contains($0.count) }),
+              let first = lines.first else {
+            throw TestFailure("Invalid bounded Hysteria2 hop witness file")
+        }
+        let start = try TunnelTest.dictionary(Data(first))
+        guard start["event"] as? String == "generation_start", start["peer"] as? String == peer else {
+            throw TestFailure("Hysteria2 hop witness did not start on the owned peer")
+        }
+        return [
+            "windowID": witness.windowID,
+            "acceptanceWindowID": witness.acceptanceWindowID,
+            "profileID": scope.profileID,
+            "processingMode": scope.mode,
+            "peerIPv4": peer,
+            "candidatePorts": scope.ports,
+            "receiptBase64": data.base64EncodedString(),
+        ]
     }
 
     @MainActor

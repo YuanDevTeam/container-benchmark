@@ -33,6 +33,13 @@ class ServerVmNetworkTests(unittest.TestCase):
                         "scope": "global",
                         "dynamic": True,
                     },
+                    {
+                        "family": "inet",
+                        "local": "192.168.8.31",
+                        "scope": "global",
+                        "dynamic": True,
+                        "label": interface + ":vne",
+                    },
                 ],
             }
 

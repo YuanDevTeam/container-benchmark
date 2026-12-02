@@ -182,6 +182,7 @@ def fixture():
     client = {
         "windowID": "w-test",
         "formalWindow": True,
+        "preflightOnly": False,
         "httpFlows": client_rows,
         "originReceipts": receipts,
         "evidence": {"httpCells": native_cells},
@@ -211,7 +212,7 @@ def fixture():
     record = {
         "preparation": prepared,
         "candidatePorts": [],
-        "driver": {"client": client, "windowID": "w-test", "diagnostic": False},
+        "driver": {"client": client, "windowID": "w-test"},
         "origins": origins,
         "peer": {"status": "NOT_APPLICABLE", "joined": True},
         "build": {"verified": True, "diagnosticOnly": False, "record": deepcopy(build)},
@@ -229,6 +230,59 @@ def fixture():
 
 
 class MacFullCollectTests(unittest.TestCase):
+    def test_native_pacing_and_signal_receipts_match_formal_ne(self):
+        public, manifest, record, build = fixture()
+        driver = record["driver"]
+        driver["nativeIO"] = {"signalTaskJoined": True, "joined": True}
+        driver["coreLifecycle"] = {"stopOK": True, "destroyOK": True}
+        driver["networkExtension"] = {
+            "joined": True,
+            "disconnected": True,
+            "forcedTermination": False,
+        }
+        record["driverProcess"] = dict.fromkeys(
+            ("joined", "processGroupEmpty", "outputReaderJoined"), True
+        )
+        record["routing"] = {"joined": True}
+        client = driver["client"]
+        for key, role in (("pacing", "business"), ("dns", "dns")):
+            client[key] = {
+                "pacingTimer": {"backend": "ordinary", "healthy": True},
+            }
+            receipt = {
+                "schemaVersion": 1,
+                "kind": "qos",
+                "ownerRole": role,
+                "healthy": True,
+                "cleanupReturned": True,
+                "nativePolicyRequested": False,
+                "selfPortAcquired": False,
+            }
+            if key == "dns":
+                client[key]["pacingTimer"]["threadScheduling"] = receipt
+            else:
+                client[key].update(batchLimit=16, threadScheduling=receipt)
+        client["dns"]["runtimeOwner"] = {"kind": "dedicated"} | dict.fromkeys(
+            (
+                "threadCreated",
+                "runtimeCreated",
+                "resultReceived",
+                "nativeThreadJoined",
+                "runtimeDropped",
+                "healthy",
+            ),
+            True,
+        )
+        bound = bind_window(public, record["preparation"], build, "8" * 64, record)
+        evidence = collect(bound, manifest, record)
+        self.assertIs(evidence["input"]["ownerReceiptsValid"], True)
+        self.assertIs(evidence["lifecycle"]["allOwnersJoined"], True)
+        client["dns"]["pacingTimer"]["threadScheduling"]["nativePolicyRequested"] = True
+        driver["nativeIO"]["signalTaskJoined"] = False
+        evidence = collect(bound, manifest, record)
+        self.assertIs(evidence["input"]["ownerReceiptsValid"], False)
+        self.assertIs(evidence["lifecycle"]["allOwnersJoined"], False)
+
     @staticmethod
     def add_partial_boundary(record):
         row = next(

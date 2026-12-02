@@ -397,8 +397,18 @@ pub(crate) struct Control {
     pub(crate) branch: String,
     address: SocketAddr,
     token: String,
+    dialer: Option<ControlDialer>,
     pub(crate) clock: ClockMap,
 }
+
+pub(crate) type ControlDialer = std::sync::Arc<
+    dyn Fn(
+            SocketAddr,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<TcpStream>> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl Control {
     pub(crate) fn new(
@@ -406,6 +416,7 @@ impl Control {
         address: SocketAddr,
         token: String,
         epoch: Instant,
+        dialer: Option<ControlDialer>,
     ) -> io::Result<Self> {
         if !matches!(branch.as_str(), "hit" | "miss")
             || !address.ip().is_ipv4()
@@ -421,6 +432,7 @@ impl Control {
             branch,
             address,
             token,
+            dialer,
             clock: ClockMap::new(epoch),
         })
     }
@@ -443,7 +455,10 @@ impl Control {
             body.len()
         );
         timeout(Duration::from_secs(5), async {
-            let mut stream = TcpStream::connect(self.address).await?;
+            let mut stream = match &self.dialer {
+                Some(dialer) => dialer(self.address).await?,
+                None => TcpStream::connect(self.address).await?,
+            };
             stream.write_all(request.as_bytes()).await?;
             stream.write_all(&body).await?;
             stream.flush().await?;

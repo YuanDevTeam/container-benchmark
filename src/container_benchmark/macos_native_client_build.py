@@ -1,0 +1,119 @@
+"""Build the private macOS real-NE workload generator from the Core lock."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+from .inputs import save, sha256, source_identity
+from .mac_full_linux_reference import shared_sources
+from .mac_full_plan import digest
+from .mac_http_h2_source import h2_source
+from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
+
+PACKAGE = "macos-native-client"
+FIXTURE = FIXTURE_ROOT / "macos_native_client"
+COMMON = FIXTURE_ROOT / "mac_http" / "src"
+UDP = FIXTURE_ROOT / "mac_full_reference" / "src" / "udp_io.rs"
+
+
+def _lock_packages(path):
+    return {
+        (row["name"], row["version"], row.get("source"), row.get("checksum"))
+        for row in tomllib.loads(path.read_text())["package"]
+    }
+
+
+def build(root, source, *, release=True):
+    if sys.platform != "darwin":
+        raise RuntimeError("macOS generator must be built on Darwin")
+    source = Path(source).resolve(strict=True)
+    selected_h2 = h2_source(source)
+    core_identity = source_identity(source)
+    benchmark_identity = source_identity(BENCHMARK_ROOT)
+    root = Path(root).resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=False)
+    crate = root / "client"
+    shutil.copytree(FIXTURE / "src", crate / "src")
+    shutil.copyfile(FIXTURE / "Cargo.toml.in", crate / "Cargo.toml")
+    adapter_hash = sha256(UDP)
+    (root / "adapter").mkdir()
+    shutil.copyfile(UDP, root / "adapter" / "udp_io.rs")
+    common = shared_sources(COMMON)
+    for name, expected in common.items():
+        target = root / "shared" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(COMMON / name, target)
+        if sha256(target) != expected:
+            raise RuntimeError("shared generator source changed during staging")
+    if sha256(root / "adapter" / "udp_io.rs") != adapter_hash:
+        raise RuntimeError("shared UDP adapter changed during staging")
+    lock = source / "Cargo.lock"
+    original = _lock_packages(lock)
+    shutil.copyfile(lock, crate / "Cargo.lock")
+    subprocess.run(
+        ["cargo", "update", "--workspace", "--offline", "--quiet"],
+        cwd=crate,
+        check=True,
+    )
+    resolved = _lock_packages(crate / "Cargo.lock")
+    if resolved - original != {(PACKAGE, "0.1.0", None, None)}:
+        raise RuntimeError("generator changed a dependency identity from the Core lock")
+    profile = ["--release"] if release else []
+    target = crate / "target"
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--offline",
+            "--locked",
+            "--target-dir",
+            str(target),
+            *profile,
+        ],
+        cwd=crate,
+        check=True,
+    )
+    binary = target / ("release" if release else "debug") / PACKAGE
+    if not binary.is_file():
+        raise RuntimeError("cargo did not produce the expected native generator")
+    record = {
+        "schemaVersion": 1,
+        "source": core_identity,
+        "benchmarkSource": benchmark_identity,
+        "kind": "macos-ne-native-generator",
+        "profile": "release" if release else "debug",
+        "binaryPath": str(binary),
+        "binarySHA256": sha256(binary),
+        "h2Source": selected_h2,
+        "sharedSources": common,
+        "sharedSourcesSHA256": digest(common),
+        "adapterSHA256": adapter_hash,
+        "fixtureSources": {
+            path.relative_to(FIXTURE).as_posix(): sha256(path)
+            for path in sorted(FIXTURE.rglob("*"))
+            if path.is_file()
+        },
+        "lockSHA256": sha256(crate / "Cargo.lock"),
+        "builderJoinedBeforeLoad": True,
+    }
+    save(root / "build.json", record)
+    return record
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--source", required=True)
+    parser.add_argument("--debug", action="store_true")
+    args = parser.parse_args()
+    print(json.dumps(build(args.root, args.source, release=not args.debug), indent=2))
+
+
+if __name__ == "__main__":
+    main()

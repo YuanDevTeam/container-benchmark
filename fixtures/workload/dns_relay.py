@@ -296,7 +296,7 @@ def configuration(path):
     if path.stat().st_size > 16384:
         raise ValueError("relay configuration too large")
     config = json.loads(path.read_text())
-    if set(config) != {
+    required = {
         "runID",
         "nonce",
         "frontFD",
@@ -304,8 +304,16 @@ def configuration(path):
         "backendAddress",
         "readyPath",
         "resultPath",
-    }:
+    }
+    if not required <= set(config) <= required | {"backendInterface"}:
         raise ValueError("relay configuration fields")
+    interface = config.get("backendInterface")
+    if interface is not None and (
+        sys.platform != "darwin"
+        or not isinstance(interface, str)
+        or re.fullmatch(r"en[0-9]+", interface) is None
+    ):
+        raise ValueError("relay requires an explicit Darwin physical interface")
     if (
         not isinstance(config["runID"], str)
         or re.fullmatch(r"[0-9a-f]{32}", config["runID"]) is None
@@ -364,6 +372,12 @@ def serve(config):
         front.setblocking(False)
         backend = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         state.stats["backendSocketsCreated"] += 1
+        if interface := config.get("backendInterface"):
+            index = socket.if_nametoindex(interface)
+            # Darwin in.h IP_BOUND_IF uses a native unsigned interface index.
+            backend.setsockopt(socket.IPPROTO_IP, 25, index)
+            if backend.getsockopt(socket.IPPROTO_IP, 25) != index:
+                raise RuntimeError("relay backend socket is not physically scoped")
         backend.bind(("0.0.0.0", 0))
         backend.connect(state.backend_address)
         backend.setblocking(False)

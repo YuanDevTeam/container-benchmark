@@ -314,6 +314,7 @@ class PrivateCleanupTests(unittest.TestCase):
                     (root / name / "synthetic-private").write_text("fixture-only")
                 record = {
                     "preflightOnly": True,
+                    "isolation": {"restored": True},
                     "origins": {
                         "hit": {"joined": condition != "live-vm"},
                         "miss": {"joined": True},

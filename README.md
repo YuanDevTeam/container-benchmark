@@ -237,4 +237,4 @@ uv run --locked ruff format --check .
 
 ## macOS 综合压力
 
-`mac_full_campaign --list` 离线列出纯 JS 和 JS 加内置规则窗口。仓库保留负载、验收、分组、断点与 Linux Mihomo 对照逻辑。实际执行需要接入 macOS NE 测试宿主。 [Mac 全负载压力](docs/mac-full-pressure.md)
+`mac_full_campaign --list` 离线列出纯 JS 和 JS 加内置规则窗口。`macos_ne_direct` 使用签名的 macOS NE 测试宿主执行 DIRECT 两窗预检和正式测量。 [Mac 全负载压力](docs/mac-full-pressure.md)

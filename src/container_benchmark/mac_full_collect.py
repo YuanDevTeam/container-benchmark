@@ -24,7 +24,6 @@ from .mac_full_plan import (
     validate_manifest,
 )
 from .mac_memory import evaluate as evaluate_memory
-from .mac_timer_scheduling import snapshot_valid
 
 
 def _mapping(value):
@@ -788,84 +787,21 @@ def _joined_cleanup(cleanup, *, allow_truncated_logs=False):
     return _all(checks) if processes else None
 
 
-def _owner_receipt(receipt, role, period):
+def _owner_receipt(receipt, role):
     receipt = _mapping(receipt)
     if not receipt:
         return None
-    checks = [
-        _eq(receipt.get("schemaVersion"), 1),
-        _eq(receipt.get("kind"), "time-constraint"),
-        _eq(receipt.get("ownerRole"), role),
-    ]
-    checks += [
-        _flag(receipt.get(key))
-        for key in (
-            "healthy",
-            "cleanupReturned",
-            "nativePolicyRequested",
-            "selfPortAcquired",
-            "setterAttempted",
-            "baselineOK",
-            "applyReadbackOK",
-            "endReadbackOK",
-            "resetReadbackOK",
-            "finishThreadMatchesCreator",
-        )
-    ]
-    checks += [
-        _eq(receipt.get(key), 0)
-        for key in (
-            "creatorThreadIDReturnCode",
-            "finishThreadIDReturnCode",
-            "setReturnCode",
-            "resetReturnCode",
-            "deallocateReturnCode",
-        )
-    ]
-    creator, finisher = (
-        receipt.get("creatorNativeThreadID"),
-        receipt.get("finishNativeThreadID"),
+    return _all(
+        [
+            _eq(receipt.get("schemaVersion"), 1),
+            _eq(receipt.get("kind"), "qos"),
+            _eq(receipt.get("ownerRole"), role),
+            _flag(receipt.get("healthy")),
+            _flag(receipt.get("cleanupReturned")),
+            _eq(receipt.get("nativePolicyRequested"), False),
+            _eq(receipt.get("selfPortAcquired"), False),
+        ]
     )
-    checks.append(
-        creator == finisher and creator > 0
-        if type(creator) is int and type(finisher) is int
-        else None
-    )
-    checks += [
-        _eq(receipt.get(key), value)
-        for key, value in (
-            ("periodNanoseconds", period),
-            ("computationNanoseconds", 50000),
-            ("constraintNanoseconds", 100000),
-        )
-    ]
-    timebase = _mapping(receipt.get("timebase"))
-    numer, denom = timebase.get("numer"), timebase.get("denom")
-    if type(numer) is int and numer > 0 and type(denom) is int and denom > 0:
-        wanted = {
-            key: (value * denom + numer - 1) // numer
-            for key, value in (
-                ("period", period),
-                ("computation", 50000),
-                ("constraint", 100000),
-            )
-        }
-        wanted["preemptible"] = 1
-        checks.append(_eq(timebase.get("returnCode"), 0))
-        checks.extend(
-            snapshot_valid(receipt.get(key), wanted, ordinary=ordinary)
-            if key in receipt
-            else None
-            for key, ordinary in (
-                ("baseline", True),
-                ("applied", False),
-                ("policyBeforeReset", False),
-                ("reset", True),
-            )
-        )
-    else:
-        checks.append(None)
-    return _all(checks)
 
 
 def _cpu(usage, wall):
@@ -1098,9 +1034,9 @@ def collect(public_manifest, driver_manifest, run_record):
         ),
     )
     pacing, dns = _mapping(client.get("pacing")), _mapping(client.get("dns"))
-    business_owner = _owner_receipt(pacing.get("threadScheduling"), "business", 200000)
+    business_owner = _owner_receipt(pacing.get("threadScheduling"), "business")
     dns_owner = _owner_receipt(
-        _mapping(dns.get("pacingTimer")).get("threadScheduling"), "dns", 1000000
+        _mapping(dns.get("pacingTimer")).get("threadScheduling"), "dns"
     )
     dns_runtime = _mapping(dns.get("runtimeOwner"))
     runtime_valid = _all(
@@ -1119,17 +1055,13 @@ def collect(public_manifest, driver_manifest, run_record):
             ],
         ]
     )
-    evidence["ttc"] = {
+    evidence["pacingOwners"] = {
         "available": bool(pacing or dns),
         "businessOwner": business_owner,
         "dnsOwner": dns_owner,
         "dedicatedDNSRuntime": runtime_valid,
-        "businessPeriodNanoseconds": _mapping(pacing.get("threadScheduling")).get(
-            "periodNanoseconds"
-        ),
         "businessBatchLimit": pacing.get("batchLimit"),
-        "nativeReadbacksRequired": True,
-        "nominalNotHardCPUCap": True,
+        "scheduling": "qos",
     }
     evidence["input"]["ownerReceiptsValid"] = _all(
         [
@@ -1137,14 +1069,17 @@ def collect(public_manifest, driver_manifest, run_record):
             dns_owner,
             runtime_valid,
             _eq(pacing.get("batchLimit"), 16),
+            _eq(_mapping(pacing.get("pacingTimer")).get("backend"), "ordinary"),
             _flag(_mapping(pacing.get("pacingTimer")).get("healthy")),
+            _eq(_mapping(dns.get("pacingTimer")).get("backend"), "ordinary"),
+            _flag(_mapping(dns.get("pacingTimer")).get("healthy")),
         ]
     )
     evidence["input"]["clockMappingValid"] = clocks
     evidence["input"]["available"] = _all(
         [
             _flag(evidence["input"].get("available")),
-            _eq(driver.get("diagnostic"), False),
+            _eq(client.get("preflightOnly"), False),
             _eq(client.get("formalWindow"), True),
         ]
     )
@@ -1461,7 +1396,8 @@ def collect(public_manifest, driver_manifest, run_record):
                 _flag(process.get("joined")),
                 _flag(process.get("processGroupEmpty")),
                 _flag(process.get("outputReaderJoined")),
-                _flag(driver.get("signalWatcherJoined")),
+                _flag(_mapping(driver.get("nativeIO")).get("signalTaskJoined")),
+                _flag(_mapping(driver.get("nativeIO")).get("joined")),
                 _flag(_mapping(client.get("owners")).get("joined")),
                 connection_drivers,
                 _flag(routing.get("joined")),

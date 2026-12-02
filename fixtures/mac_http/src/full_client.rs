@@ -12,7 +12,7 @@ use self::http::{Connection, FlowConnection};
 use crate::{
     Dialer,
     critical_timer::Backend,
-    full_control::Control,
+    full_control::{Control, ControlDialer},
     full_pacer::{Admission, FlowSpec, Pacer, Slot},
     full_udp,
     generator_policy_observation::ThreadPolicy,
@@ -416,6 +416,66 @@ impl Config {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) struct MacSocketPlan {
+    pub(crate) client: Ipv4Addr,
+    pub(crate) origins: BTreeSet<Ipv4Addr>,
+    pub(crate) controls: BTreeSet<std::net::SocketAddr>,
+    pub(crate) tcp: Vec<Option<std::net::SocketAddr>>,
+    pub(crate) udp: crate::udp_io::BoundDestinations,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_socket_plan(manifest: &Value) -> io::Result<MacSocketPlan> {
+    use std::net::SocketAddr;
+
+    let config = Config::parse(manifest)?;
+    if config.reference
+        || manifest["schemaVersion"] != 1
+        || manifest["serverBackend"] != "native-linux-vm"
+        || manifest["fixtureClientIPv4"] != "198.18.0.2"
+        || manifest["generatorThreadPolicy"] != "inherit"
+        || manifest["generatorTimerBackend"] != "ordinary"
+        || !manifest["preflightOnly"].is_boolean()
+        || manifest["diagnostic"] != manifest["preflightOnly"]
+    {
+        return Err(error(
+            "native Mac workload requires the exact isolated fixture manifest",
+        ));
+    }
+    Ok(MacSocketPlan {
+        client: config.client_ipv4,
+        origins: config.origins.iter().map(|origin| origin.ipv4).collect(),
+        controls: config
+            .origins
+            .iter()
+            .map(|origin| origin.control_address)
+            .collect(),
+        tcp: config
+            .flows
+            .iter()
+            .map(|flow| {
+                flow.target.map(|index| {
+                    let target = &config.targets[index];
+                    SocketAddr::from((target.ipv4, target.port))
+                })
+            })
+            .collect(),
+        udp: config
+            .udp_flows()
+            .into_iter()
+            .map(|flow| {
+                (
+                    SocketAddr::from((flow.client_ipv4, 54000 + flow.flow as u16)),
+                    (0..flow.destinations)
+                        .map(|offset| SocketAddr::from((flow.origin, flow.base_port + offset)))
+                        .collect(),
+                )
+            })
+            .collect(),
+    })
+}
+
 async fn http_flow(
     mut connection: FlowConnection,
     config: Arc<Config>,
@@ -646,8 +706,14 @@ pub async fn run(
     stop: CancellationToken,
     mut dns: Option<UdpIo>,
     mut business: Option<UdpIo>,
+    control_dialer: Option<ControlDialer>,
 ) -> io::Result<Value> {
     let config = Arc::new(Config::parse(manifest)?);
+    if !config.reference && control_dialer.is_none() {
+        return Err(error(
+            "Mac origin control requires an explicit physical socket dialer",
+        ));
+    }
     let owned_stop = stop.child_token();
     let epoch = Instant::now();
     let mut connections = Vec::<(Flow, FlowConnection)>::new();
@@ -709,6 +775,7 @@ pub async fn run(
                 origin.control_address,
                 origin.control_token.clone(),
                 epoch,
+                control_dialer.clone(),
             )?;
             control.sample_clock().await?;
             controls.push(control);

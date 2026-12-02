@@ -146,8 +146,7 @@ def workload(udp_capable: bool, udp_destinations: int = 64) -> dict:
             "udpIntervalNS": _ratio(38400) if udp_capable else None,
             "httpBusyBackpressureAllowed": True,
             "ownerModel": "business-pacer-plus-independent-dns-runtime",
-            "ttcQualification": "NATIVE_RECEIPTS_REQUIRED",
-            "combinedEventTTC": "DERIVE_FROM_BOUNDED_OWNER_BATCHES",
+            "ownerScheduling": "ordinary-qos",
         },
     }
 

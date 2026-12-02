@@ -1,6 +1,6 @@
 # 验证场景与验收口径
 
-既有 Linux 网络验收业务使用隔离容器中的真实 raw-IP TUN，保留 Controller、完整官方 CN GeoData、正常 CLI 与既定服务端选择。独立版本的 [Mac 全负载压力](mac-full-pressure.md) 定义 macOS NE 真实 utun 验收，当前保留离线筹备入口。Linux Mihomo real-TUN 提供独立的协议容量参考。当前默认只使用 1 Gbps。以下是场景选择和结果解释合同，不表示新增场景已经运行或通过；历史输入、FAIL／ERROR和通过清单保留原身份，不追溯改签。
+既有 Linux 网络验收业务使用隔离容器中的真实 raw-IP TUN，保留 Controller、完整官方 CN GeoData、正常 CLI 与既定服务端选择。[Mac 全负载压力](mac-full-pressure.md) 定义 macOS NE 真实 utun 验收，提供 DIRECT 实测和全量离线编排入口。Linux Mihomo real-TUN 提供独立的协议容量参考。当前默认只使用 1 Gbps。实测结论按负载、执行路径和版本分别记录，历史结果保留原有身份。
 
 ## 场景分层
 

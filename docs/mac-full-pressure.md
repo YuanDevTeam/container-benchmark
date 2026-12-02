@@ -1,6 +1,6 @@
 # Mac 全负载压力
 
-macOS 综合压力使用独立的包隧道 Network Extension（NE）和真实 utun。原站、DNS 后端与协议服务端运行在自有 Linux VM。当前代码提供离线计划、输入、验收和 Linux 对照组件，NE 执行宿主待接入。 [VM 服务端](server-vm.md)
+macOS 综合压力使用独立的包隧道 Network Extension（NE）进程和真实 utun。原站、DNS 后端与协议服务端运行在自有 Linux VM。P0 使用常规 Packet Tunnel App Extension，沿用 VoleVPN macOS 的 Bundle ID 和自动签名。 [测试宿主](../fixtures/macos_ne/README.md) · [VM 服务端](server-vm.md)
 
 ## 负载与指标
 
@@ -38,3 +38,7 @@ uv run --locked python -m container_benchmark.mac_full_campaign --list
 ## 主机隔离
 
 NE 的 IPv4 捕获仅包含本轮专用的合成业务地址及显式测试 DNS 地址。上游和控制连接走原出口。保持宿主默认路由、系统 DNS、代理、既有 VPN 和其他应用网络策略；测试域名和 CA 由测试发生器私有使用。确认设置前后默认网络路径一致，发现冲突或清理未完成时停止推进。ChatGPT 等应用的连接与正文不进入测试采集范围。
+
+`macos_ne_host_build` 以显式 Core 静态库构建和签名测试 App，`macos_native_client_build` 通过当前 Core 的 Cargo.lock 构建原生 socket 发生器。`macos_ne_direct` 接收两份构建记录、Linux 原站程序、固定 GeoData 和两份 VM 配置。管理配置使用 DHCP 租约，业务配置绑定本轮独占且与管理地址不同的 VM 地址。`--preflight-only` 只执行两个有限 P0 窗口。默认在两窗都通过隔离和业务前检后执行两个正式窗口。用相应模块的 `--help` 查看输入。Apple 签名和系统授权由本机 Xcode 及 Network Extension 提供。
+
+用 `--mode js` 或 `--mode mixed` 单独执行指定模式的预检和正式测量。始终复用同一个签名测试 App ID 和扩展 ID。升级时在原安装路径覆盖同一签名身份。测完断开测试 VPN 并清理当窗材料，保留测试 App 和 VPN 配置供后续复用。

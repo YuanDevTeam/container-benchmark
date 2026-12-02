@@ -266,6 +266,8 @@ def prepare(
     proxy_node=None,
     proxy_endpoint_ipv4=None,
     dns_upstream,
+    dns_socket_priority=None,
+    controller_port=CONTROLLER_PORT,
     ports=None,
     guest_root=GUEST_ROOT,
     preflight_only=False,
@@ -276,6 +278,8 @@ def prepare(
     profile_ports = validate_profiles_ports([profile])[profile.name]
     if type(preflight_only) is not bool:
         raise ValueError("preflight_only must be an explicit boolean")
+    if type(controller_port) is not int or not 1024 <= controller_port <= 65535:
+        raise ValueError("controller requires a private nonprivileged loopback port")
     public = manifest_for_profile(profile, mode)
     flows = full_flows(public)
     origins = _branch_addresses(origin_ipv4)
@@ -348,6 +352,7 @@ def prepare(
     names = {"hit": geo["domain_positive"], "miss": geo["domain_negative"]}
     run_id, driver_window_id = uuid.uuid4().hex, "w" + uuid.uuid4().hex
     window_token = secrets.token_hex(32)
+    controller_token = secrets.token_hex(32)
     tokens = {branch: secrets.token_hex(32) for branch in BRANCHES}
     if origins["hit"] == origins["miss"]:
         tokens["miss"] = tokens["hit"]
@@ -435,6 +440,8 @@ def prepare(
         # The fixture validates this answer but never sends business to this IP.
         "pressure_address": "192.0.2.254",
     }
+    if dns_socket_priority is not None:
+        dns_config["socket_priority"] = dns_socket_priority
     _save_private(root / "dns-origin.json", dns_config)
     _save_private(root / "dns-config.json", dns_config)
     compound = {
@@ -514,11 +521,14 @@ def prepare(
         "measurementBarrierFile": str(root / "measurement-barrier.json"),
         "fixtureClientIPv4": "198.18.0.2",
         "acceptanceManifestFile": str(root / "acceptance-manifest.json"),
+        "controllerPort": controller_port,
+        "controllerToken": controller_token,
     }
     node_name = proxy_node["name"] if proxy_node is not None else "DIRECT"
     config = {
         "log-level": "silent",
-        "external-controller": f"127.0.0.1:{CONTROLLER_PORT}",
+        "external-controller": f"127.0.0.1:{controller_port}",
+        "secret": controller_token,
         "geodata-mode": True,
         "geo-auto-update": False,
         "ipv6": False,
@@ -666,6 +676,11 @@ def prepare(
         "dnsBackend": {
             "kind": "owned-full-dns-origin-v1",
             "fixtureSHA256": sha256(FIXTURE_ROOT / "workload/dns_origin.py"),
+            **(
+                {"socketPriority": dns_socket_priority}
+                if dns_socket_priority is not None
+                else {}
+            ),
         },
         "buildIdentityStatus": "PENDING_EXPLICIT_BINARY_AND_BUILD_RECORD",
         "runtimeRequirements": {
@@ -675,7 +690,7 @@ def prepare(
             else "UNAVAILABLE_SHARED_ORIGIN_IPV4",
             "controllerCNAndOtherRoutes": "REQUIRES_RUNTIME_PROOF",
             "activeOriginReceiptsAndStopJoin": "REQUIRES_RUNTIME_PROOF",
-            "ttcPolicyAndEventPeriod": "REQUIRES_NATIVE_OWNER_RECEIPTS",
+            "pacingOwnerLifecycle": "REQUIRES_NATIVE_OWNER_RECEIPTS",
         },
         "reference": {
             "backend": "linux",

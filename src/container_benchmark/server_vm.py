@@ -189,6 +189,7 @@ def _dhcp_addresses(links, interfaces):
             if row.get("family") == "inet"
             and row.get("scope") == "global"
             and row.get("dynamic")
+            and row.get("label", interface) == interface
             and not row.get("deprecated")
         ]
         if "UP" not in link.get("flags", ()) or len(leases) != 1:

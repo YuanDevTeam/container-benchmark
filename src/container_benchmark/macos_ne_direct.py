@@ -1,0 +1,591 @@
+"""Run the four serial DIRECT windows on an isolated macOS Packet Tunnel.
+
+The caller supplies IPv4 aliases already owned by the lab VM. Its DHCP leases
+remain management endpoints. This command changes only its own VPN profile.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import json
+import os
+import platform
+import re
+import signal
+import socket
+import subprocess
+import time
+from contextlib import ExitStack, suppress
+from pathlib import Path
+
+from . import mac_full_inputs, mac_full_runtime, ownership
+from .inputs import redact, save, sha256, source_identity
+from .mac_dns_relay import MacDNSRelay
+from .mac_driver import MacDriverProcess, _json, verify_inputs
+from .mac_http_h2_source import h2_source
+from .macos_ne_host_build import PROVIDER_ID, registered_provider
+from .macos_ne_isolation import NetworkIsolation
+from .paths import BENCHMARK_ROOT
+from .pressure_catalog import catalogue
+from .server_vm import CONFIG_ENV, resolve_configuration
+
+PROFILE_NAME = "Vole macOS NE Benchmark"
+FIXTURE_CLIENT = "198.18.0.2"
+FIXTURE_DNS = "198.18.0.1"
+
+
+def _command(host, *args, timeout=45, input_data=None):
+    result = subprocess.run(
+        [str(host), *map(str, args)],
+        stdin=subprocess.DEVNULL if input_data is None else None,
+        input=input_data,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+    if result.returncode:
+        detail = redact(result.stderr.decode(errors="replace").strip())[:512]
+        raise RuntimeError(f"NE host {args[0]} failed: {detail}")
+    response = json.loads(result.stdout)
+    if not isinstance(response, dict):
+        raise ValueError("NE host did not return an object")
+    return response
+
+
+def _build_record(record_path, core, *, generator):
+    record = _json(record_path)
+    source = source_identity(core)
+    benchmark = source_identity(BENCHMARK_ROOT)
+    compiled_core = record.get("source", {})
+    if generator:
+        # The separate generator uses only the Core lock and reviewed h2
+        # source selection. Keep its actual build identity for Core A/B runs.
+        same_core_inputs = (
+            compiled_core.get("dirty") is False
+            and source.get("lockfile_sha256") is not None
+            and compiled_core.get("lockfile_sha256") == source["lockfile_sha256"]
+            and record.get("h2Source") == h2_source(core)
+        )
+    else:
+        same_core_inputs = compiled_core == source
+    if (
+        source.get("dirty") is not False
+        or benchmark.get("dirty") is not False
+        or not same_core_inputs
+    ):
+        raise ValueError("macOS build record requires the exact clean source trees")
+    compiled = record.get("benchmarkSource", {})
+    if compiled != benchmark:
+        commit = compiled.get("commit", "")
+        files = (
+            (
+                "fixtures/macos_native_client",
+                "fixtures/mac_http",
+                "fixtures/mac_full_reference/src/udp_io.rs",
+                "src/container_benchmark/macos_native_client_build.py",
+                "src/container_benchmark/mac_full_linux_reference.py",
+                "src/container_benchmark/mac_http_h2_source.py",
+            )
+            if generator
+            else ("fixtures/macos_ne", "src/container_benchmark/macos_ne_host_build.py")
+        )
+        if (
+            compiled.get("dirty") is not False
+            or compiled.get("path") != benchmark["path"]
+            or not re.fullmatch(r"[0-9a-f]{40}", commit)
+            or subprocess.run(
+                [
+                    "git",
+                    "diff",
+                    "--quiet",
+                    "--no-ext-diff",
+                    commit,
+                    "HEAD",
+                    "--",
+                    *files,
+                ],
+                cwd=BENCHMARK_ROOT,
+                timeout=15,
+                check=False,
+            ).returncode
+            != 0
+        ):
+            raise ValueError("macOS fixture sources changed since its recorded build")
+    binary = Path(record["binaryPath"]).resolve(strict=True)
+    if sha256(binary) != record.get("binarySHA256"):
+        raise ValueError("macOS executable differs from its build record")
+    if generator and (
+        record.get("profile") != "release"
+        or record.get("builderJoinedBeforeLoad") is not True
+    ):
+        raise ValueError("formal Mac windows require the joined Release generator")
+    if not generator and (
+        record.get("unsigned") is not False
+        or record.get("kind") != "macos-ne-test-app"
+        or record.get("joined") is not True
+        or record.get("httpDiagnostics") is not False
+        or record.get("diagnosticSymbols") is not False
+    ):
+        raise ValueError("formal Mac windows require the joined Release NE build")
+    return record, binary
+
+
+def _origins(config):
+    network = config["direct"]
+    if network.get("kind") != "bind":
+        raise ValueError("macOS DIRECT requires two VM origin bindings")
+    rows = network["bind"]
+    return {key: row["ipv4"] for key, row in zip(("hit", "miss"), rows, strict=True)}
+
+
+def _execute_generator(
+    root, binary, manifest, host, interface, physical, guard, baseline, record
+):
+    addresses = tuple(manifest["businessOriginIPv4"].values())
+    argv = [
+        str(binary),
+        str(root / "inputs/manifest.json"),
+        str(root / "inputs/driver-result.json"),
+        interface,
+        physical,
+        *addresses,
+        FIXTURE_DNS,
+        "--",
+        *addresses,
+    ]
+    deadline = time.monotonic() + 150
+    barrier_path = Path(manifest["measurementBarrierFile"])
+    phase, drain_at = None, None
+    with MacDriverProcess(
+        argv, root / "generator.log", record["driverProcess"]
+    ) as owner:
+        record["driverProcess"]["processID"] = owner.process.pid
+        while owner.process.poll() is None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("owned macOS generator exceeded its deadline")
+            record["isolation"]["during"] = guard.check_active(baseline, interface)
+            record["isolation"]["checks"] += 1
+            if phase is None and barrier_path.is_file():
+                barrier = _json(barrier_path, limit=4096)
+                if (
+                    barrier.get("runID") != manifest["runID"]
+                    or barrier.get("windowID") != manifest["windowID"]
+                ):
+                    raise ValueError("generator measurement barrier changed identity")
+                if time.time_ns() >= barrier["activeStartUnixNS"]:
+                    _command(host, "phase", "active", timeout=8)
+                    phase = "active"
+                    drain_at = barrier["activeStartUnixNS"] + 60 * 10**9
+            if phase == "active" and time.time_ns() >= drain_at:
+                _command(host, "phase", "drain", timeout=8)
+                phase = "drain"
+            with suppress(subprocess.TimeoutExpired):
+                owner.process.wait(timeout=1)
+    result = _json(root / "inputs/driver-result.json", limit=8 * 1024**2)
+    record["driver"] = result
+    if owner.overflow.is_set() or record["driverProcess"].get("exit_code") != 0:
+        raise RuntimeError("owned macOS generator did not finish normally")
+    if (
+        result.get("packetPath") != "macos-ne-utun"
+        or result.get("runID") != manifest["runID"]
+        or result.get("windowID") != manifest["windowID"]
+        or result.get("tunnelInterface") != interface
+        or result.get("physicalInterface") != physical
+        or result.get("fixtureClientIPv4") != FIXTURE_CLIENT
+        or result.get("nativeIO", {}).get("joined") is not True
+    ):
+        raise ValueError("generator receipt does not identify joined scoped sockets")
+    return result
+
+
+def _provider_inputs(host, root, manifest, physical):
+    encoded = {}
+    for name, field in (("geoip.dat", "geoIPBase64"), ("geosite.dat", "geoSiteBase64")):
+        source = root / "inputs/geodata" / name
+        if not 0 < source.stat().st_size <= 64 * 1024**2:
+            raise ValueError("frozen GeoData exceeds App Group staging bound")
+        encoded[field] = base64.b64encode(source.read_bytes()).decode("ascii")
+    spec = {
+        "runID": manifest["runID"],
+        "coreConfig": _json(manifest["coreConfigFile"]),
+        "includedIPv4": [*manifest["businessOriginIPv4"].values(), FIXTURE_DNS],
+        "physicalInterface": physical,
+        "fixtureClientIPv4": FIXTURE_CLIENT,
+        "fixtureDnsIPv4": FIXTURE_DNS,
+    }
+    receipt = _command(host, "stage", input_data=json.dumps(spec | encoded).encode())
+    window = Path(receipt["windowPath"])
+    launch, final = Path(receipt["launchFile"]), Path(receipt["receiptFile"])
+    if (
+        not window.is_absolute()
+        or window.parent.name != "VoleMacNEBenchmark"
+        or not window.name.startswith(manifest["runID"] + "-")
+        or launch != window / "launch.json"
+        or final != window / "receipt.json"
+    ):
+        raise ValueError("App Group staging returned a different benchmark owner")
+    return window, launch, final
+
+
+def _wait_restored(guard, baseline, interface):
+    # NE status reaches disconnected before Darwin finishes scoped route teardown.
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            return guard.check_restored(baseline, interface)
+        except RuntimeError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
+def _run_tunnel(
+    root, host, manifest, binary, physical, guard, baseline, record, epochs
+):
+    window, launch_file, receipt_file = _provider_inputs(host, root, manifest, physical)
+    record["providerScratch"] = str(window)
+    interface = None
+    epoch = None
+    primary = None
+    try:
+        started = _command(host, "start", launch_file)
+        interface = started["interfaceName"]
+        if started.get("runID") != manifest["runID"]:
+            raise ValueError("connected test NE run identity differs")
+        epoch = tuple(
+            started.get(key)
+            for key in ("pid", "processStartSeconds", "processStartMicroseconds")
+        )
+        if (
+            any(type(value) is not int for value in epoch)
+            or epoch[0] <= 0
+            or epoch[1] <= 0
+            or not 0 <= epoch[2] < 1_000_000
+            or epoch in epochs
+            or started.get("freshWindow") is not True
+        ):
+            raise ValueError("test NE did not start a fresh provider process")
+        epochs.add(epoch)
+        record["isolation"]["during"] = guard.check_active(baseline, interface)
+        record["isolation"]["checks"] += 1
+        record["networkExecuted"] = True
+        with mac_full_runtime.FullRouteObserver(manifest) as observer:
+            record["routing"] = observer.record
+            record["driver"] = _execute_generator(
+                root,
+                binary,
+                manifest,
+                host,
+                interface,
+                physical,
+                guard,
+                baseline,
+                record,
+            )
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        stop_error = None
+        try:
+            final = _command(host, "stop")
+            if (
+                final.get("receiptFile") != str(receipt_file)
+                or final.get("runID") != manifest["runID"]
+            ):
+                raise ValueError("stopped test NE run identity differs")
+            extension = final["networkExtension"]
+            if epoch is not None and epoch != tuple(
+                extension.get(key)
+                for key in ("pid", "processStartSeconds", "processStartMicroseconds")
+            ):
+                raise ValueError("test NE process changed between start and stop")
+            driver = record.get("driver") or {}
+            driver.update(
+                {
+                    key: final[key]
+                    for key in ("networkExtension", "tun", "coreLifecycle")
+                }
+            )
+            record["driver"] = driver
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            KeyError,
+            subprocess.SubprocessError,
+        ) as error:
+            stop_error = error
+            record["isolation"]["stopError"] = redact(str(error))[:256]
+        try:
+            record["isolation"]["after"] = _wait_restored(guard, baseline, interface)
+            record["isolation"]["restored"] = True
+            if stop_error is None:
+                _command(host, "discard", launch_file)
+                record.pop("providerScratch", None)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            record["isolation"]["restoreError"] = redact(str(error))[:256]
+            if stop_error is None:
+                stop_error = error
+        if stop_error is not None:
+            if primary is None:
+                raise stop_error
+            primary.add_note(f"test NE cleanup: {stop_error}")
+
+
+def run_window(root, args, mode, *, preflight, ne_build, generator_build, guard):
+    root.mkdir(mode=0o700)
+    platform_id = {
+        "platform": platform.system(),
+        "release": platform.release(),
+        "architecture": platform.machine(),
+    }
+    record = {
+        "schemaVersion": 1,
+        "profileID": "direct",
+        "processingMode": mode,
+        "preflightOnly": preflight,
+        "networkExecuted": False,
+        "executionStatus": "ERROR",
+        "formalGatePassed": False,
+        "candidatePorts": [],
+        "origins": {},
+        "peer": {"status": "NOT_APPLICABLE", "joined": True},
+        "driverProcess": {},
+        "portPreflightBeforeResources": True,
+        "inputVerification": {"before": False, "after": False},
+        "isolation": {"checks": 0, "restored": False},
+        "environment": platform_id
+        | {
+            "hostIdentity": mac_full_runtime.digest(platform.node()),
+            "environmentIdentity": mac_full_runtime.digest(platform_id),
+            "queueIdentity": {"mtu": 1500, "businessSockets": "interface-scoped"},
+        },
+        "build": {
+            "verified": True,
+            "diagnosticOnly": False,
+            "recordSHA256": sha256(args.ne_build),
+            "record": ne_build
+            | {
+                "h2Source": generator_build["h2Source"],
+                "sharedSources": generator_build["sharedSources"],
+                "fixtureSources": generator_build["sharedSources"],
+            },
+        },
+    }
+    prepared = manifest = None
+    try:
+        with ExitStack() as stack:
+            origins = [
+                stack.enter_context(
+                    mac_full_runtime.Origin(root, None, branch, args.origin_record)
+                )
+                for branch in ("hit", "miss")
+            ]
+            addresses = {origin.branch: origin.guest.ipv4 for origin in origins}
+            if addresses != args.addresses:
+                raise ValueError("VM bindings changed before entering the test NE")
+            record["origins"] = {origin.branch: origin.record for origin in origins}
+            sources = {
+                branch: mac_full_runtime.route_source(address, 28201)
+                for branch, address in addresses.items()
+            }
+            relay = stack.enter_context(
+                MacDNSRelay(
+                    root / "dns-relay",
+                    sources["hit"],
+                    addresses["hit"],
+                    24004,
+                    backend_interface=args.physical_interface,
+                )
+            )
+            record["dnsRelay"] = relay.record
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as controller:
+                controller.bind(("127.0.0.1", 0))
+                controller_port = controller.getsockname()[1]
+            prepared = mac_full_inputs.prepare(
+                root / "inputs",
+                args.source,
+                catalogue()["direct"],
+                mode,
+                assets=args.assets,
+                revision=args.revision,
+                origin_ipv4=addresses,
+                expected_origin_source_ipv4=sources,
+                dns_upstream=relay.address,
+                dns_socket_priority=6,
+                controller_port=controller_port,
+                preflight_only=preflight,
+            )
+            record["preparation"] = prepared
+            manifest = _json(root / "inputs/manifest.json")
+            for origin in origins:
+                origin.start(prepared, manifest)
+                origin.observe("before")
+            relay.start(manifest["runID"], manifest["compound"]["dnsNonce"])
+            verify_inputs(root / "inputs", prepared)
+            record["inputVerification"]["before"] = True
+            baseline = guard.preflight()
+            record["isolation"]["before"] = baseline.receipt
+            _run_tunnel(
+                root,
+                args.host,
+                manifest,
+                args.generator,
+                args.physical_interface,
+                guard,
+                baseline,
+                record,
+                args.provider_epochs,
+            )
+            for origin in origins:
+                origin.observe("after")
+        verify_inputs(root / "inputs", prepared)
+        record["inputVerification"]["after"] = True
+        record["executionStatus"] = "DIAGNOSTIC" if preflight else "MEASURED"
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        KeyError,
+        subprocess.SubprocessError,
+    ) as error:
+        record["errorKind"] = type(error).__name__
+        record["errorMessage"] = redact(str(error))[:512]
+    finally:
+        try:
+            if manifest is not None and record.get("driver"):
+                mac_full_runtime.attach_observations(
+                    record, manifest, actual_sends=True
+                )
+                mac_full_runtime.finalize_window(
+                    root, manifest, prepared, record, ne_build["binarySHA256"]
+                )
+        finally:
+            save(root / "run-report.json", record)
+    return record
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in (
+        "source",
+        "root",
+        "host",
+        "ne-build",
+        "generator-build",
+        "vm-config",
+        "management-config",
+        "origin",
+        "assets",
+    ):
+        parser.add_argument("--" + arg, required=True, type=Path)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--physical-interface", required=True)
+    parser.add_argument("--mode", choices=("js", "mixed"))
+    parser.add_argument("--preflight-only", action="store_true")
+    args = parser.parse_args(argv)
+    root = mac_full_runtime._run_root(args.root)
+    args.host = args.host.resolve(strict=True)
+    origin = args.origin.resolve(strict=True)
+    args.origin_record = {"binaryPath": str(origin), "binarySHA256": sha256(origin)}
+    args.addresses = _origins(resolve_configuration(args.vm_config))
+    protected = tuple(_origins(resolve_configuration(args.management_config)).values())
+    aliases = tuple(args.addresses.values())
+    if len(set(aliases)) != 2 or set(aliases) & set(protected):
+        raise ValueError("business origin aliases must differ from the VM DHCP leases")
+    ne_build, extension = _build_record(args.ne_build, args.source, generator=False)
+    if (
+        Path(ne_build["hostPath"]) != args.host
+        or sha256(args.host) != ne_build["hostSHA256"]
+    ):
+        raise ValueError("controller host differs from the signed benchmark build")
+    generator_build, args.generator = _build_record(
+        args.generator_build, args.source, generator=True
+    )
+    app = args.host.parents[2]
+    if app.parent != Path("/Applications") or not extension.is_relative_to(app):
+        raise ValueError(
+            "test host and verified provider must be the installed App bundle"
+        )
+    subprocess.run(
+        ["/usr/bin/codesign", "--verify", "--strict", "--deep", str(app)], check=True
+    )
+    guard = NetworkIsolation(
+        captured_ipv4=(*aliases, FIXTURE_DNS),
+        protected_ipv4=protected,
+        physical_scoped_ipv4=aliases,
+        physical_interface=args.physical_interface,
+        local_ipv4=(FIXTURE_CLIENT,),
+        profile_name=PROFILE_NAME,
+        provider_bundle_id=PROVIDER_ID,
+    )
+    args.provider_epochs = set()
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with (BENCHMARK_ROOT / ".work/.macos-ne-direct.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        guard.preflight()
+        registered_provider(extension.parents[2])
+        root.mkdir(mode=0o700)
+        (root / ".owned-session").write_text(str(os.getpid()))
+        ownership.initialize(root)
+        os.environ.update(
+            {
+                CONFIG_ENV: str(args.vm_config.resolve(strict=True)),
+                "BENCHMARK_SESSION_ACTIVE": "1",
+                "BENCHMARK_WORK_DIR": str(root),
+                "BENCHMARK_CACHE_FREEZE": "1",
+            }
+        )
+        summaries = []
+        modes = (args.mode,) if args.mode else ("js", "mixed")
+        for preflight in (True, False):
+            if not preflight and args.preflight_only:
+                break
+            for mode in modes:
+                label = ("preflight-" if preflight else "formal-") + mode
+                result = run_window(
+                    root / label,
+                    args,
+                    mode,
+                    preflight=preflight,
+                    ne_build=ne_build,
+                    generator_build=generator_build,
+                    guard=guard,
+                )
+                summary = {
+                    "window": label,
+                    "executionStatus": result["executionStatus"],
+                    "formalGatePassed": result["formalGatePassed"],
+                    "diagnosticCheck": result.get("diagnosticCheck"),
+                    "metrics": result.get("acceptance", {}).get("metrics"),
+                    "isolationRestored": result["isolation"]["restored"],
+                    "error": result.get("errorMessage"),
+                }
+                summaries.append(summary)
+                save(root / "summary.json", summaries)
+                print(json.dumps(summary), flush=True)
+                if (
+                    not summary["isolationRestored"]
+                    or summary["error"]
+                    or preflight
+                    and (summary["diagnosticCheck"] or {}).get("passed") is not True
+                ):
+                    return 1
+        return (
+            0
+            if args.preflight_only
+            or all(row["formalGatePassed"] for row in summaries[-len(modes) :])
+            else 1
+        )
+
+
+if __name__ == "__main__":
+
+    def stop(_signal, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    raise SystemExit(main())

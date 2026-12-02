@@ -97,7 +97,12 @@ class FullRouteObserver:
 
     def _get(self, resource):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open("http://127.0.0.1:29090/" + resource, timeout=0.5) as response:
+        endpoint = f"http://127.0.0.1:{self.manifest['controllerPort']}/{resource}"
+        request = urllib.request.Request(
+            endpoint,
+            headers={"Authorization": "Bearer " + self.manifest["controllerToken"]},
+        )
+        with opener.open(request, timeout=0.5) as response:
             raw = response.read(4 * 1024 * 1024 + 1)
         if len(raw) > 4 * 1024 * 1024:
             raise ValueError("owned Controller response exceeded bound")
@@ -1123,7 +1128,8 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
         "conclusionPersisted": False,
         "exactResourcesClosed": False,
         "privateMaterialsRemoved": False,
-        "unrelatedResourcesPreserved": True,
+        "unrelatedResourcesPreserved": record.get("isolation", {}).get("restored")
+        is True,
     }
 
     def persist():
@@ -1148,6 +1154,7 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
         process.get("joined") is True
         and process.get("processGroupEmpty") is True
         and _extension_stopped(record.get("driver") or {})
+        and record["cleanup"]["unrelatedResourcesPreserved"]
         and set(record["origins"]) == {"hit", "miss"}
         and all(row.get("joined") is True for row in record["origins"].values())
         and record["peer"].get("joined") is True
@@ -1181,7 +1188,10 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
         bound, record["evidence"], reference=record.get("reference")
     )
     record["formalGatePassed"] = (
-        not record["preflightOnly"] and record["acceptance"]["accepted"] is True
+        not record["preflightOnly"]
+        and record.get("executionStatus") == "MEASURED"
+        and record["cleanup"]["unrelatedResourcesPreserved"]
+        and record["acceptance"]["accepted"] is True
     )
     if record["preflightOnly"]:
         check = record.get("diagnosticCheck", {})

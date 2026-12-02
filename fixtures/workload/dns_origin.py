@@ -58,6 +58,13 @@ def main():
     names = config["names"]
     pressure_address = config.get("pressure_address")
     with socket.socket(type=socket.SOCK_DGRAM) as dns:
+        if "socket_priority" in config:
+            priority = config["socket_priority"]
+            if type(priority) is not int or not 0 <= priority <= 6:
+                raise ValueError("invalid DNS socket priority")
+            dns.setsockopt(socket.SOL_SOCKET, socket.SO_PRIORITY, priority)
+            if dns.getsockopt(socket.SOL_SOCKET, socket.SO_PRIORITY) != priority:
+                raise RuntimeError("DNS socket priority differs from its configuration")
         dns.bind((os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0"), 24004))
         if config.get("ready_file"):
             Path(config["ready_file"]).touch()

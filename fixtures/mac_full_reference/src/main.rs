@@ -172,7 +172,7 @@ async fn execute(manifest: &Value) -> io::Result<Value> {
             signal_stop.cancel();
         }
     });
-    let result = full_client::run(manifest, dialer, stop.clone(), Some(dns), business).await;
+    let result = full_client::run(manifest, dialer, stop.clone(), Some(dns), business, None).await;
     stop.cancel();
     signal.abort();
     let signal_joined = match signal.await {

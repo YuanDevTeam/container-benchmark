@@ -3,7 +3,8 @@
 
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
     io,
     net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket},
     os::fd::AsFd,
@@ -108,6 +109,7 @@ pub(crate) struct UdpDatagram {
 }
 
 impl UdpDatagram {
+    #[cfg(test)]
     pub(crate) fn new(source: SocketAddr, destination: SocketAddr, payload: Vec<u8>) -> Self {
         Self {
             source,
@@ -138,7 +140,10 @@ pub(crate) struct UdpSender {
     sent: Arc<AtomicU64>,
     stop: CancellationToken,
     raw: Arc<OnceLock<RawWindow>>,
+    destinations: Option<Arc<BoundDestinations>>,
 }
+pub(crate) type BoundDestinations = BTreeMap<SocketAddr, BTreeSet<SocketAddr>>;
+
 impl UdpSender {
     /// One owned duplicate of this job's existing source socket, never all sockets.
     pub(crate) fn bind_transmit_to_current_runtime(&self, source: SocketAddr) -> io::Result<Self> {
@@ -247,6 +252,16 @@ impl UdpSender {
         if payload.len() > 2048 {
             return Err(io::Error::other("native fixture datagram exceeds bound"));
         }
+        if self.destinations.as_ref().is_some_and(|destinations| {
+            destinations
+                .get(&source)
+                .is_none_or(|allowed| !allowed.contains(&destination))
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "native UDP destination is outside the source's owned endpoints",
+            ));
+        }
         let socket = self.sockets.get(&source).ok_or_else(|| {
             io::Error::other("UDP source is not a live owned getsockname endpoint")
         })?;
@@ -285,6 +300,7 @@ pub(crate) struct UdpIo {
     dns_source: SocketAddr,
 }
 impl UdpIo {
+    #[cfg(target_os = "linux")]
     pub(crate) fn enable_raw_measurement(
         &self,
         start: tokio::time::Instant,
@@ -342,16 +358,54 @@ pub(crate) struct Owner {
     sent: Arc<AtomicU64>,
     addresses: Vec<SocketAddr>,
     raw: Arc<OnceLock<RawWindow>>,
+    interface_scoped: bool,
 }
 impl Owner {
+    #[cfg(feature = "linux-reference")]
     pub(crate) async fn bind(client: Ipv4Addr, ports: &[u16]) -> io::Result<(UdpIo, Self)> {
         Self::bind_for_measurement(client, ports, false).await
     }
+    #[cfg(feature = "linux-reference")]
     pub(crate) async fn bind_for_measurement(
         client: Ipv4Addr,
         ports: &[u16],
         raw_measurement: bool,
     ) -> io::Result<(UdpIo, Self)> {
+        Self::bind_with(client, ports, raw_measurement, None, UdpSocket::bind).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn bind_scoped(
+        client: Ipv4Addr,
+        destinations: BoundDestinations,
+        bind: impl Fn(SocketAddr) -> io::Result<UdpSocket>,
+    ) -> io::Result<(UdpIo, Self)> {
+        if destinations.iter().any(|(source, allowed)| {
+            source.ip() != client || allowed.is_empty() || allowed.len() > 64
+        }) {
+            return Err(io::Error::other("invalid scoped native UDP endpoint set"));
+        }
+        let ports: Vec<_> = destinations.keys().map(SocketAddr::port).collect();
+        Self::bind_with(
+            client,
+            &ports,
+            false,
+            Some(Arc::new(destinations)),
+            |address| std::future::ready(bind(address)),
+        )
+        .await
+    }
+
+    async fn bind_with<F>(
+        client: Ipv4Addr,
+        ports: &[u16],
+        raw_measurement: bool,
+        destinations: Option<Arc<BoundDestinations>>,
+        bind: impl Fn(SocketAddr) -> F,
+    ) -> io::Result<(UdpIo, Self)>
+    where
+        F: Future<Output = io::Result<UdpSocket>>,
+    {
         if client != Ipv4Addr::new(198, 18, 0, 2)
             || ports.is_empty()
             || ports.len() > 16
@@ -369,7 +423,7 @@ impl Owner {
             if sockets.contains_key(&requested) {
                 return Err(io::Error::other("duplicate native UDP source"));
             }
-            let socket = Arc::new(UdpSocket::bind(requested).await?);
+            let socket = Arc::new(bind(requested).await?);
             if socket.local_addr()? != requested {
                 return Err(io::Error::other("native UDP getsockname mismatch"));
             }
@@ -419,6 +473,7 @@ impl Owner {
         }
         drop(sender);
         let sent = Arc::new(AtomicU64::new(0));
+        let interface_scoped = destinations.is_some();
         let io = UdpIo {
             sender: UdpSender {
                 sockets: sockets.clone(),
@@ -426,6 +481,7 @@ impl Owner {
                 sent: sent.clone(),
                 stop: stop.clone(),
                 raw: raw.clone(),
+                destinations,
             },
             receiver,
             dns_source: SocketAddr::from((client, 53000)),
@@ -437,6 +493,7 @@ impl Owner {
             sent,
             addresses,
             raw,
+            interface_scoped,
         };
         Ok((io, owner))
     }
@@ -459,11 +516,16 @@ impl Owner {
             .iter()
             .all(|row| row["joined"] == true && row["error"].is_null());
         let addresses: Vec<_> = self.addresses.iter().map(ToString::to_string).collect();
-        let mut value = json!({"kind":"linux-native-udp-sockets","actualLocalAddresses":addresses,
+        let kind = if self.interface_scoped {
+            "macos-utun-bound-udp-sockets"
+        } else {
+            "linux-native-udp-sockets"
+        };
+        let mut value = json!({"kind":kind,"actualLocalAddresses":addresses,
             "logicalEndpointNormalization":false,"sentDatagrams":self.sent.load(Ordering::Relaxed),
             "receivers":receipts,"joined":joined,"allSocketOwnersReleased":unique,
             "socketsClosedByUniqueOwnerDrop":unique,
-            "representationDifference":"native UDP sockets inside the real-TUN client namespace; no Darwin 4-byte frames"});
+            "representationDifference":"native UDP sockets through a real TUN"});
         if let Some(raw) = self.raw.get() {
             value["rawIOFlows"] = raw.value();
         }
@@ -480,6 +542,27 @@ impl Drop for Owner {
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
+    #[tokio::test(flavor = "current_thread")]
+    async fn scoped_udp_rejects_destination_before_any_socket_lookup() {
+        let source = "198.18.0.2:53000".parse().unwrap();
+        let sender = UdpSender {
+            sockets: Arc::new(BTreeMap::new()),
+            transmit: None,
+            sent: Arc::new(AtomicU64::new(0)),
+            stop: CancellationToken::new(),
+            raw: Arc::new(OnceLock::new()),
+            destinations: Some(Arc::new(BTreeMap::from([(
+                source,
+                BTreeSet::from(["198.18.0.1:53".parse().unwrap()]),
+            )]))),
+        };
+        let failure = sender
+            .send_to(source, "192.0.2.1:53".parse().unwrap(), b"outside")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+    }
+
     #[test]
     fn raw_native_counters_keep_bad_duplicate_payload_and_original_window() {
         let start = tokio::time::Instant::now();
@@ -527,6 +610,7 @@ mod deadline_tests {
             sent: Arc::new(AtomicU64::new(0)),
             stop: owner_stop.clone(),
             raw: Arc::new(OnceLock::new()),
+            destinations: None,
         };
         let source = "198.18.0.2:54048".parse().unwrap();
         let destination = "10.0.0.2:24000".parse().unwrap();
@@ -589,6 +673,7 @@ mod owned_transmit_lifecycle_tests {
             sent: Arc::new(AtomicU64::new(0)),
             stop: CancellationToken::new(),
             raw: Arc::new(OnceLock::new()),
+            destinations: None,
         };
         let owned = sender.bind_transmit_to_current_runtime(source).unwrap();
         let (_, registration) = owned.transmit.as_ref().unwrap();

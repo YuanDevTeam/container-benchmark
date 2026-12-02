@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from container_benchmark import macos_ne_direct as direct
 from container_benchmark import macos_ne_proxy as proxy
@@ -433,6 +433,110 @@ class NativeHttpRetryTests(unittest.TestCase):
                     self.assertIsNone(rows[0]["httpRetry"]["repeated"])
                 else:
                     self.assertNotIn("httpRetry", rows[0])
+
+
+class OriginClockForwardTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path("unused-window")
+        self.manifest = {
+            "runID": "clock-forward-test",
+            "businessOriginIPv4": {"hit": "192.0.2.31", "miss": "192.0.2.32"},
+            "origins": [
+                {
+                    "cnBranch": "miss",
+                    "controlAddress": "192.0.2.32:28201",
+                    "controlToken": "miss-fixture",
+                },
+                {
+                    "cnBranch": "hit",
+                    "controlAddress": "192.0.2.31:28200",
+                    "controlToken": "hit-fixture",
+                },
+            ],
+        }
+        self.vm_config = {
+            "management": {"ipv4": "198.51.100.20"},
+            "ssh": "test-vm",
+        }
+        self.reservations = [MagicMock(), MagicMock()]
+        self.connections = [Mock(), Mock()]
+        for reservation, port, connection in zip(
+            self.reservations, (41001, 41002), self.connections, strict=True
+        ):
+            reservation.__enter__.return_value.getsockname.return_value = (
+                "127.0.0.1",
+                port,
+            )
+            response = connection.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"run_id":"clock-forward-test"}'
+        self.enterContext(
+            patch.object(direct.socket, "socket", side_effect=self.reservations)
+        )
+        self.http = self.enterContext(
+            patch.object(
+                direct.http.client, "HTTPConnection", side_effect=self.connections
+            )
+        )
+        self.owned_process = self.enterContext(patch.object(direct, "OwnedProcess"))
+        self.record = {}
+
+    def forwards(self):
+        return direct._origin_clock_forwards(
+            self.root, self.manifest, self.vm_config, self.record
+        )
+
+    def test_uses_two_owned_loopbacks_in_branch_order_and_cleans_up(self):
+        owner = self.owned_process.return_value
+        with self.forwards() as endpoints:
+            self.assertEqual(endpoints, ("127.0.0.1:41001", "127.0.0.1:41002"))
+            argv, log, record = self.owned_process.call_args.args
+            self.assertEqual(argv[:3], ["ssh", "-T", "-N"])
+            self.assertIn("HostName=198.51.100.20", argv)
+            self.assertEqual(argv[-1], "test-vm")
+            self.assertEqual(
+                [argv[i + 1] for i, arg in enumerate(argv) if arg == "-L"],
+                [
+                    "127.0.0.1:41001:192.0.2.31:28200",
+                    "127.0.0.1:41002:192.0.2.32:28201",
+                ],
+            )
+            self.assertEqual(log, self.root / "clock-forward.log")
+            self.assertIs(record, self.record)
+            self.assertTrue(record["ready"])
+            self.assertEqual(
+                self.http.call_args_list,
+                [call(endpoint, timeout=0.5) for endpoint in endpoints],
+            )
+            for branch, reservation, connection in zip(
+                ("hit", "miss"), self.reservations, self.connections, strict=True
+            ):
+                reservation.__enter__.return_value.bind.assert_called_once_with(
+                    ("127.0.0.1", 0)
+                )
+                reservation.__exit__.assert_called_once_with(None, None, None)
+                connection.request.assert_called_once_with(
+                    "GET",
+                    "/v1/clock",
+                    headers={
+                        "Authorization": f"Bearer {branch}-fixture",
+                        "Connection": "close",
+                    },
+                )
+                connection.close.assert_called_once_with()
+            owner.__exit__.assert_not_called()
+        owner.__exit__.assert_called_once_with(None, None, None)
+
+    def test_rejects_unexpected_origin_and_cleans_up_before_yielding(self):
+        self.connections[
+            1
+        ].getresponse.return_value.read.return_value = b'{"run_id":"another-run"}'
+        with self.assertRaisesRegex(ValueError, "expected origin"), self.forwards():
+            self.fail("unexpected origin must prevent readiness")
+        self.assertNotIn("ready", self.record)
+        self.owned_process.return_value.__exit__.assert_called_once()
+        for connection in self.connections:
+            connection.close.assert_called_once_with()
 
 
 class NativeIsolationTests(unittest.TestCase):

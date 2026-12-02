@@ -21,6 +21,7 @@ mod socket_scope;
 mod udp_io;
 
 use full_client::{MacSocketPlan, mac_socket_plan};
+use full_control::ClockBoundaryEndpoints;
 use generator_policy_observation::{FreshOwnedThreadRole, Role, ThreadPolicy};
 use serde_json::{Value, json};
 use socket_scope::Interface;
@@ -58,6 +59,7 @@ struct Arguments {
     physical: String,
     captures: BTreeSet<Ipv4Addr>,
     controls: BTreeSet<Ipv4Addr>,
+    clock_boundaries: Option<ClockBoundaryEndpoints>,
 }
 
 fn addresses(values: &[String]) -> io::Result<BTreeSet<Ipv4Addr>> {
@@ -78,10 +80,13 @@ fn addresses(values: &[String]) -> io::Result<BTreeSet<Ipv4Addr>> {
 impl Arguments {
     fn parse(values: &[String]) -> io::Result<Self> {
         let separator = values.iter().position(|value| value == "--");
-        if values.len() != 10 || separator != Some(7) {
+        if !matches!(values.len(), 10 | 13)
+            || separator != Some(7)
+            || (values.len() == 13 && values[10] != "--clock-boundaries")
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: macos-native-client MANIFEST OUTPUT UTUN_IF PHYSICAL_IF ORIGIN_IP ORIGIN_IP 198.18.0.1 -- CONTROL_IP CONTROL_IP",
+                "usage: macos-native-client MANIFEST OUTPUT UTUN_IF PHYSICAL_IF ORIGIN_IP ORIGIN_IP 198.18.0.1 -- CONTROL_IP CONTROL_IP [--clock-boundaries 127.0.0.1:HIT_PORT 127.0.0.1:MISS_PORT]",
             ));
         }
         let manifest = PathBuf::from(&values[0]);
@@ -91,14 +96,39 @@ impl Arguments {
                 "manifest and output paths must be absolute",
             ));
         }
+        let clock_boundaries = if values.len() == 13 {
+            let endpoint = |value: &str| {
+                value.parse().map_err(|_| {
+                    io::Error::other("clock boundary requires a numeric IPv4 endpoint")
+                })
+            };
+            Some(ClockBoundaryEndpoints::new(
+                endpoint(&values[11])?,
+                endpoint(&values[12])?,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             manifest,
             output,
             tunnel: values[2].clone(),
             physical: values[3].clone(),
             captures: addresses(&values[4..7])?,
-            controls: addresses(&values[8..])?,
+            controls: addresses(&values[8..10])?,
+            clock_boundaries,
         })
+    }
+
+    fn validate_clock_boundary_window(&self, manifest: &Value) -> io::Result<()> {
+        if self.clock_boundaries.is_some()
+            && (manifest["path"] != "macos-ne-utun" || manifest["preflightOnly"] != false)
+        {
+            return Err(io::Error::other(
+                "clock boundaries require a formal macOS Network Extension window",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_destinations(&self, plan: &MacSocketPlan) -> io::Result<()> {
@@ -204,6 +234,7 @@ async fn run(
     tunnel: Arc<Interface>,
     physical: Arc<Interface>,
     stop: CancellationToken,
+    clock_boundaries: Option<ClockBoundaryEndpoints>,
 ) -> io::Result<Value> {
     let source = plan.client;
     let targets = Arc::new(plan.tcp);
@@ -271,7 +302,16 @@ async fn run(
             }
         }
     };
-    let result = full_client::run(manifest, dialer, stop, Some(dns), business, Some(control)).await;
+    let result = full_client::run(
+        manifest,
+        dialer,
+        stop,
+        Some(dns),
+        business,
+        Some(control),
+        clock_boundaries,
+    )
+    .await;
     let dns = dns_owner.finish().await;
     let business = match business_owner {
         Some(owner) => owner.finish().await,
@@ -310,6 +350,7 @@ fn write_result(file: &mut File, value: &Value) -> io::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Arguments::parse(&std::env::args().skip(1).collect::<Vec<_>>())?;
     let manifest = read_manifest(&args.manifest)?;
+    args.validate_clock_boundary_window(&manifest)?;
     let plan = mac_socket_plan(&manifest)?;
     let dns_runtime = compound_dns::DnsRuntime::from_manifest(&manifest)?;
     args.validate_destinations(&plan)?;
@@ -339,7 +380,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ = terminate.recv() => waiter.cancel(),
             }
         });
-        let result = run(&manifest, plan, tunnel, physical, stop.clone()).await;
+        let result = run(
+            &manifest,
+            plan,
+            tunnel,
+            physical,
+            stop.clone(),
+            args.clock_boundaries,
+        )
+        .await;
         stop.cancel();
         let signal_joined = watcher.await.is_ok();
         let mut value = result.unwrap_or_else(|error| {
@@ -383,9 +432,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn capture_and_control_match_actual_manifest_destinations() {
-        let mut arguments = [
+    fn base_arguments() -> [String; 10] {
+        [
             "/owned/manifest.json",
             "/owned/client.json",
             "utun9",
@@ -397,7 +445,12 @@ mod tests {
             "192.168.10.31",
             "192.168.10.30",
         ]
-        .map(str::to_owned);
+        .map(str::to_owned)
+    }
+
+    #[test]
+    fn capture_and_control_match_actual_manifest_destinations() {
+        let mut arguments = base_arguments();
         let plan = MacSocketPlan {
             client: "198.18.0.2".parse().unwrap(),
             origins: ["192.168.10.30", "192.168.10.31"]
@@ -424,5 +477,57 @@ mod tests {
         );
         arguments[4] = arguments[5].clone();
         assert!(Arguments::parse(&arguments).is_err());
+    }
+
+    #[test]
+    fn clock_boundary_routes_are_owned_ordered_loopback_endpoints() {
+        let mut arguments = base_arguments().to_vec();
+        assert!(
+            Arguments::parse(&arguments)
+                .unwrap()
+                .clock_boundaries
+                .is_none()
+        );
+        arguments.extend(
+            ["--clock-boundaries", "127.0.0.1:28001", "127.0.0.1:28002"].map(str::to_owned),
+        );
+        let args = Arguments::parse(&arguments).unwrap();
+        let endpoints = args.clock_boundaries.unwrap();
+        assert_eq!(
+            endpoints.for_branch("hit"),
+            Some("127.0.0.1:28001".parse().unwrap())
+        );
+        assert_eq!(
+            endpoints.for_branch("miss"),
+            Some("127.0.0.1:28002".parse().unwrap())
+        );
+        assert!(
+            args.validate_clock_boundary_window(
+                &json!({"path":"macos-ne-utun","preflightOnly":false})
+            )
+            .is_ok()
+        );
+        assert!(
+            args.validate_clock_boundary_window(
+                &json!({"path":"macos-ne-utun","preflightOnly":true})
+            )
+            .is_err()
+        );
+        assert!(
+            args.validate_clock_boundary_window(
+                &json!({"path":"linux-real-tun","preflightOnly":false})
+            )
+            .is_err()
+        );
+        for endpoint in [
+            "127.0.0.1:0",
+            "127.0.0.1:28002",
+            "127.0.0.2:28003",
+            "[::1]:28001",
+            "localhost:28001",
+        ] {
+            arguments[11] = endpoint.into();
+            assert!(Arguments::parse(&arguments).is_err(), "accepted {endpoint}");
+        }
     }
 }

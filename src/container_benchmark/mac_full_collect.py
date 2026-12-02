@@ -12,8 +12,10 @@ import re
 from copy import deepcopy
 
 from .mac_full_plan import (
+    ACTIVE_SECONDS,
     BUILD_IDENTITY_FIELDS,
     COMPARISON_CONTEXT_FIELDS,
+    DRAIN_SECONDS,
     HTTP_FAMILIES,
     PACKET_PATH,
     UDP_PAYLOAD_BYTES,
@@ -24,6 +26,14 @@ from .mac_full_plan import (
     validate_manifest,
 )
 from .mac_memory import evaluate as evaluate_memory
+
+_CLOCK_EDGES = (
+    ("start", "activeStartNS", "start_mono_ns"),
+    ("activeEnd", "activeEndNS", "active_end_mono_ns"),
+    ("drainEnd", "drainEndNS", "seal_mono_ns"),
+)
+# One subdivision of the frozen 16-slots-per-second offer schedule.
+_CLOCK_EDGE_MARGIN_NS = 1_000_000_000 // 16
 
 
 def _mapping(value):
@@ -739,29 +749,206 @@ def _origins(client, driver_manifest):
     return result, _all([shape, *checks])
 
 
+def _common_clock_offset(clock):
+    if (
+        _eq(clock.get("setupSampleCount"), 7) is not True
+        or clock.get("setupComplete") is not True
+        or _eq(clock.get("afterWindowSampleCount"), 7) is not True
+        or clock.get("afterWindowComplete") is not True
+        or _eq(clock.get("sampleCount"), 14) is not True
+    ):
+        return None
+    setup_lower, setup_upper, tail_lower, tail_upper = (
+        clock.get(key)
+        for key in (
+            "offsetLowerNS",
+            "offsetUpperNS",
+            "afterOffsetLowerNS",
+            "afterOffsetUpperNS",
+        )
+    )
+    if not all(
+        type(value) is int
+        for value in (setup_lower, setup_upper, tail_lower, tail_upper)
+    ):
+        return None
+    lower, upper = max(setup_lower, tail_lower), min(setup_upper, tail_upper)
+    return (lower, upper) if lower <= upper else None
+
+
+def _clock_edge(observation, scheduled, boundary, common_offset):
+    observation = _mapping(observation)
+    if (
+        _eq(observation.get("scheduledNS"), scheduled) is not True
+        or _eq(observation.get("originMonoNS"), boundary) is not True
+    ):
+        return None
+    min_edge = scheduled - _CLOCK_EDGE_MARGIN_NS
+    max_edge = scheduled + _CLOCK_EDGE_MARGIN_NS
+    lower, upper = None, None
+    near_offsets = []
+    previous_after, previous_send = 0, 0
+    for sample in _rows(observation.get("samples")):
+        sample = _mapping(sample)
+        before, after, receive, send = (
+            sample.get(key)
+            for key in (
+                "localBeforeNS",
+                "localAfterNS",
+                "remoteReceiveMonoNS",
+                "remoteSendMonoNS",
+            )
+        )
+        if (
+            not all(_count(value) for value in (before, after, receive, send))
+            or not (
+                previous_after <= before <= after and previous_send <= receive <= send
+            )
+            or send - receive > after - before
+        ):
+            return None
+        previous_after, previous_send = after, send
+        # Causality bounds the origin event without a constant clock offset.
+        if send <= boundary:
+            lower = before if lower is None else max(lower, before)
+        if receive >= boundary:
+            upper = after if upper is None else min(upper, after)
+        if min_edge <= before <= after <= max_edge:
+            near_offsets.append((send - after, receive - before))
+    method = "causal"
+    if lower is None or upper is None:
+        if (
+            (lower is None and upper is None)
+            or common_offset is None
+            or not near_offsets
+        ):
+            return None
+        # Supply the missing side only with a common offset corroborated at this edge.
+        offsets = [common_offset, *near_offsets]
+        offset_lower = max(start for start, _ in offsets)
+        offset_upper = min(end for _, end in offsets)
+        mapped_lower, mapped_upper = boundary - offset_upper, boundary - offset_lower
+        lower = mapped_lower if lower is None else max(lower, mapped_lower)
+        upper = mapped_upper if upper is None else min(upper, mapped_upper)
+        method = "common-offset"
+    if not min_edge <= lower <= upper <= max_edge:
+        return None
+    return {
+        "scheduledNS": scheduled,
+        "originMonoNS": boundary,
+        "lowerNS": lower,
+        "upperNS": upper,
+        "method": method,
+    }
+
+
+def _clock_window_boundaries(client, origins):
+    window = _mapping(client.get("clockWindow"))
+    start, active_end, drain_end = (window.get(key) for _, key, _ in _CLOCK_EDGES)
+    if not all(_count(value) for value in (start, active_end, drain_end)) or (
+        active_end - start != ACTIVE_SECONDS * 10**9
+        or drain_end - active_end != DRAIN_SECONDS * 10**9
+    ):
+        return None
+    starts = [_mapping(row) for row in _rows(client.get("originStart"))]
+    if len(starts) != 2:
+        return None
+    started = {
+        row.get("cnBranch"): _mapping(row.get("start"))
+        for row in starts
+        if row.get("cnBranch") in ("hit", "miss")
+    }
+    if set(started) != {"hit", "miss"}:
+        return None
+    proof = {}
+    max_error = 0
+    for origin in origins:
+        origin = _mapping(origin)
+        branch = origin.get("cnBranch")
+        if branch not in ("hit", "miss") or branch in proof:
+            return None
+        receipt = _mapping(_mapping(origin.get("receipt")).get("receipt"))
+        receipt_start, receipt_end, receipt_drain = (
+            receipt.get(key) for _, _, key in _CLOCK_EDGES
+        )
+        sealed_at = receipt.get("sealed_at_mono_ns")
+        if (
+            receipt.get("sealed") is not True
+            or not all(
+                _count(value)
+                for value in (receipt_start, receipt_end, receipt_drain, sealed_at)
+            )
+            or receipt_end - receipt_start != ACTIVE_SECONDS * 10**9
+            or receipt_drain - receipt_end != DRAIN_SECONDS * 10**9
+            or sealed_at < receipt_drain
+        ):
+            return None
+        observed = _mapping(origin.get("clockBoundaries"))
+        common_offset = _common_clock_offset(_mapping(origin.get("clock")))
+        edges = {}
+        for edge, local_key, origin_key in _CLOCK_EDGES:
+            boundary = receipt[origin_key]
+            if _eq(started[branch].get(origin_key), boundary) is not True:
+                return None
+            bound = _clock_edge(
+                observed.get(edge), window[local_key], boundary, common_offset
+            )
+            if bound is None:
+                return None
+            edges[edge] = bound
+            max_error = max(
+                max_error,
+                abs(bound["lowerNS"] - bound["scheduledNS"]),
+                abs(bound["upperNS"] - bound["scheduledNS"]),
+            )
+        proof[branch] = edges
+    return {"origins": proof, "maxErrorNS": max_error}
+
+
 def _clock(client):
     origins = _rows(client.get("originReceipts"))
+    has_clock_window = "clockWindow" in client
     checks = []
-    for origin in origins:
+    requires_clock_window = False
+    for row in origins:
+        origin = _mapping(row)
         clock = _mapping(origin.get("clock"))
+        requires_clock_window |= (
+            "clockBoundaries" in origin
+            or clock.get("afterOffsetLowerNS") is not None
+            or clock.get("afterOffsetUpperNS") is not None
+        )
         lower, upper = clock.get("offsetLowerNS"), clock.get("offsetUpperNS")
         bounded = lower <= upper if type(lower) is int and type(upper) is int else None
-        samples = clock.get("sampleCount")
         checks.extend(
             (
                 _flag(clock.get("available")),
-                samples == 14 if _count(samples) else None,
                 _eq(clock.get("setupSampleCount"), 7),
                 _flag(clock.get("setupComplete")),
-                _eq(clock.get("afterWindowSampleCount"), 7),
-                _flag(clock.get("afterWindowComplete")),
                 bounded,
                 _count(clock.get("uncertaintyNS"))
                 if "uncertaintyNS" in clock
                 else None,
             )
         )
-    return _all([len(origins) == 2 if "originReceipts" in client else None, *checks])
+        if not has_clock_window:
+            samples = clock.get("sampleCount")
+            checks.extend(
+                (
+                    samples == 14 if _count(samples) else None,
+                    _eq(clock.get("afterWindowSampleCount"), 7),
+                    _flag(clock.get("afterWindowComplete")),
+                )
+            )
+    complete = _all(
+        [len(origins) == 2 if "originReceipts" in client else None, *checks]
+    )
+    if not has_clock_window:
+        return (False if requires_clock_window else complete), None
+    if complete is not True:
+        return False, None
+    boundaries = _clock_window_boundaries(client, origins)
+    return boundaries is not None, boundaries
 
 
 def _joined_cleanup(cleanup, *, allow_truncated_logs=False):
@@ -864,7 +1051,9 @@ def collect(public_manifest, driver_manifest, run_record):
             # Full successful send counts cannot rescue an original source
             # write that returned at/after active_end. Never manufacture True.
             evidence["input"]["udpSupplyValid"] = False
-    clocks = _clock(client)
+    clocks, clock_boundaries = _clock(client)
+    if clock_boundaries is not None:
+        evidence["clockBoundaries"] = clock_boundaries
     rows = [_mapping(row) for row in _rows(client.get("httpFlows"))]
     expected_flows = [_mapping(row) for row in _rows(driver_manifest.get("fullFlows"))]
     origin_flows = {}

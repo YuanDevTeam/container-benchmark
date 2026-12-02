@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
-    net::SocketAddr,
+    net::{SocketAddr, SocketAddrV4},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -12,10 +12,15 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::{Instant, timeout},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 
 const MAX_CONTROL_BYTES: usize = 8 * 1024 * 1024;
+const BOUNDARY_RADIUS: Duration = Duration::from_nanos(62_500_000);
+const BOUNDARY_REQUEST_BUDGET: Duration = Duration::from_millis(28);
+const BOUNDARY_ATTEMPT_SPACING: Duration = Duration::from_millis(14);
+const BOUNDARY_FINAL_ATTEMPT_LEAD: Duration = Duration::from_millis(4);
+const BOUNDARY_MAX_ATTEMPTS: usize = 10;
 
 pub(crate) fn error(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
@@ -271,6 +276,8 @@ pub(crate) struct ClockMap {
     epoch: Instant,
     lower: Option<i128>,
     upper: Option<i128>,
+    after_lower: Option<i128>,
+    after_upper: Option<i128>,
     unix_minus_mono: Option<i128>,
     setup_samples: usize,
     after_window_samples: usize,
@@ -285,6 +292,8 @@ impl ClockMap {
             epoch,
             lower: None,
             upper: None,
+            after_lower: None,
+            after_upper: None,
             unix_minus_mono: None,
             setup_samples: 0,
             after_window_samples: 0,
@@ -295,7 +304,7 @@ impl ClockMap {
     }
 
     fn observe(&mut self, before: Instant, after: Instant, value: &Value) -> io::Result<()> {
-        self.observe_phase(before, after, value, false)
+        self.observe_phase(before, after, value, false, false)
     }
 
     fn observe_after_window(
@@ -303,8 +312,9 @@ impl ClockMap {
         before: Instant,
         after: Instant,
         value: &Value,
+        allow_drift: bool,
     ) -> io::Result<()> {
-        self.observe_phase(before, after, value, true)
+        self.observe_phase(before, after, value, true, allow_drift)
     }
 
     fn observe_phase(
@@ -313,6 +323,7 @@ impl ClockMap {
         after: Instant,
         value: &Value,
         after_window: bool,
+        allow_drift: bool,
     ) -> io::Result<()> {
         let receive = i128::from(unsigned(value, "server_receive_mono_ns")?);
         let send = i128::from(unsigned(value, "server_send_mono_ns")?);
@@ -322,8 +333,13 @@ impl ClockMap {
         let local_after = after.duration_since(self.epoch).as_nanos() as i128;
         let lower = send - local_after;
         let upper = receive - local_before;
-        let next_lower = self.lower.map_or(lower, |old| old.max(lower));
-        let next_upper = self.upper.map_or(upper, |old| old.min(upper));
+        let (phase_lower, phase_upper) = if after_window && allow_drift {
+            (&mut self.after_lower, &mut self.after_upper)
+        } else {
+            (&mut self.lower, &mut self.upper)
+        };
+        let next_lower = phase_lower.map_or(lower, |old| old.max(lower));
+        let next_upper = phase_upper.map_or(upper, |old| old.min(upper));
         let wall_offset = (receive_unix - receive + send_unix - send) / 2;
         let wall_drift = self.unix_minus_mono.map(|previous| wall_offset - previous);
         let failure = if send < receive || send_unix < receive_unix || after < before {
@@ -350,8 +366,8 @@ impl ClockMap {
         if let Some(failure) = failure {
             return Err(error(failure));
         }
-        self.lower = Some(next_lower);
-        self.upper = Some(next_upper);
+        *phase_lower = Some(next_lower);
+        *phase_upper = Some(next_upper);
         if after_window {
             self.after_window_samples += 1;
         } else {
@@ -384,6 +400,7 @@ impl ClockMap {
     pub(crate) fn receipt(&self) -> Value {
         json!({"available":self.lower.is_some(),"offsetLowerNS":self.lower,
             "offsetUpperNS":self.upper,"uncertaintyNS":self.uncertainty_ns().ok(),
+            "afterOffsetLowerNS":self.after_lower,"afterOffsetUpperNS":self.after_upper,
             "sampleCount":self.setup_samples+self.after_window_samples,
             "setupSampleCount":self.setup_samples,"setupComplete":self.setup_complete,
             "afterWindowSampleCount":self.after_window_samples,
@@ -393,6 +410,7 @@ impl ClockMap {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Control {
     pub(crate) branch: String,
     address: SocketAddr,
@@ -409,6 +427,38 @@ pub(crate) type ControlDialer = std::sync::Arc<
         + Send
         + Sync,
 >;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClockBoundaryEndpoints {
+    hit: SocketAddrV4,
+    miss: SocketAddrV4,
+}
+
+impl ClockBoundaryEndpoints {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new(hit: SocketAddrV4, miss: SocketAddrV4) -> io::Result<Self> {
+        let local = std::net::Ipv4Addr::LOCALHOST;
+        if *hit.ip() != local
+            || *miss.ip() != local
+            || hit.port() == 0
+            || miss.port() == 0
+            || hit.port() == miss.port()
+        {
+            return Err(error(
+                "clock boundaries require two distinct 127.0.0.1 ports",
+            ));
+        }
+        Ok(Self { hit, miss })
+    }
+
+    pub(crate) fn for_branch(self, branch: &str) -> Option<SocketAddrV4> {
+        match branch {
+            "hit" => Some(self.hit),
+            "miss" => Some(self.miss),
+            _ => None,
+        }
+    }
+}
 
 impl Control {
     pub(crate) fn new(
@@ -443,6 +493,16 @@ impl Control {
         path: &str,
         body: Option<&Value>,
     ) -> io::Result<Value> {
+        self.request_through(method, path, body, None).await
+    }
+
+    async fn request_through(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        clock_boundary: Option<SocketAddrV4>,
+    ) -> io::Result<Value> {
         let body = body
             .map(serde_json::to_vec)
             .transpose()
@@ -455,9 +515,10 @@ impl Control {
             body.len()
         );
         timeout(Duration::from_secs(5), async {
-            let mut stream = match &self.dialer {
-                Some(dialer) => dialer(self.address).await?,
-                None => TcpStream::connect(self.address).await?,
+            let mut stream = match (clock_boundary, &self.dialer) {
+                (Some(endpoint), _) => TcpStream::connect(endpoint).await?,
+                (None, Some(dialer)) => dialer(self.address).await?,
+                (None, None) => TcpStream::connect(self.address).await?,
             };
             stream.write_all(request.as_bytes()).await?;
             stream.write_all(&body).await?;
@@ -489,16 +550,111 @@ impl Control {
         Ok(())
     }
 
-    pub(crate) async fn sample_clock_after_window(&mut self) -> io::Result<()> {
+    pub(crate) async fn sample_clock_after_window(
+        &mut self,
+        allow_drift: bool,
+        endpoints: Option<ClockBoundaryEndpoints>,
+    ) -> io::Result<()> {
+        let endpoint = endpoints.and_then(|endpoints| endpoints.for_branch(&self.branch));
         self.clock.after_window_complete = false;
         for _ in 0..7 {
             let before = Instant::now();
-            let response = self.request("GET", "/v1/clock", None).await?;
+            let response = self
+                .request_through("GET", "/v1/clock", None, endpoint)
+                .await?;
             let after = Instant::now();
-            self.clock.observe_after_window(before, after, &response)?;
+            self.clock
+                .observe_after_window(before, after, &response, allow_drift)?;
         }
         self.clock.after_window_complete = self.clock.after_window_samples == 7;
         Ok(())
+    }
+
+    pub(crate) fn local_ns(&self, at: Instant) -> u64 {
+        at.duration_since(self.clock.epoch).as_nanos() as u64
+    }
+
+    /// Capture the exchanges used to establish causal bounds on an origin's
+    /// actual monotonic boundary. Bound both the number of connections and their
+    /// lifetimes so a blocked control socket cannot run through the benchmark.
+    pub(crate) async fn sample_boundary(
+        &self,
+        scheduled: Instant,
+        origin_ns: u64,
+        endpoints: Option<ClockBoundaryEndpoints>,
+    ) -> Value {
+        let begin = scheduled - BOUNDARY_RADIUS;
+        let end = scheduled + BOUNDARY_RADIUS;
+        let endpoint = endpoints.and_then(|endpoints| endpoints.for_branch(&self.branch));
+        let mut samples = Vec::new();
+        let (mut before_boundary, mut after_boundary) = (false, false);
+        let (mut attempted, mut too_late, mut timed_out, mut failed, mut invalid) = (0, 0, 0, 0, 0);
+        let final_attempt = end - BOUNDARY_FINAL_ATTEMPT_LEAD;
+        let mut next_attempt = Some(begin);
+        for _ in 0..BOUNDARY_MAX_ATTEMPTS {
+            let Some(attempt) = next_attempt else {
+                break;
+            };
+            sleep_until(attempt).await;
+            let before = Instant::now();
+            if before >= end {
+                too_late += 1;
+                break;
+            }
+            // A late wake still has time until the absolute edge deadline. A
+            // slow exchange uses the spacing and the next attempt can start
+            // immediately once it finishes, keeping the samples sequential.
+            next_attempt = (before < final_attempt)
+                .then(|| (before + BOUNDARY_ATTEMPT_SPACING).min(final_attempt));
+            let deadline = end.min(before + BOUNDARY_REQUEST_BUDGET);
+            attempted += 1;
+            let response = timeout_at(
+                deadline,
+                self.request_through("GET", "/v1/clock", None, endpoint),
+            )
+            .await;
+            let after = Instant::now();
+            let response = match response {
+                Err(_) => {
+                    timed_out += 1;
+                    continue;
+                }
+                Ok(_) if after > deadline => {
+                    too_late += 1;
+                    continue;
+                }
+                Ok(Err(_)) => {
+                    failed += 1;
+                    continue;
+                }
+                Ok(Ok(response)) => response,
+            };
+            let (Ok(receive), Ok(send)) = (
+                unsigned(&response, "server_receive_mono_ns"),
+                unsigned(&response, "server_send_mono_ns"),
+            ) else {
+                invalid += 1;
+                continue;
+            };
+            let local_before = self.local_ns(before);
+            let local_after = self.local_ns(after);
+            samples.push(
+                json!({"localBeforeNS":local_before,"localAfterNS":local_after,
+                "remoteReceiveMonoNS":receive,"remoteSendMonoNS":send}),
+            );
+            if send < receive || send - receive > local_after - local_before {
+                invalid += 1;
+                continue;
+            }
+            before_boundary |= send <= origin_ns;
+            after_boundary |= receive >= origin_ns;
+            if before_boundary && after_boundary {
+                break;
+            }
+        }
+        json!({"scheduledNS":self.local_ns(scheduled),"originMonoNS":origin_ns,"samples":samples,
+            "attempts":{"attempted":attempted,"tooLate":too_late,"timedOut":timed_out,
+            "failed":failed,"invalid":invalid}})
     }
 
     pub(crate) async fn start(
@@ -625,6 +781,7 @@ mod tests {
                 epoch + Duration::from_nanos(local),
                 epoch + Duration::from_nanos(local + 300),
                 &clock_sample(local, 5_000_000, 0),
+                false,
             )
             .unwrap();
         }
@@ -674,6 +831,7 @@ mod tests {
                 epoch + Duration::from_secs(70),
                 epoch + Duration::from_secs(70) + Duration::from_nanos(300),
                 &clock_sample(70_000_000_000, 5_000_000, 10_000),
+                false,
             )
             .unwrap_err();
         assert!(failure.to_string().contains("no common bound"));
@@ -686,6 +844,67 @@ mod tests {
             70_005_011_100_u64
         );
         assert_eq!(map.receipt()["samples"][2]["accepted"], false);
+    }
+
+    #[test]
+    fn drift_enabled_checks_tail_independently_in_both_directions() {
+        for after_offset in [0, 80_000_000] {
+            let epoch = Instant::now();
+            let mut map = ClockMap::new(epoch);
+            for index in 0..7 {
+                let local = index * 1000;
+                map.observe(
+                    epoch + Duration::from_nanos(local),
+                    epoch + Duration::from_nanos(local + 300),
+                    &clock_sample(local, 5_000_000, 40_000_000),
+                )
+                .unwrap();
+            }
+            let start = epoch + Duration::from_secs(3);
+            let expected_start = map.unix_at(start).unwrap();
+            for index in 0..7 {
+                let local = 70_000_000_000 + index * 1000;
+                map.observe_after_window(
+                    epoch + Duration::from_nanos(local),
+                    epoch + Duration::from_nanos(local + 300),
+                    &clock_sample(local, 5_000_000, after_offset),
+                    true,
+                )
+                .unwrap();
+            }
+            let receipt = map.receipt();
+            assert_eq!(receipt["offsetLowerNS"], 40_000_900);
+            assert_eq!(receipt["offsetUpperNS"], 40_001_100);
+            assert_eq!(receipt["afterOffsetLowerNS"], after_offset + 900);
+            assert_eq!(receipt["afterOffsetUpperNS"], after_offset + 1100);
+            assert_eq!(receipt["afterWindowSampleCount"], 7);
+            assert_eq!(map.unix_at(start).unwrap(), expected_start);
+        }
+    }
+
+    #[test]
+    fn drift_enabled_rejects_disjoint_samples_within_the_tail() {
+        let epoch = Instant::now();
+        let mut map = ClockMap::new(epoch);
+        let local = 70_000_000_000;
+        map.observe_after_window(
+            epoch + Duration::from_nanos(local),
+            epoch + Duration::from_nanos(local + 300),
+            &clock_sample(local, 5_000_000, 40_000_000),
+            true,
+        )
+        .unwrap();
+        let local = local + 1000;
+        let failure = map
+            .observe_after_window(
+                epoch + Duration::from_nanos(local),
+                epoch + Duration::from_nanos(local + 300),
+                &clock_sample(local, 5_000_000, 40_001_000),
+                true,
+            )
+            .unwrap_err();
+        assert!(failure.to_string().contains("no common bound"));
+        assert_eq!(map.receipt()["afterWindowSampleCount"], 1);
     }
 
     #[test]

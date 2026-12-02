@@ -229,7 +229,221 @@ def fixture():
     return public, driver_manifest, record, build
 
 
+def drifting_clock(client, drift_ns):
+    start_ns = 8_000_000_000
+    active_end_ns = start_ns + 60_000_000_000
+    drain_end_ns = active_end_ns + 10_000_000_000
+    client["clockWindow"] = {
+        "activeStartNS": start_ns,
+        "activeEndNS": active_end_ns,
+        "drainEndNS": drain_end_ns,
+    }
+    client["originStart"] = []
+    for index, row in enumerate(client["originReceipts"], 1):
+        origin_offset = index * 2_000_000_000
+        row["clock"].update(
+            offsetLowerNS=origin_offset - 100,
+            offsetUpperNS=origin_offset + 100,
+            afterOffsetLowerNS=origin_offset + drift_ns - 100,
+            afterOffsetUpperNS=origin_offset + drift_ns + 100,
+        )
+        deadlines = {
+            "start_mono_ns": start_ns + origin_offset,
+            "active_end_mono_ns": active_end_ns + origin_offset,
+            "seal_mono_ns": drain_end_ns + origin_offset,
+        }
+        row["receipt"]["receipt"].update(
+            deadlines, sealed_at_mono_ns=deadlines["seal_mono_ns"] + 50_000
+        )
+        client["originStart"].append({"cnBranch": row["cnBranch"], "start": deadlines})
+        row["clockBoundaries"] = {}
+        for phase, scheduled, boundary in (
+            ("start", start_ns, deadlines["start_mono_ns"]),
+            ("activeEnd", active_end_ns, deadlines["active_end_mono_ns"]),
+            ("drainEnd", drain_end_ns, deadlines["seal_mono_ns"]),
+        ):
+            elapsed = scheduled - start_ns
+            center = scheduled - drift_ns * elapsed // (drain_end_ns - start_ns)
+            row["clockBoundaries"][phase] = {
+                "scheduledNS": scheduled,
+                "originMonoNS": boundary,
+                "samples": [
+                    {
+                        "localBeforeNS": center - 200_000,
+                        "localAfterNS": center - 100_000,
+                        "remoteReceiveMonoNS": boundary - 150_000,
+                        "remoteSendMonoNS": boundary - 149_000,
+                    },
+                    {
+                        "localBeforeNS": center + 100_000,
+                        "localAfterNS": center + 200_000,
+                        "remoteReceiveMonoNS": boundary + 149_000,
+                        "remoteSendMonoNS": boundary + 150_000,
+                    },
+                ],
+            }
+
+
 class MacFullCollectTests(unittest.TestCase):
+    def test_clock_boundary_proof_accepts_positive_and_negative_drift(self):
+        for drift in (-29_000_000, 21_000_000):
+            with self.subTest(drift=drift):
+                public, manifest, record, _ = fixture()
+                client = record["driver"]["client"]
+                drifting_clock(client, drift)
+                evidence = collect(public, manifest, record)
+                proof = evidence["clockBoundaries"]
+                self.assertTrue(evidence["input"]["clockMappingValid"])
+                self.assertEqual(set(proof["origins"]), {"hit", "miss"})
+                self.assertEqual(proof["maxErrorNS"], abs(drift) + 200_000)
+                ending = proof["origins"]["miss"]["drainEnd"]
+                self.assertEqual(ending["method"], "causal")
+                self.assertEqual(
+                    ending["lowerNS"],
+                    client["clockWindow"]["drainEndNS"] - drift - 200_000,
+                )
+                self.assertEqual(ending["upperNS"] - ending["lowerNS"], 400_000)
+
+    def test_complete_boundary_proof_accepts_missing_and_partial_tail_samples(self):
+        public, manifest, record, _ = fixture()
+        client = record["driver"]["client"]
+        drifting_clock(client, 21_000_000)
+        missing, partial = (origin["clock"] for origin in client["originReceipts"])
+        for field in (
+            "afterOffsetLowerNS",
+            "afterOffsetUpperNS",
+            "afterWindowSampleCount",
+            "afterWindowComplete",
+        ):
+            del missing[field]
+        missing["sampleCount"] = 7
+        partial.update(
+            sampleCount=10, afterWindowSampleCount=3, afterWindowComplete=False
+        )
+        evidence = collect(public, manifest, record)
+        self.assertTrue(evidence["input"]["clockMappingValid"])
+        self.assertEqual(evidence["clockBoundaries"]["maxErrorNS"], 21_200_000)
+
+    def test_common_offset_and_live_probe_bound_one_missing_side(self):
+        public, manifest, record, _ = fixture()
+        client = record["driver"]["client"]
+        drifting_clock(client, 0)
+        for index, origin in enumerate(client["originReceipts"]):
+            edge = origin["clockBoundaries"]["start"]
+            edge["samples"] = edge["samples"][index : index + 1]
+            offset = edge["originMonoNS"] - edge["scheduledNS"]
+            origin["clock"].update(
+                offsetLowerNS=offset - 100_000,
+                offsetUpperNS=offset + 100_000,
+                afterOffsetLowerNS=offset - 60_000,
+                afterOffsetUpperNS=offset + 25_000,
+            )
+        evidence = collect(public, manifest, record)
+        self.assertTrue(evidence["input"]["clockMappingValid"])
+        scheduled = client["clockWindow"]["activeStartNS"]
+        for origin, upper in zip(
+            client["originReceipts"], (49_000, 50_000), strict=True
+        ):
+            edge = evidence["clockBoundaries"]["origins"][origin["cnBranch"]]["start"]
+            self.assertEqual(edge["method"], "common-offset")
+            self.assertEqual(edge["lowerNS"], scheduled - 25_000)
+            self.assertEqual(edge["upperNS"], scheduled + upper)
+
+    def test_common_offset_requires_complete_calibration_and_matching_near_probe(self):
+        for defect in (
+            "partial tail",
+            "unmatched probe",
+            "stale probe",
+            "no direct side",
+        ):
+            with self.subTest(defect=defect):
+                public, manifest, record, _ = fixture()
+                client = record["driver"]["client"]
+                drifting_clock(client, 0)
+                origin = client["originReceipts"][0]
+                edge = origin["clockBoundaries"]["start"]
+                edge["samples"].pop()
+                sample = edge["samples"][0]
+                if defect == "partial tail":
+                    origin["clock"].update(afterWindowComplete=False)
+                elif defect == "unmatched probe":
+                    sample["remoteReceiveMonoNS"] -= 1_000_000
+                    sample["remoteSendMonoNS"] -= 1_000_000
+                elif defect == "stale probe":
+                    for key in sample:
+                        sample[key] -= 63_000_000
+                else:
+                    sample["remoteReceiveMonoNS"] = edge["originMonoNS"] - 500
+                    sample["remoteSendMonoNS"] = edge["originMonoNS"] + 500
+                    sample["localBeforeNS"] = edge["scheduledNS"] - 50_000
+                    sample["localAfterNS"] = edge["scheduledNS"] + 50_000
+                evidence = collect(public, manifest, record)
+                self.assertFalse(evidence["input"]["clockMappingValid"])
+                self.assertNotIn("clockBoundaries", evidence)
+
+    def test_clock_boundary_proof_rejects_incomplete_or_inconsistent_evidence(self):
+        for defect in (
+            "sample",
+            "round trip",
+            "bracket",
+            "deadline",
+            "setup",
+            "outside margin",
+        ):
+            with self.subTest(defect=defect):
+                public, manifest, record, _ = fixture()
+                client = record["driver"]["client"]
+                drifting_clock(
+                    client, 63_000_000 if defect == "outside margin" else 21_000_000
+                )
+                origin = client["originReceipts"][0]
+                samples = origin["clockBoundaries"]["activeEnd"]["samples"]
+                if defect == "sample":
+                    samples[0]["localBeforeNS"] = samples[0]["localAfterNS"] + 1
+                elif defect == "round trip":
+                    samples[0]["remoteReceiveMonoNS"] -= 1_000_000
+                elif defect == "bracket":
+                    samples.pop()
+                elif defect == "deadline":
+                    client["originStart"][0]["start"]["active_end_mono_ns"] += 1
+                elif defect == "setup":
+                    origin["clock"]["setupSampleCount"] = 6
+                evidence = collect(public, manifest, record)
+                self.assertFalse(evidence["input"]["clockMappingValid"])
+                self.assertNotIn("clockBoundaries", evidence)
+
+    def test_new_clock_receipts_cannot_fall_back_to_the_legacy_gate(self):
+        public, manifest, record, _ = fixture()
+        self.assertTrue(collect(public, manifest, record)["input"]["clockMappingValid"])
+        client = record["driver"]["client"]
+        for origin in client["originReceipts"]:
+            origin["clock"].update(afterOffsetLowerNS=None, afterOffsetUpperNS=None)
+        self.assertTrue(collect(public, manifest, record)["input"]["clockMappingValid"])
+
+        incomplete_legacy = deepcopy(record)
+        incomplete_legacy["driver"]["client"]["originReceipts"][0]["clock"].update(
+            sampleCount=13, afterWindowSampleCount=6, afterWindowComplete=False
+        )
+        self.assertFalse(
+            collect(public, manifest, incomplete_legacy)["input"]["clockMappingValid"]
+        )
+
+        drifting_clock(client, 21_000_000)
+        del client["clockWindow"]
+        for declared in ("tail", "boundaries"):
+            with self.subTest(declared=declared):
+                downgraded = deepcopy(record)
+                for origin in downgraded["driver"]["client"]["originReceipts"]:
+                    if declared == "tail":
+                        del origin["clockBoundaries"]
+                    else:
+                        origin["clock"].update(
+                            afterOffsetLowerNS=None, afterOffsetUpperNS=None
+                        )
+                self.assertFalse(
+                    collect(public, manifest, downgraded)["input"]["clockMappingValid"]
+                )
+
     def test_native_pacing_and_signal_receipts_match_formal_ne(self):
         public, manifest, record, build = fixture()
         driver = record["driver"]

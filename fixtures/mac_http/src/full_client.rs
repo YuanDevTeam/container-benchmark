@@ -12,7 +12,7 @@ use self::http::{Connection, FlowConnection};
 use crate::{
     Dialer,
     critical_timer::Backend,
-    full_control::{Control, ControlDialer},
+    full_control::{ClockBoundaryEndpoints, Control, ControlDialer},
     full_pacer::{Admission, FlowSpec, Pacer, Slot},
     full_udp,
     generator_policy_observation::ThreadPolicy,
@@ -22,7 +22,7 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     net::Ipv4Addr,
     sync::{Arc, atomic::Ordering},
@@ -698,6 +698,92 @@ async fn http_flow(
     value
 }
 
+struct ClockBoundaryOwner {
+    stop: CancellationToken,
+    thread: Option<std::thread::JoinHandle<io::Result<BTreeMap<String, Value>>>>,
+}
+
+impl ClockBoundaryOwner {
+    fn start(
+        controls: &[Control],
+        registrations: &[Value],
+        edges: [Instant; 3],
+        endpoints: Option<ClockBoundaryEndpoints>,
+        parent_stop: &CancellationToken,
+    ) -> io::Result<Self> {
+        let jobs = controls
+            .iter()
+            .zip(registrations)
+            .map(|(control, registration)| {
+                let origin = &registration["start"];
+                let times = ["start_mono_ns", "active_end_mono_ns", "seal_mono_ns"]
+                    .map(|key| origin[key].as_u64());
+                (control.clone(), times)
+            })
+            .collect::<Vec<_>>();
+        let stop = parent_stop.child_token();
+        let worker_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("mac-origin-clock".into())
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async move {
+                        let mut observations = JoinSet::new();
+                        for (control, times) in jobs {
+                            let stop = worker_stop.clone();
+                            observations.spawn(async move {
+                                let mut proof = serde_json::Map::new();
+                                for ((name, scheduled), origin) in ["start", "activeEnd", "drainEnd"]
+                                    .into_iter()
+                                    .zip(edges)
+                                    .zip(times)
+                                {
+                                    if let Some(origin_ns) = origin {
+                                        let sample = tokio::select! {
+                                            _ = stop.cancelled() => break,
+                                            value = control.sample_boundary(scheduled, origin_ns, endpoints) => value,
+                                        };
+                                        proof.insert(name.to_owned(), sample);
+                                    }
+                                }
+                                (control.branch, Value::Object(proof))
+                            });
+                        }
+                        let mut proof = BTreeMap::new();
+                        while let Some(observation) = observations.join_next().await {
+                            let (branch, edges) = observation
+                                .map_err(|_| error("clock boundary sampling task failed"))?;
+                            proof.insert(branch, edges);
+                        }
+                        Ok(proof)
+                    })
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn finish(mut self) -> io::Result<BTreeMap<String, Value>> {
+        self.thread
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| error("clock boundary owner panicked"))?
+    }
+}
+
+impl Drop for ClockBoundaryOwner {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Execute only the caller's frozen owned packet fixture. This function does
 /// not create a TUN, alter host networking, or substitute any alternate path.
 pub async fn run(
@@ -707,7 +793,10 @@ pub async fn run(
     mut dns: Option<UdpIo>,
     mut business: Option<UdpIo>,
     control_dialer: Option<ControlDialer>,
+    #[cfg(target_os = "macos")] clock_boundaries: Option<ClockBoundaryEndpoints>,
 ) -> io::Result<Value> {
+    #[cfg(not(target_os = "macos"))]
+    let clock_boundaries: Option<ClockBoundaryEndpoints> = None;
     let config = Arc::new(Config::parse(manifest)?);
     if !config.reference && control_dialer.is_none() {
         return Err(error(
@@ -928,6 +1017,16 @@ pub async fn run(
             "drivers":closed,"evidence":{},"originCleanupRequired":true}),
         );
     }
+    let attest_boundaries = !config.preflight && manifest["path"] == MAC_TUN_PATH;
+    let boundary_owner = attest_boundaries.then(|| {
+        ClockBoundaryOwner::start(
+            &controls,
+            &origin_start,
+            [start, active_end, drain_end],
+            clock_boundaries,
+            &owned_stop,
+        )
+    });
     let mut pacer = None;
     let mut diagnostic_senders = Vec::new();
     let mut udp_final_slots = Vec::new();
@@ -1160,10 +1259,17 @@ pub async fn run(
     if !config.preflight {
         tokio::select! {_=owned_stop.cancelled()=>{},_=sleep_until(drain_end+Duration::from_millis(20))=>{}}
     }
+    let (mut boundary_observations, boundary_error) = match boundary_owner {
+        Some(owner) => match owner.and_then(ClockBoundaryOwner::finish) {
+            Ok(proof) => (proof, None),
+            Err(failure) => (BTreeMap::new(), Some(failure.to_string())),
+        },
+        None => (BTreeMap::new(), None),
+    };
     let mut origin_receipts = Vec::new();
     for control in &mut controls {
         let clock_error = control
-            .sample_clock_after_window()
+            .sample_clock_after_window(attest_boundaries, clock_boundaries)
             .await
             .err()
             .map(|failure| failure.to_string());
@@ -1171,10 +1277,21 @@ pub async fn run(
         let method = if config.preflight { "GET" } else { "POST" };
         // Sealing uses the origin's original monotonic deadline. Keep its
         // actual counters even when the independent post-window clock check fails.
-        match control.window_request(method,&config.window,operation).await{
-            Ok(receipt)=>origin_receipts.push(json!({"cnBranch":control.branch,"receipt":receipt,"clock":control.clock.receipt(),"clockError":clock_error,"sealError":null})),
-            Err(failure)=>origin_receipts.push(json!({"cnBranch":control.branch,"sealError":failure.to_string(),"error":failure.to_string(),"clockError":clock_error,"clock":control.clock.receipt()})),
+        let mut result = json!({"cnBranch":control.branch,"clock":control.clock.receipt(),"clockError":clock_error,"sealError":null});
+        match control
+            .window_request(method, &config.window, operation)
+            .await
+        {
+            Ok(receipt) => result["receipt"] = receipt,
+            Err(failure) => {
+                result["sealError"] = json!(failure.to_string());
+                result["error"] = result["sealError"].clone();
+            }
         }
+        if let Some(observations) = boundary_observations.remove(&control.branch) {
+            result["clockBoundaries"] = observations;
+        }
+        origin_receipts.push(result);
     }
     let mut evidence = report::evidence(
         &config,
@@ -1189,6 +1306,11 @@ pub async fn run(
         evidence["input"]["ownerReceiptsValid"] == true && udp_sender_runtime["healthy"] == true
     );
     evidence["input"]["udpSenderRuntimeOwner"] = udp_sender_runtime.clone();
+    if attest_boundaries {
+        // The collector binds the monotonic edge samples to the sealed receipts.
+        evidence["input"]["clockMappingValid"] = Value::Null;
+        evidence["originAccounting"]["clockMappingValid"] = Value::Null;
+    }
     let joined = http_rows.iter().all(|row| row["driver"]["joined"] == true)
         && udp_send_rows.iter().all(|row| row["joined"] == true)
         && udp_sender_runtime["healthy"] == true
@@ -1267,6 +1389,14 @@ pub async fn run(
         "evidence":evidence,"acceptanceScope":if config.reference{
             "Linux real-TUN raw protocol reference; explicit platform/stack/scheduler differences"
         }else{"macOS NE real-TUN workload; finite preflight is diagnostic"}});
+    if attest_boundaries {
+        let control = &controls[0];
+        result["clockWindow"] = json!({"activeStartNS":control.local_ns(start),
+            "activeEndNS":control.local_ns(active_end),"drainEndNS":control.local_ns(drain_end)});
+        if let Some(failure) = boundary_error {
+            result["clockBoundaryError"] = json!(failure);
+        }
+    }
     if config.raw_reference {
         result["referenceMeasurementPolicy"] = json!(RAW_REFERENCE_POLICY);
         result["contentChecked"] = json!(false);
@@ -1277,6 +1407,31 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_boundary_owner_cancels_and_joins_before_future_edge() {
+        let started = Instant::now();
+        let future = started + Duration::from_secs(10);
+        let control = Control::new(
+            "hit".into(),
+            "192.168.0.2:28200".parse().unwrap(),
+            "a".repeat(64),
+            started,
+            None,
+        )
+        .unwrap();
+        let owner = ClockBoundaryOwner::start(
+            &[control],
+            &[json!({"start":{"start_mono_ns":1}})],
+            [future; 3],
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        drop(owner);
+        assert!(Instant::now() + Duration::from_secs(2) < future);
+    }
+
     #[test]
     fn raw_reference_policy_requires_explicit_linux_mihomo_declaration() {
         let mut value = manifest(true);

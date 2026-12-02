@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import fcntl
+import http.client
 import json
 import os
 import platform
@@ -17,7 +18,7 @@ import signal
 import socket
 import subprocess
 import time
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from itertools import groupby
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from .macos_ne_host_build import PROVIDER_ID, registered_provider
 from .macos_ne_isolation import NetworkIsolation, _route_lookup
 from .paths import BENCHMARK_ROOT
 from .pressure_catalog import catalogue
+from .processes import OwnedProcess
 from .server_vm import CONFIG_ENV, resolve_configuration
 
 PROFILE_NAME = "Vole macOS NE Benchmark"
@@ -160,8 +162,94 @@ def _warm_origin_control_paths(manifest, physical, sources):
             connection.connect((address, int(port)))
 
 
+@contextmanager
+def _origin_clock_forwards(root, manifest, vm_config, record):
+    """Keep boundary probes off the loaded business link."""
+    origins = {row["cnBranch"]: row for row in manifest["origins"]}
+    if set(origins) != {"hit", "miss"} or len(manifest["origins"]) != 2:
+        raise ValueError("clock forwarding requires two owned origins")
+    argv = [
+        "ssh",
+        "-T",
+        "-N",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        f"HostName={vm_config['management']['ipv4']}",
+    ]
+    loopbacks = {}
+    with ExitStack() as reservations:
+        for branch in ("hit", "miss"):
+            address, port = origins[branch]["controlAddress"].rsplit(":", 1)
+            if (
+                address != manifest["businessOriginIPv4"][branch]
+                or not 0 < int(port) <= 65535
+            ):
+                raise ValueError("clock forward does not match the owned origin")
+            reservation = reservations.enter_context(
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            )
+            reservation.bind(("127.0.0.1", 0))
+            listen_at = f"127.0.0.1:{reservation.getsockname()[1]}"
+            loopbacks[branch] = listen_at
+            argv.extend(("-L", f"{listen_at}:{address}:{port}"))
+    argv.append(vm_config["ssh"])
+    record["path"] = "vm-host-only-ssh"
+    with OwnedProcess(argv, root / "clock-forward.log", record) as owner:
+        deadline = time.monotonic() + 8
+        for branch, endpoint in loopbacks.items():
+            while time.monotonic() < deadline:
+                owner.ensure_alive()
+                connection = http.client.HTTPConnection(endpoint, timeout=0.5)
+                try:
+                    connection.request(
+                        "GET",
+                        "/v1/clock",
+                        headers={
+                            "Authorization": "Bearer "
+                            + origins[branch]["controlToken"],
+                            "Connection": "close",
+                        },
+                    )
+                    response = connection.getresponse()
+                    if (
+                        response.status != 200
+                        or json.loads(response.read(4097)).get("run_id")
+                        != manifest["runID"]
+                    ):
+                        raise ValueError(
+                            "clock forward did not reach the expected origin"
+                        )
+                    break
+                except OSError:
+                    time.sleep(0.05)
+                finally:
+                    connection.close()
+            else:
+                raise TimeoutError("owned VM origin clock forward did not become ready")
+        record["ready"] = True
+        yield tuple(loopbacks.values())
+
+
 def _execute_generator(
-    root, binary, manifest, host, interface, physical, guard, baseline, record
+    root,
+    binary,
+    manifest,
+    host,
+    interface,
+    physical,
+    guard,
+    baseline,
+    record,
+    clock_boundaries=(),
 ):
     addresses = tuple(manifest["businessOriginIPv4"].values())
     argv = [
@@ -175,6 +263,8 @@ def _execute_generator(
         "--",
         *addresses,
     ]
+    if clock_boundaries:
+        argv.extend(("--clock-boundaries", *clock_boundaries))
     deadline = time.monotonic() + 150
     barrier_path = Path(manifest["measurementBarrierFile"])
     phase, drain_at = None, None
@@ -267,7 +357,17 @@ def _wait_restored(guard, baseline, interface):
 
 
 def _run_tunnel(
-    root, host, manifest, binary, physical, guard, baseline, record, epochs, proxy=None
+    root,
+    host,
+    manifest,
+    binary,
+    physical,
+    guard,
+    baseline,
+    record,
+    epochs,
+    proxy=None,
+    clock_boundaries=(),
 ):
     window, launch_file, receipt_file = _provider_inputs(
         host, root, manifest, physical, proxy
@@ -315,6 +415,7 @@ def _run_tunnel(
                 guard,
                 baseline,
                 record,
+                clock_boundaries,
             )
     except BaseException as error:
         primary = error
@@ -503,10 +604,20 @@ def run_window(
                 for origin in origins:
                     origin.start(prepared, manifest)
                     origin.observe("before")
+                clock_boundaries = ()
                 if "management" in args.vm_network:
                     _warm_origin_control_paths(
                         manifest, args.physical_interface, sources
                     )
+                    if not preflight:
+                        clock_boundaries = stack.enter_context(
+                            _origin_clock_forwards(
+                                root,
+                                manifest,
+                                args.vm_network,
+                                record.setdefault("clockControl", {}),
+                            )
+                        )
                 relay.start(manifest["runID"], manifest["compound"]["dnsNonce"])
                 verify_inputs(root / "inputs", prepared)
                 record["inputVerification"]["before"] = True
@@ -527,6 +638,7 @@ def run_window(
                         record,
                         args.provider_epochs,
                         peer,
+                        clock_boundaries,
                     )
                 finally:
                     observe_peer_window(peer, manifest, "after")

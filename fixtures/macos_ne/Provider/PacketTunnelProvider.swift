@@ -203,6 +203,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             extensionRecord["memory"] = Footprint.snapshot(final: true, coverage: coverage)
             extensionRecord["stageMemory"] = self.phaseSamples
             extensionRecord["usage"] = Footprint.cpuUsage()
+            if let credit = self.core.collectH2MuxCreditWitness() {
+                extensionRecord["nativeH2MuxReceiveCredit"] = credit
+            }
             if let begunAt = self.begunAt {
                 extensionRecord["actualWallSeconds"] = Double(
                     DispatchTime.now().uptimeNanoseconds - begunAt.uptimeNanoseconds

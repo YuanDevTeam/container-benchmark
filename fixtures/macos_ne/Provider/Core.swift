@@ -1,7 +1,28 @@
+import Darwin
 import Foundation
 
 final class BenchmarkCore {
     private var id: String?
+    private var h2MuxCreditWitness = false
+
+    private func armH2MuxCreditWitness(_ config: [String: Any]) {
+        guard let nodes = config["proxies"] as? [[String: Any]], nodes.count == 1,
+              let node = nodes.first, node["type"] as? String == "vless",
+              node["tls"] as? Bool == true,
+              (node["network"] as? String ?? "tcp") == "tcp",
+              let mux = node["smux"] as? [String: Any],
+              mux["protocol"] as? String == "h2mux", mux["max-connections"] as? Int == 1,
+              (try? invoke("getHttpDiagnostics"))?["nativeH2MuxReceiveCredit"] is [String: Any]
+        else { return }
+        h2MuxCreditWitness = setenv("VOLE_H2MUX_CREDIT_WITNESS", "1", 1) == 0
+    }
+
+    func collectH2MuxCreditWitness() -> [String: Any]? {
+        guard h2MuxCreditWitness else { return nil }
+        h2MuxCreditWitness = false
+        defer { unsetenv("VOLE_H2MUX_CREDIT_WITNESS") }
+        return (try? invoke("getHttpDiagnostics"))?["nativeH2MuxReceiveCredit"] as? [String: Any]
+    }
 
     private func invoke(_ method: String, payload: [String: Any] = [:], instance: String? = nil) throws -> [String: Any] {
         var request: [String: Any] = ["method": method, "payload": payload]
@@ -61,6 +82,7 @@ final class BenchmarkCore {
         for key in ["port", "socks-port", "mixed-port", "redir-port", "tproxy-port"] {
             guard config[key] == nil else { throw TestFailure("Benchmark cannot create proxy listeners") }
         }
+        armH2MuxCreditWitness(config)
         tunConfig["file-descriptor"] = tun.fd
         config["tun"] = tunConfig
         config["interface-name"] = launch.physicalInterface

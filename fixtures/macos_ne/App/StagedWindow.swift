@@ -25,6 +25,7 @@ enum StagedWindow {
         let proxyPorts = envelope.removeValue(forKey: "proxyEndpointPorts")
         let remote = envelope.removeValue(forKey: "tunnelRemoteIPv4")
         let lease = envelope.removeValue(forKey: "maxSessionSeconds")
+        let weakNetwork = envelope.removeValue(forKey: "weakNetwork")
         let witness: Hy2HopWitnessLaunch?
         if let raw = envelope.removeValue(forKey: "hy2HopWitness") {
             guard let value = raw as? [String: String], Set(value.keys) == ["windowID", "acceptanceWindowID"],
@@ -37,7 +38,8 @@ enum StagedWindow {
         }
         guard envelope.isEmpty, proxy == nil || proxy is String,
               proxyPorts == nil || proxyPorts is [Int],
-              remote == nil || remote is String, lease == nil || lease is Int else {
+              remote == nil || remote is String, lease == nil || lease is Int,
+              weakNetwork == nil || weakNetwork is Bool else {
             throw TestFailure("Unsupported fields in owned staging envelope")
         }
 
@@ -66,7 +68,8 @@ enum StagedWindow {
             includedIPv4: includedIPv4, physicalInterface: physicalInterface,
             fixtureClientIPv4: fixtureClientIPv4, fixtureDnsIPv4: fixtureDnsIPv4,
             proxyEndpointIPv4: proxy as? String, proxyEndpointPorts: proxyPorts as? [Int],
-            tunnelRemoteIPv4: remote as? String, maxSessionSeconds: lease as? Int, hy2HopWitness: witness
+            tunnelRemoteIPv4: remote as? String, maxSessionSeconds: lease as? Int,
+            hy2HopWitness: witness, weakNetwork: weakNetwork as? Bool
         )
         try launch.validate(owner: uid)
         core["dataDir"] = inputs.path

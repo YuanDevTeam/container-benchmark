@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
+import os
 import plistlib
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from .inputs import save, sha256, source_identity
@@ -17,6 +21,10 @@ APP_ID = "net.yuandev.vole"
 PROVIDER_ID = APP_ID + ".tun"
 APP_NAME = "VoleMacNETest"
 HY2_HOP_WITNESS_SYMBOL = "_VOLE_INTEROP_HY2_HOP_WITNESS_V1"
+LSREGISTER = (
+    "/System/Library/Frameworks/CoreServices.framework/Versions/Current/"
+    "Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister"
+)
 
 
 def _bundle(bundle, identifier):
@@ -83,10 +91,111 @@ def _install(app):
     return target
 
 
+def _signed_requirement(path):
+    result = subprocess.run(
+        ["/usr/bin/codesign", "-d", "-r-", "-v", str(path)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=8,
+    )
+    lines = (result.stdout + result.stderr).splitlines()
+    requirements = [
+        line for line in lines if line.startswith(("TeamIdentifier=", "designated => "))
+    ]
+    if len(requirements) != 2 or "TeamIdentifier=not set" in requirements:
+        raise ValueError(
+            "both benchmark bundles require a team and a designated signature"
+        )
+    return sorted(requirements)
+
+
+def _replace_installed(app):
+    target = Path("/Applications") / (APP_NAME + ".app")
+    if target.is_symlink() or not target.is_dir():
+        raise ValueError(
+            "an installed benchmark bundle is required for in-place signing update"
+        )
+    for candidate in (target, app):
+        _bundle(candidate, APP_ID)
+        subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict", "--deep", str(candidate)],
+            check=True,
+            timeout=15,
+        )
+    if any(
+        _signed_requirement(old) != _signed_requirement(new)
+        for old, new in ((target, app), (_provider(target), _provider(app)))
+    ):
+        raise ValueError(
+            "the update differs from the installed App or NE signing identity"
+        )
+
+    def swap(first, second):
+        rename = ctypes.CDLL(None, use_errno=True).renamex_np
+        rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        if rename(os.fsencode(first), os.fsencode(second), 0x00000002) != 0:
+            raise OSError(
+                ctypes.get_errno(), "could not atomically exchange the benchmark bundle"
+            )
+
+    staging = Path(tempfile.mkdtemp(prefix=".VoleMacNETest-update-", dir=target.parent))
+    candidate = staging / app.name
+    keep_backup = False
+    try:
+        subprocess.run(
+            ["/usr/bin/ditto", str(app), str(candidate)], check=True, timeout=60
+        )
+        state = subprocess.check_output(
+            ["/usr/sbin/scutil", "--nc", "status", "Vole macOS NE Benchmark"],
+            text=True,
+            timeout=10,
+        ).splitlines()
+        if not state or state[0] != "Disconnected":
+            raise ValueError(
+                "the installed benchmark VPN must be disconnected during its update"
+            )
+        swap(target, candidate)
+        keep_backup = True
+        try:
+            subprocess.run(
+                ["/usr/bin/codesign", "--verify", "--strict", "--deep", str(target)],
+                check=True,
+                timeout=15,
+            )
+            registered_provider(_provider(target).parents[2])
+        except BaseException:
+            swap(target, candidate)
+            keep_backup = False
+            raise
+        keep_backup = False
+    finally:
+        if not keep_backup:
+            shutil.rmtree(staging)
+    return target
+
+
+def _unregister_build(app, derived):
+    if not app.resolve(strict=True).is_relative_to(derived.resolve(strict=True)):
+        raise ValueError("only this build's staging bundle can be unregistered")
+    subprocess.run([LSREGISTER, "-u", str(app)], check=True, timeout=10)
+
+
 def build(
-    root, source, core_lib, *, unsigned=False, install=False, hy2_hop_witness=False
+    root,
+    source,
+    core_lib,
+    *,
+    unsigned=False,
+    install=False,
+    replace_installed=False,
+    hy2_hop_witness=False,
 ):
-    if sys.platform != "darwin" or (unsigned and install):
+    if (
+        sys.platform != "darwin"
+        or (unsigned and (install or replace_installed))
+        or (install and replace_installed)
+    ):
         raise ValueError("benchmark installation requires a signed macOS build")
     root = Path(root).resolve()
     source = Path(source).resolve(strict=True)
@@ -145,8 +254,9 @@ def build(
             ["/usr/bin/codesign", "--verify", "--strict", "--deep", str(app)],
             check=True,
         )
-    if install:
-        app = _install(app)
+    if install or replace_installed:
+        _unregister_build(app, derived)
+        app = _replace_installed(app) if replace_installed else _install(app)
         executable = _bundle(app, APP_ID)
         provider = _provider(app)
     record = {
@@ -182,7 +292,9 @@ def main(argv=None):
     for field in ("root", "source", "core-lib"):
         parser.add_argument("--" + field, required=True, type=Path)
     parser.add_argument("--unsigned", action="store_true")
-    parser.add_argument("--install", action="store_true")
+    install = parser.add_mutually_exclusive_group()
+    install.add_argument("--install", action="store_true")
+    install.add_argument("--replace-installed", action="store_true")
     parser.add_argument("--hy2-hop-witness", action="store_true")
     args = parser.parse_args(argv)
     record = build(
@@ -191,6 +303,7 @@ def main(argv=None):
         args.core_lib,
         unsigned=args.unsigned,
         install=args.install,
+        replace_installed=args.replace_installed,
         hy2_hop_witness=args.hy2_hop_witness,
     )
     print(record["hostPath"])

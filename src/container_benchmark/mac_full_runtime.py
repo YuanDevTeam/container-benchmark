@@ -27,7 +27,7 @@ from .linux_builder import LinuxGuest, install_tools
 from .mac_full_acceptance import RAW_DELIVERY_POLICY
 from .mac_full_collect import native_tun_verified
 from .mac_full_peer import observe_peer_window
-from .mac_full_plan import LINUX_PACKET_PATH, digest
+from .mac_full_plan import LINUX_PACKET_PATH, WEAK_WORKLOAD_VERSION, digest
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 from .pressure_peers import PeerLab
 from .server_vm import ServerGuest
@@ -301,7 +301,9 @@ def stage_peer_artifacts(
 class Origin:
     """One branch's actual VM and normal Go server lifecycle."""
 
-    def __init__(self, root, image, branch, build, *, apple_container=False):
+    def __init__(
+        self, root, image, branch, build, *, apple_container=False, kernel_manifest=None
+    ):
         self.root, self.branch, self.build = Path(root), branch, build
         uploads = (
             "artifacts/mac-full-origin",
@@ -314,7 +316,7 @@ class Origin:
             uploads += ("inputs/dns-origin.json",)
         role = "full-origin-" + branch
         self.guest = (
-            LinuxGuest(self.root, image, role=role)
+            LinuxGuest(self.root, image, role=role, kernel_manifest=kernel_manifest)
             if apple_container
             else ServerGuest(self.root, image, role=role, upload_paths=uploads)
         )
@@ -1125,6 +1127,10 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
     record["workloadVersion"] = prepared["workloadVersion"]
     record["runID"] = manifest["runID"]
     record["windowID"] = prepared["acceptanceManifest"]["windowID"]
+    version = manifest.get("workloadVersion")
+    weak = version == WEAK_WORKLOAD_VERSION
+    if version is not None:
+        record["workloadVersion"] = version
     bound = bind_window(
         prepared["acceptanceManifest"],
         prepared,
@@ -1134,6 +1140,10 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
     )
     record["acceptanceManifest"] = bound
     record["actualExecutionContext"] = bound["actualExecutionContext"]
+    if weak:
+        record["actualExecutionContext"]["weakNetem"] = deepcopy(
+            record.get("weakNetem", {})
+        )
     if record.get("hopPeerGeneration") is not None:
         record["actualExecutionContext"]["hopPeerGeneration"] = deepcopy(
             record["hopPeerGeneration"]
@@ -1184,10 +1194,18 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
             os.fsync(stream.fileno())
         temporary.replace(path)
 
-    record["evidence"] = collect(bound, manifest, record)
-    record["acceptance"] = assess_window(
-        bound, record["evidence"], reference=record.get("reference")
-    )
+    def assess():
+        if weak:
+            from .mac_weak_acceptance import assess as assess_weak
+
+            record["acceptance"] = assess_weak(bound, record)
+        else:
+            record["evidence"] = collect(bound, manifest, record)
+            record["acceptance"] = assess_window(
+                bound, record["evidence"], reference=record.get("reference")
+            )
+
+    assess()
     persist()
     record["cleanup"]["conclusionPersisted"] = True
     process = record["driverProcess"]
@@ -1200,6 +1218,13 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
         and all(row.get("joined") is True for row in record["origins"].values())
         and record["peer"].get("joined") is True
         and record.get("dnsRelay", {}).get("joined") is True
+        and (
+            not weak
+            or all(
+                record.get("weakNetem", {}).get(key) is True
+                for key in ("joined", "restored")
+            )
+        )
         and record.get("referenceExecution", {}).get("cleanupRequired") is not True
         and all(
             item.get("cleanupRequired") is not True
@@ -1224,10 +1249,7 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
             if path.exists():
                 shutil.rmtree(path)
         record["cleanup"]["privateMaterialsRemoved"] = True
-    record["evidence"] = collect(bound, manifest, record)
-    record["acceptance"] = assess_window(
-        bound, record["evidence"], reference=record.get("reference")
-    )
+    assess()
     record["formalGatePassed"] = (
         not record["preflightOnly"]
         and record.get("executionStatus") == "MEASURED"

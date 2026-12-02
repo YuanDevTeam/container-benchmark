@@ -81,6 +81,7 @@ class _Snapshot:
     interfaces: frozenset[str]
     lookups: dict[str, _Route]
     scoped_lookups: dict[str, _Route]
+    bridge_ipv4: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, repr=False)
@@ -299,6 +300,7 @@ class NetworkIsolation:
         interface_pattern = r"bridge[0-9]+" if container_bridge else r"en[0-9]+"
         if not re.fullmatch(interface_pattern, physical_interface):
             raise ValueError("isolation requires a physical Mac interface")
+        self.container_bridge = container_bridge
         self._default_routed_ipv4 = frozenset()
         if container_bridge:
             origins = set(self.physical_scoped)
@@ -339,6 +341,17 @@ class NetworkIsolation:
         interfaces = frozenset(_run(_IFCONFIG, "-l").split())
         if self.interface not in interfaces:
             raise IsolationError("the physical benchmark interface is absent")
+        bridge_ipv4 = (
+            frozenset(
+                re.findall(
+                    r"^\s*inet ([0-9.]+)\s",
+                    _run(_IFCONFIG, self.interface),
+                    re.MULTILINE,
+                )
+            )
+            if self.container_bridge
+            else frozenset()
+        )
         return _Snapshot(
             defaults=(
                 _route_lookup("default"),
@@ -362,6 +375,7 @@ class NetworkIsolation:
                 address: _route_lookup(address, scope=self.interface)
                 for address in self.physical_scoped
             },
+            bridge_ipv4=bridge_ipv4,
         )
 
     def _vpn_partition(self, snapshot):
@@ -460,7 +474,7 @@ class NetworkIsolation:
             raise IsolationError("another VPN profile's state changed")
         self._assert_physical_paths(current)
         if any(
-            current.lookups[address] != before.lookups[address]
+            not self._protected_path_preserved(address, before, current)
             for address in self.protected
         ):
             raise IsolationError("a protected management or upstream path changed")
@@ -477,6 +491,23 @@ class NetworkIsolation:
         ):
             raise IsolationError("an interface-scoped origin control route changed")
         return own
+
+    def _protected_path_preserved(self, address, before, current):
+        original, observed = before.lookups[address], current.lookups[address]
+        if original == observed:
+            return True
+        # The local address of the owned bridge may resolve via lo0 or its
+        # bridge route. Require the address on the same bridge in both samples.
+        return (
+            self.container_bridge
+            and address in before.bridge_ipv4
+            and address in current.bridge_ipv4
+            and all(
+                path.interface in (self.interface, "lo0")
+                and path.gateway in ("", address)
+                for path in (original, observed)
+            )
+        )
 
     def _lab_path_preserved(self, address, previous, route, before):
         # A lab alias may briefly use the existing physical gateway after NE
@@ -556,6 +587,7 @@ class NetworkIsolation:
                     baseline._snapshot,
                 )
                 for address, route in current.lookups.items()
+                if address not in self.protected
             )
         ):
             raise IsolationError(

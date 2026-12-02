@@ -12,7 +12,7 @@ use std::{future::poll_fn, io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     task::JoinHandle,
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +32,94 @@ pub(super) struct Connection {
     protocol: Protocol,
     cancellation: CancellationToken,
     pub(super) tls: Value,
+}
+
+pub(super) struct SlowRead {
+    start: Instant,
+    phase_end: Instant,
+    started: Instant,
+    batch: u64,
+    response_head: Option<Instant>,
+    hold_ns: u64,
+    first_body_read: Option<Instant>,
+    last_body_read: Option<Instant>,
+    next_body_read: Option<Instant>,
+    read_wait_ns: u64,
+    app_bytes: usize,
+    prefetched_body_bytes: usize,
+    released_h2_bytes: usize,
+}
+
+impl SlowRead {
+    pub(super) fn new(start: Instant, phase_end: Instant, started: Instant, batch: u64) -> Self {
+        Self {
+            start,
+            phase_end,
+            started,
+            batch,
+            response_head: None,
+            hold_ns: 0,
+            first_body_read: None,
+            last_body_read: None,
+            next_body_read: None,
+            read_wait_ns: 0,
+            app_bytes: 0,
+            prefetched_body_bytes: 0,
+            released_h2_bytes: 0,
+        }
+    }
+
+    async fn hold(&mut self, prefetched: usize) {
+        let head = Instant::now();
+        self.response_head = Some(head);
+        self.prefetched_body_bytes = prefetched;
+        sleep_until((head + Duration::from_secs(2)).min(self.phase_end)).await;
+        self.hold_ns = Self::nanos(Instant::now().saturating_duration_since(head));
+    }
+
+    async fn allowance(&self, maximum: usize) -> usize {
+        if self.response_head.is_none() {
+            return maximum;
+        }
+        if Instant::now() < self.phase_end
+            && let Some(next) = self.next_body_read
+        {
+            sleep_until(next.min(self.phase_end)).await;
+        }
+        if Instant::now() < self.phase_end {
+            maximum.min(1024)
+        } else {
+            maximum
+        }
+    }
+
+    fn consumed(&mut self, bytes: usize, h2: bool) {
+        let now = Instant::now();
+        self.first_body_read.get_or_insert(now);
+        self.last_body_read = Some(now);
+        // An upstream stall cannot earn credit for a subsequent read burst.
+        self.next_body_read =
+            Some(now + Duration::from_nanos((bytes as u64 * 1_000_000_000).div_ceil(32_768)));
+        self.app_bytes += bytes;
+        if h2 {
+            self.released_h2_bytes += bytes;
+        }
+    }
+
+    fn nanos(value: Duration) -> u64 {
+        value.as_nanos().min(u128::from(u64::MAX)) as u64
+    }
+
+    pub(super) fn receipt(&self) -> Value {
+        let elapsed = |at: Instant| Self::nanos(at.saturating_duration_since(self.start));
+        json!({"batchIndex":self.batch,"startedElapsedNS":elapsed(self.started),
+            "responseHeadElapsedNS":self.response_head.map(elapsed),"holdNS":self.hold_ns,
+            "firstBodyReadElapsedNS":self.first_body_read.map(elapsed),
+            "lastBodyReadElapsedNS":self.last_body_read.map(elapsed),
+            "socketReadWaitNS":self.read_wait_ns,"appBytes":self.app_bytes,
+            "prefetchedBodyBytes":self.prefetched_body_bytes,"releasedH2Bytes":self.released_h2_bytes,
+            "concurrentEntities":1})
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,6 +176,7 @@ pub(super) struct Observation {
     pub(super) outside_received: u64,
     raw_start: Option<Instant>,
     raw_end: Option<Instant>,
+    pub(super) slow: Option<SlowRead>,
 }
 
 impl Observation {
@@ -136,6 +225,7 @@ impl Observation {
             outside_received: 0,
             raw_start: None,
             raw_end: None,
+            slow: None,
         }
     }
     fn mark_active_boundary(&mut self, phase: ActiveBoundaryPhase) {
@@ -321,6 +411,9 @@ impl Connection {
             let protocol = if flow.family == "https-h2" {
                 let mut builder = h2::client::Builder::new();
                 builder.max_header_list_size(32 * 1024).enable_push(false);
+                if config.slow_read_selected(flow) {
+                    builder.initial_window_size(16 * 1024);
+                }
                 let (sender, connection) = builder
                     .handshake::<_, Bytes>(io)
                     .await
@@ -365,8 +458,28 @@ impl Connection {
         drain_end: Instant,
         stop: &CancellationToken,
     ) -> Observation {
+        self.exchange_with_read_pace(
+            config, flow, target, sequence, prepare, active_end, drain_end, stop, None,
+        )
+        .await
+    }
+
+    async fn exchange_with_read_pace(
+        &mut self,
+        config: &Config,
+        flow: &Flow,
+        target: &Target,
+        sequence: u32,
+        prepare: bool,
+        active_end: Option<Instant>,
+        drain_end: Instant,
+        stop: &CancellationToken,
+        slow: Option<SlowRead>,
+    ) -> Observation {
         let mut observation = Observation::for_measurement(config.raw_reference);
-        observation.raw_start = active_end.and_then(|end| end.checked_sub(Duration::from_secs(60)));
+        observation.slow = slow;
+        observation.raw_start = active_end
+            .and_then(|end| end.checked_sub(Duration::from_secs(config.active_seconds())));
         observation.raw_end = Some(drain_end);
         let deadline = drain_end.min(Instant::now() + Duration::from_secs(15));
         let active_owns_deadline = active_end.is_some_and(|end| end < deadline);
@@ -561,6 +674,24 @@ impl FlowConnection {
         drain_end: Instant,
         stop: &CancellationToken,
     ) -> Observation {
+        self.exchange_with_read_pace(
+            config, flow, target, sequence, prepare, active_end, drain_end, stop, None,
+        )
+        .await
+    }
+
+    pub(super) async fn exchange_with_read_pace(
+        &mut self,
+        config: &Config,
+        flow: &Flow,
+        target: &Target,
+        sequence: u32,
+        prepare: bool,
+        active_end: Option<Instant>,
+        drain_end: Instant,
+        stop: &CancellationToken,
+        slow: Option<SlowRead>,
+    ) -> Observation {
         // Reconnect and this request share the original exchange budget.
         // Opening cannot authorize a new business request during drain.
         let deadline = drain_end.min(Instant::now() + Duration::from_secs(15));
@@ -648,8 +779,8 @@ impl FlowConnection {
             .current
             .as_mut()
             .expect("one actual connection")
-            .exchange(
-                config, flow, target, sequence, prepare, active_end, deadline, stop,
+            .exchange_with_read_pace(
+                config, flow, target, sequence, prepare, active_end, deadline, stop, slow,
             )
             .await;
         if observation.protocol_complete && observation.connection_close {
@@ -660,6 +791,10 @@ impl FlowConnection {
                     .error
                     .get_or_insert_with(|| "HTTP retired connection owner failed to close".into());
             }
+        } else if config.weak && observation.terminal && !prepare {
+            // A following original slot may reopen its flow in the weak or
+            // recovery phase. The failed entity itself is never retried.
+            self.retire().await;
         }
         observation
     }
@@ -864,14 +999,33 @@ async fn h1(
             "H1 response framing is outside bounded persistent scope: status={status} length={length} limit={limit} contentLengthFields={content_length_fields} transferEncoding={transfer_encoding} connectionClose={connection_close} trailer={trailer}"
         )));
     }
+    if business && let Some(slow) = observation.slow.as_mut() {
+        slow.hold(buffered.len()).await;
+    }
     while observation.received_body_bytes < length {
+        let slow = observation.slow.as_mut().filter(|_| business);
+        let allowance = if let Some(slow) = slow {
+            slow.allowance(8192).await
+        } else {
+            8192
+        };
         if !buffered.is_empty() {
-            let take = buffered.len().min(length - observation.received_body_bytes);
+            let take = buffered
+                .len()
+                .min(length - observation.received_body_bytes)
+                .min(allowance);
             observation.receive(&buffered[..take], active_end, limit, business)?;
+            if business && let Some(slow) = observation.slow.as_mut() {
+                slow.consumed(take, false);
+            }
             buffered.drain(..take);
         } else {
             let mut chunk = [0; 8192];
-            let size = io.read(&mut chunk).await?;
+            let started = (business && observation.slow.is_some()).then(Instant::now);
+            let size = io.read(&mut chunk[..allowance]).await?;
+            if let (Some(started), Some(slow)) = (started, observation.slow.as_mut()) {
+                slow.read_wait_ns += SlowRead::nanos(started.elapsed());
+            }
             if size == 0 {
                 return Err(error("H1 body incomplete before peer close"));
             }
@@ -1036,12 +1190,30 @@ async fn h2(
     let (headers, mut body) = (response.headers().clone(), response.into_body());
     let business = !upload && (config.raw_reference || status == 200);
     let limit = if business { BODY_BYTES } else { 16 * 1024 };
+    if business && let Some(slow) = observation.slow.as_mut() {
+        slow.hold(0).await;
+    }
     while let Some(bytes) = body.data().await {
         let bytes = bytes.map_err(|_| error("H2 body reset"))?;
-        observation.receive(&bytes, active_end, limit, business)?;
-        body.flow_control()
-            .release_capacity(bytes.len())
-            .map_err(|_| error("H2 receive capacity release"))?;
+        let mut remaining = bytes.as_ref();
+        loop {
+            let count = if business && let Some(slow) = observation.slow.as_ref() {
+                slow.allowance(remaining.len()).await
+            } else {
+                remaining.len()
+            };
+            observation.receive(&remaining[..count], active_end, limit, business)?;
+            body.flow_control()
+                .release_capacity(count)
+                .map_err(|_| error("H2 receive capacity release"))?;
+            if business && let Some(slow) = observation.slow.as_mut() {
+                slow.consumed(count, true);
+            }
+            remaining = &remaining[count..];
+            if remaining.is_empty() {
+                break;
+            }
+        }
     }
     if body
         .trailers()
@@ -1548,6 +1720,7 @@ mod tests {
             reference: false,
             raw_reference: false,
             native_hop_ack_witness: false,
+            weak: false,
             backend: crate::critical_timer::Backend::Ordinary,
             policy: crate::generator_policy_observation::ThreadPolicy::Inherit,
             client_ipv4: std::net::Ipv4Addr::LOCALHOST,
@@ -2853,4 +3026,26 @@ mod tests {
         assert!(!observed.final_valid);
         assert_eq!(observed.active_final, 0);
     }
+}
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn slow_read_holds_paces_and_releases_at_recovery() {
+    let start = Instant::now();
+    let phase_end = start + Duration::from_secs(80);
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let head = Instant::now();
+    let mut slow = SlowRead::new(start, phase_end, head, 0);
+    slow.hold(128).await;
+    assert!(Instant::now() >= head + Duration::from_secs(2));
+    assert_eq!(slow.allowance(8192).await, 1024);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let first = Instant::now();
+    slow.consumed(1024, true);
+    assert_eq!(slow.allowance(8192).await, 1024);
+    assert!(Instant::now() >= first + Duration::from_micros(31_250));
+    let receipt = slow.receipt();
+    assert_eq!(receipt["appBytes"], 1024);
+    assert_eq!(receipt["releasedH2Bytes"], 1024);
+    assert_eq!(receipt["prefetchedBodyBytes"], 128);
+    tokio::time::advance(phase_end.saturating_duration_since(Instant::now())).await;
+    assert_eq!(slow.allowance(8192).await, 8192);
 }

@@ -629,6 +629,8 @@ def assess_window(
 ) -> dict:
     """Assess one physical processing-mode window from closed counter evidence."""
     validate_manifest(manifest)
+    if manifest["workloadVersion"] != WORKLOAD_VERSION:
+        raise ValueError("strict throughput acceptance requires the primary workload")
     if not isinstance(evidence, dict):
         raise ValueError("window evidence must be an object")
     http_integrity, processing, http_metrics = _http(manifest, evidence)

@@ -171,6 +171,7 @@ def serving(
     core_files_root,
     record,
     apple_container=False,
+    kernel_manifest=None,
 ):
     """Validate before allocation and serve the exact Linux-catalogue profile."""
     candidates = validate_profile_ports(profile)
@@ -202,6 +203,7 @@ def serving(
             origins[0],
             upload_paths=PEER_UPLOAD_PATHS,
             apple_container=apple_container,
+            **({"kernel_manifest": kernel_manifest} if kernel_manifest else {}),
         ) as lab:
             guest = lab.guest.guest
             with lab.serving(profile) as selected:

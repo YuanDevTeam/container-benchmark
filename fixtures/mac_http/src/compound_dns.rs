@@ -1,6 +1,6 @@
 //! Bounded DNS workload through the host-provided native UDP path.
 use crate::critical_timer::{AsyncTimer, Backend, qos_scheduling_receipt};
-use crate::full_client::{WORKLOAD_VERSION, fixture_client_ipv4};
+use crate::full_client::{WEAK_WORKLOAD_VERSION, WORKLOAD_VERSION, fixture_client_ipv4};
 use crate::udp_io::{UdpIo, UdpSender};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -411,7 +411,8 @@ fn name(packet: &[u8], start: usize) -> Option<(String, usize)> {
     None
 }
 fn expected_address(manifest: &Value) -> Option<Ipv4Addr> {
-    (manifest["workloadVersion"] == WORKLOAD_VERSION
+    ((manifest["workloadVersion"] == WORKLOAD_VERSION
+        || manifest["workloadVersion"] == WEAK_WORKLOAD_VERSION)
         && manifest["compound"]["dnsExpectedIPv4"] == "192.0.2.254")
         .then_some(Ipv4Addr::new(192, 0, 2, 254))
 }
@@ -629,7 +630,12 @@ pub async fn run(
     let mut last = None;
     let mut sequence_sum = 0u64;
     let mut sequence_xor = 0u64;
-    let count = active_end.duration_since(start).as_secs() as usize * 1000;
+    let interval_ms = if manifest["workloadVersion"] == WEAK_WORKLOAD_VERSION {
+        10
+    } else {
+        1
+    };
+    let count = (active_end.duration_since(start).as_millis() / u128::from(interval_ms)) as usize;
     let mut next_expiry = start;
     let mut channel_closed = false;
     let mut timer_error = None;
@@ -638,7 +644,7 @@ pub async fn run(
         if now >= drain_end || stop.is_cancelled() {
             break;
         }
-        let slot = start + Duration::from_millis(scheduled as u64);
+        let slot = start + Duration::from_millis(scheduled as u64 * interval_ms);
 
         let slot_wait = pacing_timer.wait_for_slot(slot, active_end);
         tokio::select! {
@@ -652,6 +658,7 @@ pub async fn run(
                 if datagram.source.to_string() != "198.18.0.1:53" || datagram.destination != client { invalid += 1; continue; }
                 let Some((sequence, rcode)) = response(&datagram.payload, nonce, expected_answer) else { invalid += 1; continue; };
                 if sequence == QUERIES { duplicates += 1; continue; }
+                if sequence >= count { invalid += 1; continue; }
                 match reply_rcodes.classify(sequence, rcode, at, &mut pending, &seen) {
                     ReplyTiming::Duplicate => { duplicates += 1; continue; },
                     ReplyTiming::AlreadyExpired => { late += 1; continue; },
@@ -681,7 +688,7 @@ pub async fn run(
                 }
                 // Match Apple's finite sixteen-query pacing credit. Older
                 // timer debt is recorded, never replayed as an unbounded burst.
-                let (missed, due) = due_slots(at.saturating_duration_since(start).as_millis(), scheduled, count);
+                let (missed, due) = due_slots(at.saturating_duration_since(start).as_millis() / u128::from(interval_ms), scheduled, count);
 
                 skipped += missed as u64;
                 scheduled = due.end;

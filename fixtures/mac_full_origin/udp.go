@@ -292,22 +292,19 @@ func duePackets(elapsed time.Duration) int64 {
 
 // Each direction has one exact 125 Mbps timeline. Interleave CN branches so
 // each branch receives 390625 records, with one extra record on its first flow.
-func udpFlowOffset(branch string, rank int) time.Duration {
+func udpFlowOffset(branch string, rank int, sequencePeriod time.Duration) time.Duration {
 	index := rank * 2
 	if branch == "miss" {
 		index++
 	}
-	return time.Duration(index) * 76800 * time.Nanosecond
+	return time.Duration(index) * (sequencePeriod / 8)
 }
 
-func duePacketsAt(elapsed, offset time.Duration) int64 {
+func duePacketsAt(elapsed, offset, sequencePeriod time.Duration) int64 {
 	if elapsed < offset {
 		return 0
 	}
-	if elapsed >= 60*time.Second {
-		elapsed = 60*time.Second - time.Nanosecond
-	}
-	return int64((elapsed-offset)/udpSequencePeriod) + 1
+	return int64((elapsed-offset)/sequencePeriod) + 1
 }
 
 type udpFlowTiming struct {
@@ -347,7 +344,14 @@ type udpTiming struct {
 }
 
 func udpScheduledAt(w *windowState, flow *flowState, sequence uint32) time.Time {
-	return w.start.Add(flow.udpOffset + time.Duration(sequence)*udpSequencePeriod)
+	return w.start.Add(flow.udpOffset + time.Duration(sequence)*w.udpSequencePeriod())
+}
+
+func (w *windowState) udpSequencePeriod() time.Duration {
+	if w.request.Seconds == weakActiveSeconds {
+		return weakUDPSequencePeriod
+	}
+	return udpSequencePeriod
 }
 
 func (l *ledger) checkStartReady(w *windowState) bool {
@@ -549,7 +553,7 @@ func (l *ledger) paceUDPActive(ctx context.Context, w *windowState, ids []int,
 		var debt int64
 		for index, id := range ids {
 			flow := w.flows[id]
-			due := duePacketsAt(now.Sub(w.start), flow.udpOffset)
+			due := duePacketsAt(now.Sub(w.start), flow.udpOffset, w.udpSequencePeriod())
 			if due > flow.receipt.UDPPlanned {
 				due = flow.receipt.UDPPlanned
 			}

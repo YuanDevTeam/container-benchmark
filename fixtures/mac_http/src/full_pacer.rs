@@ -171,14 +171,59 @@ pub(crate) fn publish_slot(
     }
 }
 
-pub(crate) fn http_slot_ns(slot: u64, udp: bool) -> u64 {
-    ((u128::from(slot) * 65_536 * 8 * 1_000_000_000)
-        / if udp { 750_000_000 } else { 1_000_000_000 }) as u64
+#[derive(Clone, Copy)]
+struct PacingShape {
+    active_ns: u64,
+    http_bits_per_second: u64,
+    udp_packet_period_ns: u64,
+    udp_packets: u64,
 }
 
-pub(crate) fn http_attempts(udp: bool) -> u64 {
-    let bits = if udp { 750_000_000_u64 } else { 1_000_000_000 } * 60;
-    bits.div_ceil(65_536 * 8)
+impl PacingShape {
+    fn new(udp: bool, weak: bool) -> Self {
+        let active_ns = if weak { 110_000_000_000 } else { ACTIVE_NS };
+        let http_bits_per_second = match (udp, weak) {
+            (true, true) => 75_000_000,
+            (false, true) => 100_000_000,
+            (true, false) => 750_000_000,
+            (false, false) => 1_000_000_000,
+        };
+        let udp_packet_period_ns = if weak {
+            10 * UDP_PERIOD_NS
+        } else {
+            UDP_PERIOD_NS
+        };
+        Self {
+            active_ns,
+            http_bits_per_second,
+            udp_packet_period_ns,
+            udp_packets: if udp {
+                active_ns / udp_packet_period_ns
+            } else {
+                0
+            },
+        }
+    }
+
+    fn http_slot_ns(self, slot: u64) -> u64 {
+        ((u128::from(slot) * 65_536 * 8 * 1_000_000_000) / u128::from(self.http_bits_per_second))
+            as u64
+    }
+
+    fn http_attempts(self) -> u64 {
+        (u128::from(self.http_bits_per_second) * u128::from(self.active_ns))
+            .div_ceil(65_536 * 8 * 1_000_000_000) as u64
+    }
+}
+
+#[cfg(test)]
+fn http_slot_ns(slot: u64, udp: bool) -> u64 {
+    PacingShape::new(udp, false).http_slot_ns(slot)
+}
+
+#[cfg(test)]
+fn http_attempts(udp: bool) -> u64 {
+    PacingShape::new(udp, false).http_attempts()
 }
 
 fn http_flow(slot: u64, flows: &[FlowSpec]) -> usize {
@@ -202,14 +247,19 @@ fn http_flow(slot: u64, flows: &[FlowSpec]) -> usize {
 // Only the final millisecond needs a coarse wake before the original slot:
 // the final UDP slot has just 76.8us of active-window slack. No event's own
 // deadline moves, and the caller still waits until that original deadline.
-fn ordinary_coarse_deadline(deadline_ns: u64) -> u64 {
-    if deadline_ns < ACTIVE_NS && ACTIVE_NS - deadline_ns <= CLOSING_PRECISION_NS {
+fn ordinary_coarse_deadline_for(deadline_ns: u64, active_ns: u64) -> u64 {
+    if deadline_ns < active_ns && active_ns - deadline_ns <= CLOSING_PRECISION_NS {
         deadline_ns
             .saturating_sub(CLOSING_PRECISION_NS)
-            .max(ACTIVE_NS - CLOSING_PRECISION_NS)
+            .max(active_ns - CLOSING_PRECISION_NS)
     } else {
         deadline_ns
     }
+}
+
+#[cfg(test)]
+fn ordinary_coarse_deadline(deadline_ns: u64) -> u64 {
+    ordinary_coarse_deadline_for(deadline_ns, ACTIVE_NS)
 }
 
 fn occurrences_before(limit: u64, first: u64, stride: u64) -> u64 {
@@ -221,7 +271,7 @@ fn occurrences_before(limit: u64, first: u64, stride: u64) -> u64 {
 }
 
 struct Schedule {
-    udp: bool,
+    shape: PacingShape,
     http_slot: u64,
     udp_slot: u64,
     http_total: u64,
@@ -232,7 +282,12 @@ struct Schedule {
 }
 
 impl Schedule {
+    #[cfg(test)]
     fn new(flows: &[FlowSpec], udp: bool) -> Self {
+        Self::with_shape(flows, PacingShape::new(udp, false))
+    }
+
+    fn with_shape(flows: &[FlowSpec], shape: PacingShape) -> Self {
         let up_for = |branch: &str| {
             flows
                 .iter()
@@ -276,11 +331,11 @@ impl Schedule {
             }
         }
         Self {
-            udp,
+            shape,
             http_slot: 0,
             udp_slot: 0,
-            http_total: http_attempts(udp),
-            udp_total: if udp { UP_UDP_PACKET_COUNT } else { 0 },
+            http_total: shape.http_attempts(),
+            udp_total: shape.udp_packets,
             udp_up,
             http_patterns,
             sequence: [0; 64],
@@ -289,7 +344,7 @@ impl Schedule {
 
     // Immutable original plan, never a publication or a rebased deadline.
     fn udp_final_slots(&self) -> Vec<(usize, Slot)> {
-        if !self.udp || self.udp_up.len() != 8 {
+        if self.udp_total == 0 || self.udp_up.len() != 8 {
             return Vec::new();
         }
         let mut plans = Vec::with_capacity(8);
@@ -301,7 +356,7 @@ impl Schedule {
                     flow,
                     Slot {
                         sequence: (count - 1) as u32,
-                        scheduled_ns: aggregate * UDP_PERIOD_NS,
+                        scheduled_ns: aggregate * self.shape.udp_packet_period_ns,
                     },
                 ));
             }
@@ -314,21 +369,23 @@ impl Schedule {
     }
 
     fn last_slot_ns(&self) -> u64 {
-        http_slot_ns(self.http_total - 1, self.udp).max(if self.udp_total == 0 {
-            0
-        } else {
-            (self.udp_total - 1) * UDP_PERIOD_NS
-        })
+        self.shape
+            .http_slot_ns(self.http_total - 1)
+            .max(if self.udp_total == 0 {
+                0
+            } else {
+                (self.udp_total - 1) * self.shape.udp_packet_period_ns
+            })
     }
 
     fn next_slot_ns(&self) -> u64 {
         let http_ns = if self.http_slot < self.http_total {
-            http_slot_ns(self.http_slot, self.udp)
+            self.shape.http_slot_ns(self.http_slot)
         } else {
             u64::MAX
         };
         let udp_ns = if self.udp_slot < self.udp_total {
-            self.udp_slot * UDP_PERIOD_NS
+            self.udp_slot * self.shape.udp_packet_period_ns
         } else {
             u64::MAX
         };
@@ -337,22 +394,22 @@ impl Schedule {
 
     fn take_batch(&mut self, flows: &[FlowSpec], elapsed: u64, due: &mut Vec<(usize, Slot)>) {
         due.clear();
-        if elapsed >= ACTIVE_NS {
+        if elapsed >= self.shape.active_ns {
             return;
         }
         while due.len() < MAX_BATCH {
             let http_ns = if self.http_slot < self.http_total {
-                http_slot_ns(self.http_slot, self.udp)
+                self.shape.http_slot_ns(self.http_slot)
             } else {
                 u64::MAX
             };
             let udp_ns = if self.udp_slot < self.udp_total {
-                self.udp_slot * UDP_PERIOD_NS
+                self.udp_slot * self.shape.udp_packet_period_ns
             } else {
                 u64::MAX
             };
             let event_ns = http_ns.min(udp_ns);
-            if event_ns > elapsed || event_ns >= ACTIVE_NS {
+            if event_ns > elapsed || event_ns >= self.shape.active_ns {
                 break;
             }
             let flow = if http_ns <= udp_ns {
@@ -378,18 +435,14 @@ impl Schedule {
     // Account excess debt in O(flows), without emitting or iterating a long
     // overdue burst. The original slots and per-flow sequence gaps survive.
     fn discard_due(&mut self, elapsed: u64, mut account: impl FnMut(usize, u64)) -> u64 {
-        if elapsed >= ACTIVE_NS {
+        if elapsed >= self.shape.active_ns {
             return 0;
         }
-        let http_rate = if self.udp {
-            750_000_000_u128
-        } else {
-            1_000_000_000
-        };
+        let http_rate = u128::from(self.shape.http_bits_per_second);
         let http_end = ((u128::from(elapsed) + 1) * http_rate)
             .div_ceil(65_536 * 8 * 1_000_000_000)
             .min(u128::from(self.http_total)) as u64;
-        let udp_end = (elapsed / UDP_PERIOD_NS + 1).min(self.udp_total);
+        let udp_end = (elapsed / self.shape.udp_packet_period_ns + 1).min(self.udp_total);
         let mut discarded = 0;
         for &(flow, first, stride) in &self.http_patterns {
             let count = occurrences_before(http_end, first, stride)
@@ -441,16 +494,35 @@ struct PacingRun {
 // The production pacing loop and resource-free fake-clock regressions share
 // this exact seam. Each wake has at most 32 batches, each at most 16 events.
 // This is an event-count bound, not a wall-time or hard real-time guarantee.
+#[cfg(test)]
 fn run_schedule(
     flows: &[FlowSpec],
     udp: bool,
+    stopped: impl FnMut() -> bool,
+    now_ns: impl FnMut() -> u64,
+    wait_until: impl FnMut(u64) -> io::Result<()>,
+    publish: impl FnMut(usize, Slot) -> PublishOutcome,
+) -> PacingRun {
+    run_schedule_for(
+        flows,
+        PacingShape::new(udp, false),
+        stopped,
+        now_ns,
+        wait_until,
+        publish,
+    )
+}
+
+fn run_schedule_for(
+    flows: &[FlowSpec],
+    shape: PacingShape,
     mut stopped: impl FnMut() -> bool,
     mut now_ns: impl FnMut() -> u64,
     mut wait_until: impl FnMut(u64) -> io::Result<()>,
     mut publish: impl FnMut(usize, Slot) -> PublishOutcome,
 ) -> PacingRun {
     let mut run = PacingRun {
-        schedule: Schedule::new(flows, udp),
+        schedule: Schedule::with_shape(flows, shape),
         attempted: [0; 64],
         released: [0; 64],
         busy: [0; 64],
@@ -487,7 +559,7 @@ fn run_schedule(
                 .push("business timer returned before original deadline".into());
             break;
         }
-        if wake_elapsed >= ACTIVE_NS {
+        if wake_elapsed >= shape.active_ns {
             break;
         }
         run.wake_count += 1;
@@ -510,7 +582,7 @@ fn run_schedule(
             for (flow, event) in due.drain(..) {
                 run.attempted[flow] += 1;
                 let before = now_ns();
-                if before < event.scheduled_ns || before >= ACTIVE_NS {
+                if before < event.scheduled_ns || before >= shape.active_ns {
                     run.boundary_errors += 1;
                     continue;
                 }
@@ -546,7 +618,7 @@ fn run_schedule(
         }
         run.maximum_batches = run.maximum_batches.max(batches);
         let elapsed = now_ns();
-        if elapsed >= ACTIVE_NS || stopped() {
+        if elapsed >= shape.active_ns || stopped() {
             break;
         }
         let discarded = if batches == MAX_BATCHES_PER_WAKE {
@@ -563,7 +635,7 @@ fn run_schedule(
             break;
         }
         let periodic = ((elapsed / PERIOD_NS + 1) * PERIOD_NS).min(run.schedule.last_slot_ns());
-        next_tick = if elapsed >= ACTIVE_NS - CLOSING_PRECISION_NS {
+        next_tick = if elapsed >= shape.active_ns - CLOSING_PRECISION_NS {
             // Do not hold the penultimate UDP slot until the last aggregate
             // slot. Keep ordinary ticks, but also wait for each next original
             // event in the closing window. A newly due event is a new wake;
@@ -691,6 +763,7 @@ impl Pacer {
         start: Instant,
         backend: Backend,
         policy: ThreadPolicy,
+        weak: bool,
     ) -> io::Result<Parts> {
         for family in ["http-plain", "https-h1", "https-h2"] {
             for direction in ["up", "down"] {
@@ -713,7 +786,12 @@ impl Pacer {
                 "business pacer requires ordered 64 flow IDs",
             ));
         }
-        let udp_final_slots = Schedule::new(&flows, udp).udp_final_slots();
+        let shape = PacingShape::new(udp, weak);
+        let udp_final_slots = if weak {
+            Vec::new()
+        } else {
+            Schedule::with_shape(&flows, shape).udp_final_slots()
+        };
         let admissions: Vec<_> = (0..64)
             .map(|_| {
                 Arc::new(Admission {
@@ -755,11 +833,11 @@ impl Pacer {
             let mut closing_waits = 0_u64;
             let mut closing_observed_ns = 0_u64;
             let mut closing_maximum_ns = 0_u64;
-            let run = run_schedule(&flows, udp,
+            let run = run_schedule_for(&flows, shape,
                 || thread_stop.load(Ordering::Acquire) || !errors.is_empty(),
                 || Instant::now().saturating_duration_since(start).as_nanos().min(u128::from(u64::MAX)) as u64,
                 |deadline_ns| {
-                    let coarse_ns = if timer.is_none() { ordinary_coarse_deadline(deadline_ns) } else { deadline_ns };
+                    let coarse_ns = if timer.is_none() { ordinary_coarse_deadline_for(deadline_ns, shape.active_ns) } else { deadline_ns };
                     let coarse = start + Duration::from_nanos(coarse_ns);
                     let original = start + Duration::from_nanos(deadline_ns);
                     while Instant::now() < coarse && !thread_stop.load(Ordering::Acquire) {
@@ -786,17 +864,18 @@ impl Pacer {
                     Ok(())
                 },
                 |flow, event| publish_slot(&flows[flow], &thread_admissions[flow], &senders[flow],
-                    event, start, start + Duration::from_secs(60)));
+                    event, start, start + Duration::from_nanos(shape.active_ns)));
             // Move only healthy completed-producer cleanup to a fixed 1ms
             // post-active quiet point. No slots or business deadlines change;
             // cancellation still unparks this exact native owner immediately.
-            let teardown_phase = wait_for_producer_teardown(
+            let teardown_phase = (!weak).then(|| wait_for_producer_teardown(
                 producer_teardown_eligible(&run, errors.is_empty()),
                 || thread_stop.load(Ordering::Acquire),
                 || Instant::now().saturating_duration_since(start).as_nanos().min(u128::from(u64::MAX)) as u64,
                 std::thread::park_timeout,
-            );
-            if !teardown_phase.healthy {
+            ));
+            let teardown_healthy = teardown_phase.is_none_or(|phase| phase.healthy);
+            if !teardown_healthy {
                 errors.push("business producer completed more than 1ms before active_end".into());
             }
             let PacingRun { schedule: cursor, attempted, released, busy, late, terminal,
@@ -812,20 +891,20 @@ impl Pacer {
                 "backend":"ordinary","nativeTimerCreated":false,"healthy":true}));
             drop(senders);
             let http_attempted: u64 = flows.iter().filter(|row| row.family != "udp").map(|row| attempted[row.flow]).sum();
-            let healthy = errors.is_empty() && teardown_phase.healthy && http_attempted == http_attempts(udp)
+            let healthy = errors.is_empty() && teardown_healthy && http_attempted == shape.http_attempts()
                 && udp_slot == udp_total && late.iter().sum::<u64>() == 0
                 && terminal.iter().sum::<u64>() == 0 && channel_errors == 0 && boundary_errors == 0
                 && timer["healthy"] == true;
-            json!({"joined":true,"healthy":healthy,"errors":errors,"plannedHttpAttempts":http_attempts(udp),
+            json!({"joined":true,"healthy":healthy,"errors":errors,"plannedHttpAttempts":shape.http_attempts(),
                 "attemptedHttpSlots":http_attempted,"plannedUpUDPPackets":udp_total,
-                "cancelledHttpSlots":if interrupted {http_attempts(udp).saturating_sub(http_slot)}else{0},
+                "cancelledHttpSlots":if interrupted {shape.http_attempts().saturating_sub(http_slot)}else{0},
                 "attemptedUpUDPPackets":udp_slot,"channelErrors":channel_errors,"activeBoundaryViolations":boundary_errors,
                 "maximumReleaseLatenessNS":maximum_lateness,"batchLimit":MAX_BATCH,"nominalBusinessPeriodNS":PERIOD_NS,
                 "maximumAttemptLatenessNS":maximum_attempt_lateness,
                 "maximumBatchesPerWake":MAX_BATCHES_PER_WAKE,"maximumObservedBatchesPerWake":maximum_batches,
                 "businessWakeCount":wake_count,"processedBatchCount":batch_count,"recoveredSlots":recovered_slots,
                 "discardedLateSlots":discarded_late,"recoveryBudgetExhaustions":recovery_budget_exhaustions,
-                "unattemptedHttpSlots":http_attempts(udp).saturating_sub(http_slot),
+                "unattemptedHttpSlots":shape.http_attempts().saturating_sub(http_slot),
                 "unattemptedUpUDPPackets":udp_total.saturating_sub(udp_slot),
                 "attemptedCounterBasis":"accounted original slots, including explicitly discarded late debt",
                 "closingPrecision":{"enabled":matches!(backend,Backend::Ordinary),
@@ -836,7 +915,7 @@ impl Pacer {
                 "udpSlotQueueCapacity":UDP_SLOT_QUEUE_CAPACITY,"httpSlotQueueCapacity":1,
                 "slotQueueContents":"Slot sequence and scheduled_ns integers only; no payload buffers",
                 "publicationObservationBasis":"pacer-local elapsed since active start; observations bracket successful try_send; not exact enqueue or network delivery",
-                "producerTeardownPhase":teardown_phase.value(),
+                "producerTeardownPhase":teardown_phase.map(TeardownPhase::value),
                 "threadScheduling":qos_scheduling_receipt("business"),"pacingTimer":timer,"flows":flows.iter().map(|row|json!({
                     "flow":row.flow,"attempted":attempted[row.flow],"released":released[row.flow],
                     "busy":busy[row.flow],"late":late[row.flow],"terminal":terminal[row.flow],
@@ -905,6 +984,20 @@ impl Drop for Pacer {
 mod teardown_phase_tests {
     use super::*;
     use std::{cell::Cell, sync::atomic::AtomicUsize};
+
+    #[test]
+    fn weak_quota_has_the_same_directional_split_and_an_independent_boundary() {
+        let weak = PacingShape::new(true, true);
+        let tcp_only = PacingShape::new(false, true);
+        assert_eq!(weak.active_ns, 110_000_000_000);
+        assert_eq!(weak.udp_packet_period_ns, 768_000);
+        assert_eq!(weak.udp_packets, 143_229);
+        assert_eq!(weak.http_attempts(), 15_736);
+        assert_eq!(tcp_only.udp_packets, 0);
+        assert_eq!(tcp_only.http_attempts(), 20_981);
+        assert!(weak.http_slot_ns(weak.http_attempts() - 1) < weak.active_ns);
+        assert!(weak.http_slot_ns(weak.http_attempts()) >= weak.active_ns);
+    }
 
     fn flows() -> Vec<FlowSpec> {
         let mut rows = Vec::new();

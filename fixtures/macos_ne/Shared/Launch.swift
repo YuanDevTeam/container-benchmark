@@ -128,6 +128,7 @@ struct LaunchSpec: Codable {
     let tunnelRemoteIPv4: String?
     let maxSessionSeconds: Int?
     let hy2HopWitness: Hy2HopWitnessLaunch?
+    let weakNetwork: Bool?
 
     var inputDirectory: URL { URL(fileURLWithPath: coreConfigFile).deletingLastPathComponent() }
     var receiptURL: URL { URL(fileURLWithPath: receiptFile) }

@@ -148,6 +148,7 @@ def serving(
     core_files_root,
     record,
     container_image=None,
+    kernel_manifest=None,
 ):
     """Start an exact catalogue peer and bind client and origin identities."""
     candidates = validate_profile_ports(profile)
@@ -195,6 +196,7 @@ def serving(
         core_files_root=core_files_root,
         record=record,
         apple_container=container_image is not None,
+        **({"kernel_manifest": kernel_manifest} if kernel_manifest else {}),
     ) as selected:
         if not verify_frozen_peer(selected["identityExpected"], expected_executables):
             raise ValueError(

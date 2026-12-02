@@ -289,6 +289,7 @@ async fn run(
 ) -> io::Result<Value> {
     let source = plan.client;
     let targets = Arc::new(plan.tcp);
+    let weak_h1_flows = plan.weak_h1_flows;
     let forwards = origin_controls
         .map(|endpoints| origin_control_forwards(manifest, &plan.controls, endpoints))
         .transpose()?
@@ -301,17 +302,25 @@ async fn run(
         let target = targets.get(flow).copied().flatten();
         let scope = tcp_scope.clone();
         let witnesses = tcp_witnesses.clone();
+        let receive_buffer = weak_h1_flows.contains(&flow).then_some(8 * 1024);
         Box::pin(async move {
             let target = target.ok_or_else(|| io::Error::other("TCP flow outside schedule"))?;
-            let stream = scope.connect(Some(source), target).await?;
+            let (stream, calibration) = scope
+                .connect_with_receive_buffer(Some(source), target, receive_buffer)
+                .await?;
+            let mut row = json!({"flow":flow,"actualLocalAddress":stream.local_addr()?.to_string(),
+                "actualRemoteAddress":stream.peer_addr()?.to_string()});
+            if let Some((buffer, window)) = calibration {
+                row["weakReceiveBufferBytes"] = json!(buffer);
+                row["weakTCPAdvertisedReceiveWindowBytes"] = json!(window);
+            }
             record_connection(
                 &mut witnesses
                     .lock()
                     .map_err(|_| io::Error::other("TCP evidence owner failed"))?
                     .tcp,
                 flow,
-                json!({"flow":flow,"actualLocalAddress":stream.local_addr()?.to_string(),
-                    "actualRemoteAddress":stream.peer_addr()?.to_string()}),
+                row,
             );
             Ok(Box::new(stream) as BoxIo)
         })

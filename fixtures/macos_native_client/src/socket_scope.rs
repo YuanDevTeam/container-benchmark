@@ -60,8 +60,25 @@ impl Interface {
         source: Option<Ipv4Addr>,
         destination: SocketAddr,
     ) -> io::Result<TcpStream> {
+        self.connect_with_receive_buffer(source, destination, None)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    pub(crate) async fn connect_with_receive_buffer(
+        &self,
+        source: Option<Ipv4Addr>,
+        destination: SocketAddr,
+        receive_buffer: Option<u32>,
+    ) -> io::Result<(TcpStream, Option<(u32, u32)>)> {
         let socket = TcpSocket::new_v4()?;
         self.bind_interface(socket.as_raw_fd())?;
+        let calibrated = if let Some(requested) = receive_buffer {
+            socket.set_recv_buffer_size(requested)?;
+            Some(socket.recv_buffer_size()?)
+        } else {
+            None
+        };
         if let Some(source) = source {
             socket.bind(SocketAddr::from((source, 0)))?;
         }
@@ -79,7 +96,10 @@ impl Interface {
                 "native TCP tuple differs from owned route",
             ));
         }
-        Ok(stream)
+        let calibration = calibrated
+            .map(|bytes| tcp_receive_window(stream.as_raw_fd()).map(|window| (bytes, window)))
+            .transpose()?;
+        Ok((stream, calibration))
     }
 
     pub(crate) fn bind_udp(&self, local: SocketAddr) -> io::Result<UdpSocket> {
@@ -141,6 +161,39 @@ impl Interface {
         }
         Ok(())
     }
+}
+
+fn tcp_receive_window(fd: RawFd) -> io::Result<u32> {
+    // Darwin netinet/tcp.h. Only the stable scalar prefix through receive
+    // window is read; the kernel reports how much data it copied out.
+    const TCP_CONNECTION_INFO: libc::c_int = 0x106;
+    let mut bytes = [0_u8; 512];
+    let mut length = bytes.len() as libc::socklen_t;
+    let offset = std::mem::offset_of!(libc::tcp_connection_info, tcpi_rcv_wnd);
+    // SAFETY: the descriptor belongs to the live scoped stream. Both output
+    // buffers are writable and the kernel is given their bounds.
+    let status = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_CONNECTION_INFO,
+            bytes.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (length as usize) < offset + 4 {
+        return Err(io::Error::other(
+            "Darwin TCP receive window header incomplete",
+        ));
+    }
+    Ok(u32::from_ne_bytes(
+        bytes[offset..offset + 4]
+            .try_into()
+            .expect("four-byte window"),
+    ))
 }
 
 struct InterfaceAddresses(*mut libc::ifaddrs);

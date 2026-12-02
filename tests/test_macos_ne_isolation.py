@@ -139,6 +139,30 @@ class NetworkIsolationTests(TestCase):
                 ):
                     check(baseline, UTUN)
 
+    def test_only_the_owned_bridge_address_may_switch_to_loopback(self):
+        other, gateway, peer = "192.168.8.221", "192.168.8.225", "192.168.8.226"
+        guard = isolation.NetworkIsolation(
+            captured_ipv4=(LAB, other, DNS),
+            protected_ipv4=(gateway, peer),
+            local_ipv4=(LOCAL,),
+            physical_interface="bridge100",
+            physical_scoped_ipv4=(LAB, other),
+            profile_name=PROFILE,
+            container_bridge=True,
+        )
+        attached = isolation._Route("bridge100", "")
+        local = isolation._Route("lo0", "")
+        before = replace(
+            self.before,
+            bridge_ipv4=frozenset({gateway}),
+            lookups={gateway: attached, peer: attached},
+        )
+        current = replace(before, lookups={gateway: local, peer: local})
+        self.assertTrue(guard._protected_path_preserved(gateway, before, current))
+        self.assertFalse(guard._protected_path_preserved(peer, before, current))
+        detached = replace(current, bridge_ipv4=frozenset())
+        self.assertFalse(guard._protected_path_preserved(gateway, before, detached))
+
     def test_packet_tunnel_scoped_defaults_and_lab_only_gateway_fallback(self):
         active = replace(
             self.active,

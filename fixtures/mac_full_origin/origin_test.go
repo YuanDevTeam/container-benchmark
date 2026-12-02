@@ -40,6 +40,48 @@ func testWindow(t *testing.T, udp bool) (*ledger, *windowState, *time.Time) {
 	return l, w, &now
 }
 
+func TestWeakWindowFreezesDurationAndDirectionalUDPQuota(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	config := testManifest()
+	config.WeakNetwork = true
+	config.AllowedBranch = ""
+	l := newLedger(config, func() time.Time { return now })
+	request := startRequest{WindowID: "w-weak-owned", Token: strings.Repeat("3", 64), Flows: 64,
+		MaxSequence: maxSequence, Mode: "mixed", Seconds: 60, DrainSeconds: 10, StartDelayMS: 500,
+		ExpectedSourceIPv4: "192.0.2.10"}
+	for _, branch := range []string{"hit", "miss"} {
+		for _, direction := range []string{"up", "down"} {
+			for range 4 {
+				request.UDPFlows = append(request.UDPFlows, udpFlowConfig{Flow: len(request.UDPFlows),
+					Branch: branch, Direction: direction, Destinations: 1})
+			}
+		}
+	}
+	if _, err := l.start(request); err == nil {
+		t.Fatal("weak origin accepted ordinary duration")
+	}
+	request.Seconds = 110
+	w, err := l.start(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.activeEnd.Sub(w.start) != 110*time.Second || w.sealAt.Sub(w.activeEnd) != 10*time.Second {
+		t.Fatal("weak window lost the frozen active and drain intervals")
+	}
+	var planned int64
+	for _, flow := range w.flows {
+		if flow.receipt.Direction == "down" {
+			planned += flow.receipt.UDPPlanned
+			if !udpScheduledAt(w, flow, uint32(flow.receipt.UDPPlanned-1)).Before(w.activeEnd) {
+				t.Fatal("last weak UDP slot falls beyond active end")
+			}
+		}
+	}
+	if planned != 143229 || w.udpSequencePeriod() != 6144*time.Microsecond {
+		t.Fatalf("unexpected weak directional UDP plan: %d", planned)
+	}
+}
+
 func dataRequest(w *windowState, method string, flow int, sequence uint32, prepare bool, body io.Reader) *http.Request {
 	request := httptest.NewRequest(method, "http://origin.test/v1/data/"+w.request.WindowID+"/"+strconv.Itoa(flow)+"/"+strconv.FormatUint(uint64(sequence), 10), body)
 	request.RemoteAddr = "192.0.2.10:30000"

@@ -667,9 +667,10 @@ impl Control {
         expected_source_ipv4: std::net::Ipv4Addr,
         preflight: bool,
         reference_measurement_policy: Option<&str>,
+        active_seconds: u64,
     ) -> io::Result<Value> {
         let mut body = json!({"window_id":window,"token":token,"flows":64,
-            "max_sequence":262144,"mode":mode,"seconds":60,"drain_seconds":10,
+            "max_sequence":262144,"mode":mode,"seconds":active_seconds,"drain_seconds":10,
             "start_unix_ns":self.clock.unix_at(start)?,"udp_flows":udp_flows,
             "expected_source_ipv4":expected_source_ipv4.to_string()});
         if let Some(policy) = reference_measurement_policy {

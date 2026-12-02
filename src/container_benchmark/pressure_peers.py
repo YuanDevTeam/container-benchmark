@@ -1249,9 +1249,12 @@ def lab(
     kernel=None,
     upload_paths=(),
     apple_container=False,
+    kernel_manifest=None,
 ):
     if apple_container and (image is None or sys.platform != "darwin"):
         raise ValueError("Apple Container peers require a prepared macOS guest image")
+    if kernel_manifest is not None and not apple_container:
+        raise ValueError("an explicit Apple kernel manifest requires its owned guest")
     directory = root / "pressure-peers"
     directory.mkdir()
     materialize_input_directory(root / "artifacts", directory / "artifacts", copy=True)
@@ -1261,7 +1264,13 @@ def lab(
             from .linux_builder import LinuxGuest, install_tools
 
             guest = stack.enter_context(
-                LinuxGuest(root, image, role="protocol-peer", kernel=kernel)
+                LinuxGuest(
+                    root,
+                    image,
+                    role="protocol-peer",
+                    kernel=kernel,
+                    **({"kernel_manifest": kernel_manifest} if kernel_manifest else {}),
+                )
             )
             install_tools(guest, toolchain=False)
             guest.execute(

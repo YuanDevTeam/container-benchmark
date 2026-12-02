@@ -15,6 +15,16 @@ from .memory_policy import MEMORY_LIMIT_BYTES as MEMORY_LIMIT_BYTES
 
 SCHEMA_VERSION = 1
 WORKLOAD_VERSION = "mac-compound-http-https-udp-1000-mitm-js-ne-v1"
+WEAK_WORKLOAD_VERSION = "apple-ne-weak-mitm-js-v1"
+WEAK_ACCEPTANCE_SCOPE = "macOS Network Extension weak-network memory"
+WEAK_NETWORK = {
+    "cleanSeconds": 20,
+    "weakSeconds": 60,
+    "recoverySeconds": 30,
+    "holdMilliseconds": 2000,
+    "readBytesPerSecond": 32768,
+    "repeatSeconds": 10,
+}
 PACKET_PATH = "macos-ne-utun"
 ACCEPTANCE_SCOPE = "macOS Network Extension with real utun"
 LINUX_PACKET_PATH = "linux-real-tun"
@@ -89,7 +99,12 @@ def planned_udp_packets(workload: dict) -> int:
     if not workload["udpApplicable"]:
         return 0
     interval = workload["pacing"]["udpIntervalNS"]
-    return ACTIVE_SECONDS * 10**9 * interval["denominator"] // interval["numerator"]
+    return 2 * (
+        workload["activeSeconds"]
+        * 10**9
+        * interval["denominator"]
+        // (2 * interval["numerator"])
+    )
 
 
 def _ratio(value: Fraction | int) -> dict:
@@ -101,7 +116,9 @@ def _ceil(value: Fraction) -> int:
     return -(-value.numerator // value.denominator)
 
 
-def workload(udp_capable: bool, udp_destinations: int = 64) -> dict:
+def workload(
+    udp_capable: bool, udp_destinations: int = 64, *, weak_network=False
+) -> dict:
     """Keep equal family bandwidth even when TCP-only flow counts differ."""
     if (
         type(udp_capable) is not bool
@@ -111,7 +128,8 @@ def workload(udp_capable: bool, udp_destinations: int = 64) -> dict:
         raise ValueError("explicit UDP capability and original 1/64 targets required")
     family_ids = HTTP_FAMILIES + (("udp",) if udp_capable else ())
     flows = (16, 16, 16, 16) if udp_capable else (24, 20, 20)
-    family_rate = Fraction(RATE_MBPS, len(family_ids))
+    rate, active, dns_qps = (100, 110, 100) if weak_network else (RATE_MBPS, 60, 1000)
+    family_rate = Fraction(rate, len(family_ids))
     families = []
     for family, count in zip(family_ids, flows, strict=True):
         families.append(
@@ -131,11 +149,11 @@ def workload(udp_capable: bool, udp_destinations: int = 64) -> dict:
                 ],
             }
         )
-    http_rate = Fraction(750 if udp_capable else 1000)
+    http_rate = family_rate * 3
     interval = Fraction(HTTP_BODY_BYTES * 8 * 1000, http_rate)
     return {
-        "rateMbps": RATE_MBPS,
-        "activeSeconds": ACTIVE_SECONDS,
+        "rateMbps": rate,
+        "activeSeconds": active,
         "drainSeconds": DRAIN_SECONDS,
         "flows": 64,
         "httpBodyBytes": HTTP_BODY_BYTES,
@@ -143,13 +161,15 @@ def workload(udp_capable: bool, udp_destinations: int = 64) -> dict:
         "udpApplicable": udp_capable,
         "udpDestinationsPerAssociation": udp_destinations if udp_capable else None,
         "families": families,
-        "dns": {"qps": 1000, "uniqueQueries": 60000, "route": "DIRECT"},
+        "dns": {"qps": dns_qps, "uniqueQueries": active * dns_qps, "route": "DIRECT"},
         "pacing": {
             "subdivisions": 16,
             "clock": "exact-rational-independent-admission",
             "httpAggregateIntervalNS": _ratio(interval),
-            "httpPlannedAttempts": _ceil(Fraction(60 * 10**9, interval)),
-            "udpIntervalNS": _ratio(38400) if udp_capable else None,
+            "httpPlannedAttempts": _ceil(Fraction(active * 10**9, interval)),
+            "udpIntervalNS": _ratio(UDP_PAYLOAD_BYTES * 8 * 1000 / family_rate)
+            if udp_capable
+            else None,
             "httpBusyBackpressureAllowed": True,
             "ownerModel": "business-pacer-plus-independent-dns-runtime",
             "ownerScheduling": "ordinary-qos",
@@ -158,14 +178,21 @@ def workload(udp_capable: bool, udp_destinations: int = 64) -> dict:
 
 
 def manifest_for_profile(
-    profile, processing_mode: str, *, group_id=1, packet_path=PACKET_PATH
+    profile,
+    processing_mode: str,
+    *,
+    group_id=1,
+    packet_path=PACKET_PATH,
+    weak_network=False,
 ) -> dict:
     from .pressure_planning import protocol_family
 
     identifier = window_id(profile.name, processing_mode)
     if type(group_id) is not int or group_id < 1:
         raise ValueError("group ID must be positive")
-    if packet_path not in ACCEPTANCE_SCOPES:
+    if packet_path not in ACCEPTANCE_SCOPES or (
+        weak_network and packet_path != PACKET_PATH
+    ):
         raise ValueError("full workload requires a supported real TUN path")
     case = deepcopy(profile.case or {})
     udp_capable = "udp" in profile.modes
@@ -173,7 +200,7 @@ def manifest_for_profile(
     return {
         "schemaVersion": SCHEMA_VERSION,
         "status": "PLANNED_NOT_MEASURED",
-        "workloadVersion": WORKLOAD_VERSION,
+        "workloadVersion": WEAK_WORKLOAD_VERSION if weak_network else WORKLOAD_VERSION,
         "windowID": identifier,
         "profileID": profile.name,
         "protocolFamily": protocol_family(profile),
@@ -181,7 +208,9 @@ def manifest_for_profile(
         "groupID": group_id,
         "executionRound": (group_id - 1) // GROUPS_PER_ROUND + 1,
         "packetPath": packet_path,
-        "acceptanceScope": ACCEPTANCE_SCOPES[packet_path],
+        "acceptanceScope": WEAK_ACCEPTANCE_SCOPE
+        if weak_network
+        else ACCEPTANCE_SCOPES[packet_path],
         "processing": {
             "mitm": True,
             "js": True,
@@ -197,7 +226,10 @@ def manifest_for_profile(
             "udpDestinations": profile.udp_destinations,
             "note": profile.note,
         },
-        "workload": workload(udp_capable, profile.udp_destinations),
+        "workload": workload(
+            udp_capable, profile.udp_destinations, weak_network=weak_network
+        ),
+        **({"weakNetwork": deepcopy(WEAK_NETWORK)} if weak_network else {}),
         "coverage": {
             "visionUpstreamTLS13Required": vision,
             "visionDirectModeInferred": False,
@@ -213,8 +245,11 @@ def manifest_for_profile(
         },
         "policy": {
             "senderAccounting": ACTUAL_SEND_ACCOUNTING,
-            "minimumEffectiveMbps": 800,
-            "maximumWeightedUDPLoss": 0.01,
+            **(
+                {}
+                if weak_network
+                else {"minimumEffectiveMbps": 800, "maximumWeightedUDPLoss": 0.01}
+            ),
             **(
                 {"networkExtensionPhysFootprintMaximumBytes": MEMORY_LIMIT_BYTES}
                 if packet_path == PACKET_PATH
@@ -228,7 +263,7 @@ def manifest_for_profile(
     }
 
 
-def build_plan(profiles=None, *, packet_path=PACKET_PATH) -> dict:
+def build_plan(profiles=None, *, packet_path=PACKET_PATH, weak_network=False) -> dict:
     """Expand the current shared catalogue; importing this module does no work."""
     from .pressure_catalog import catalogue
     from .pressure_planning import profile_batches, protocol_family
@@ -243,7 +278,11 @@ def build_plan(profiles=None, *, packet_path=PACKET_PATH) -> dict:
     ):
         group_windows = [
             manifest_for_profile(
-                profile, mode, group_id=group_id, packet_path=packet_path
+                profile,
+                mode,
+                group_id=group_id,
+                packet_path=packet_path,
+                weak_network=weak_network,
             )
             for profile in profiles_in_group
             for mode in PROCESSING_MODES
@@ -273,7 +312,7 @@ def build_plan(profiles=None, *, packet_path=PACKET_PATH) -> dict:
     return {
         "schemaVersion": SCHEMA_VERSION,
         "status": "PLAN_ONLY_NOT_EXECUTED",
-        "workloadVersion": WORKLOAD_VERSION,
+        "workloadVersion": WEAK_WORKLOAD_VERSION if weak_network else WORKLOAD_VERSION,
         "counts": {
             "profilesIncludingDirect": len(selected),
             "proxyProfiles": sum(p.name != "direct" for p in selected),
@@ -334,8 +373,16 @@ def valid_comparison_context(context: object) -> bool:
 def validate_manifest(manifest: dict) -> None:
     if manifest.get("schemaVersion") != SCHEMA_VERSION:
         raise ValueError("unsupported Mac full manifest schema")
-    if manifest.get("workloadVersion") != WORKLOAD_VERSION:
+    version = manifest.get("workloadVersion")
+    weak = version == WEAK_WORKLOAD_VERSION
+    if version not in (WORKLOAD_VERSION, WEAK_WORKLOAD_VERSION):
         raise ValueError("different workload cannot inherit Mac full qualification")
+    if (weak and manifest.get("weakNetwork") != WEAK_NETWORK) or (
+        not weak and "weakNetwork" in manifest
+    ):
+        raise ValueError(
+            "weak network requires the frozen timing and slow-read profile"
+        )
     policy = manifest.get("policy", {})
     if not isinstance(policy, dict) or not uses_actual_sends(manifest):
         raise ValueError("unsupported Mac full sender accounting policy")
@@ -345,7 +392,9 @@ def validate_manifest(manifest: dict) -> None:
         raise ValueError("window identity does not match profile and processing mode")
     profile = manifest.get("profile", {})
     expected = workload(
-        "udp" in profile.get("originalModes", []), profile.get("udpDestinations")
+        "udp" in profile.get("originalModes", []),
+        profile.get("udpDestinations"),
+        weak_network=weak,
     )
     if manifest.get("workload") != expected:
         raise ValueError("workload differs from the exact versioned family quotas")
@@ -353,7 +402,9 @@ def validate_manifest(manifest: dict) -> None:
     if (
         not isinstance(packet_path, str)
         or packet_path not in ACCEPTANCE_SCOPES
-        or (manifest.get("acceptanceScope") != ACCEPTANCE_SCOPES[packet_path])
+        or (weak and packet_path != PACKET_PATH)
+        or manifest.get("acceptanceScope")
+        != (WEAK_ACCEPTANCE_SCOPE if weak else ACCEPTANCE_SCOPES[packet_path])
     ):
         raise ValueError("full workload requires its declared real TUN path")
     mode = manifest["processingMode"]

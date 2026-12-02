@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import signal
 import socket
 import stat
@@ -294,6 +295,7 @@ def _execute_generator(
     baseline,
     record,
     clock_boundaries=(),
+    shaper=None,
 ):
     addresses = tuple(manifest["businessOriginIPv4"].values())
     argv = [
@@ -313,9 +315,19 @@ def _execute_generator(
         )
         flag = "--origin-controls" if shared_control else "--clock-boundaries"
         argv.extend((flag, *clock_boundaries))
-    deadline = time.monotonic() + 150
+    active_seconds = manifest.get("seconds", 60)
+    deadline = time.monotonic() + 90 + active_seconds
     barrier_path = Path(manifest["measurementBarrierFile"])
-    phase, drain_at = None, None
+    barrier = None
+    phases = [("active", 0)]
+    if weak := manifest.get("weakNetwork"):
+        phases.extend(
+            [
+                ("weak", weak["cleanSeconds"]),
+                ("recovery", weak["cleanSeconds"] + weak["weakSeconds"]),
+            ]
+        )
+    phases.append(("drain", active_seconds))
     with MacDriverProcess(
         argv, root / "generator.log", record["driverProcess"]
     ) as owner:
@@ -325,22 +337,24 @@ def _execute_generator(
                 raise TimeoutError("owned macOS generator exceeded its deadline")
             record["isolation"]["during"] = guard.check_active(baseline, interface)
             record["isolation"]["checks"] += 1
-            if phase is None and barrier_path.is_file():
+            if barrier is None and barrier_path.is_file():
                 barrier = _json(barrier_path, limit=4096)
                 if (
                     barrier.get("runID") != manifest["runID"]
                     or barrier.get("windowID") != manifest["windowID"]
                 ):
                     raise ValueError("generator measurement barrier changed identity")
-                if time.time_ns() >= barrier["activeStartUnixNS"]:
-                    _command(host, "phase", "active", timeout=8)
-                    phase = "active"
-                    drain_at = barrier["activeStartUnixNS"] + 60 * 10**9
-            if phase == "active" and time.time_ns() >= drain_at:
-                _command(host, "phase", "drain", timeout=8)
-                phase = "drain"
+                if shaper is not None:
+                    shaper.schedule(barrier)
+            if shaper is not None:
+                shaper.check()
+            if barrier is not None and phases:
+                phase, offset = phases[0]
+                if time.time_ns() >= barrier["activeStartUnixNS"] + offset * 10**9:
+                    _command(host, "phase", phase, timeout=8)
+                    phases.pop(0)
             with suppress(subprocess.TimeoutExpired):
-                owner.process.wait(timeout=1)
+                owner.process.wait(timeout=0.25 if weak else 1)
     result = _json(root / "inputs/driver-result.json", limit=8 * 1024**2)
     record["driver"] = result
     if owner.overflow.is_set() or record["driverProcess"].get("exit_code") != 0:
@@ -380,6 +394,8 @@ def _provider_inputs(
             proxyEndpointIPv4=proxy["peerIPv4"],
             proxyEndpointPorts=proxy["peerPorts"],
         )
+    if manifest.get("weakNetwork"):
+        spec.update(weakNetwork=True, maxSessionSeconds=220)
     if hy2_hop_witness:
         if (
             proxy is None
@@ -530,6 +546,7 @@ def _run_tunnel(
     clock_boundaries=(),
     *,
     hy2_hop_witness=False,
+    shaper=None,
 ):
     window, launch_file, receipt_file = _provider_inputs(
         host, root, manifest, physical, proxy, hy2_hop_witness=hy2_hop_witness
@@ -578,6 +595,7 @@ def _run_tunnel(
                 baseline,
                 record,
                 clock_boundaries,
+                shaper,
             )
     except BaseException as error:
         primary = error
@@ -688,6 +706,52 @@ def _container_guard(addresses, sources, peer, record):
     )
 
 
+def _weak_transport(root, manifest, origins, sources, peer):
+    from .mac_weak_shaping import WeakNetem, WeakNetemTarget
+
+    ports = manifest["originPorts"]
+    excluded = (
+        22,
+        ports["control"],
+        manifest["compound"]["dnsServerPort"],
+        manifest["controllerPort"],
+    )
+    if peer is None:
+        workload = manifest["fullWorkload"]
+        destinations = workload["udpDestinationsPerAssociation"] or 0
+        udp = range(manifest["udpBasePort"], manifest["udpBasePort"] + destinations)
+        targets = [
+            WeakNetemTarget(
+                origin.branch,
+                origin.guest,
+                sources[origin.branch],
+                origin.guest.ipv4,
+                (ports["http1"], ports["tls_h1"], ports["tls_h2"]),
+                udp,
+                excluded_ports=excluded,
+            )
+            for origin in origins
+        ]
+    else:
+        publication = peer["environment"]["containerPeerPorts"]
+        endpoint = peer["peerIPv4"]
+        client = mac_full_runtime.route_source(endpoint, peer["peerPorts"][0])
+        targets = [
+            WeakNetemTarget(
+                "peer",
+                peer["guest"],
+                client,
+                endpoint,
+                publication["tcp"],
+                publication["udp"],
+                excluded_ports=excluded,
+            )
+        ]
+    return WeakNetem(
+        root, run_id=manifest["runID"], window_id=manifest["windowID"], targets=targets
+    )
+
+
 def run_window(
     root, args, profile, mode, *, preflight, group_id, ne_build, generator_build, guard
 ):
@@ -736,6 +800,7 @@ def run_window(
         },
     }
     prepared = manifest = None
+    weak_kernel = getattr(args, "weak_kernel", None)
     hy2_hop_witness = getattr(args, "hy2_hop_witness", False) and not preflight
     try:
         record["candidatePorts"] = list(validate_profile_ports(profile))
@@ -763,6 +828,7 @@ def run_window(
                         branch,
                         args.origin_record,
                         **({"apple_container": True} if container_image else {}),
+                        **({"kernel_manifest": weak_kernel} if weak_kernel else {}),
                     )
                 )
                 for branch in ("hit", "miss")
@@ -790,6 +856,7 @@ def run_window(
                         assets=args.assets,
                         core_files_root=root / "peer-core-files",
                         record=record["peer"],
+                        **({"kernel_manifest": weak_kernel} if weak_kernel else {}),
                     )
                 )
                 if record["peer"]["candidatePorts"] != record["candidatePorts"]:
@@ -829,6 +896,7 @@ def run_window(
                     preflight_only=preflight,
                     group_id=group_id,
                     native_hop_ack_witness=hy2_hop_witness,
+                    weak_network=weak_kernel is not None,
                 )
                 record["preparation"] = prepared
                 manifest = _json(root / "inputs/manifest.json")
@@ -858,6 +926,12 @@ def run_window(
                     raise ValueError("proxy peer identity failed before the window")
                 if hy2_hop_witness:
                     observe_macos_hop_ports(peer, profile, observed)
+                shaper = None
+                if weak_kernel is not None:
+                    shaper = stack.enter_context(
+                        _weak_transport(root, manifest, origins, sources, peer)
+                    )
+                    record["weakNetem"] = shaper.record
                 baseline = guard.preflight()
                 record["isolation"]["before"] = baseline.receipt
                 try:
@@ -874,6 +948,7 @@ def run_window(
                         peer,
                         clock_boundaries,
                         hy2_hop_witness=hy2_hop_witness,
+                        shaper=shaper,
                     )
                 finally:
                     observed = observe_peer_window(peer, manifest, "after")
@@ -964,15 +1039,21 @@ def _window_ids(value):
 
 
 def _planned_proxy_queue(
-    modes, execution_round, *, preflight_only, start_at=None, window_ids=None
+    modes,
+    execution_round,
+    *,
+    preflight_only,
+    start_at=None,
+    window_ids=None,
+    weak_network=False,
 ):
-    plan = build_plan()
+    plan = build_plan(weak_network=weak_network)
     if execution_round is not None and not 1 <= execution_round <= len(plan["rounds"]):
         raise ValueError(f"--round must be between 1 and {len(plan['rounds'])}")
     selected = [
         (row["profileID"], row["processingMode"], row["groupID"], row["executionRound"])
         for row in plan["windows"]
-        if row["profileID"] != "direct"
+        if (weak_network or row["profileID"] != "direct")
         and row["processingMode"] in modes
         and (execution_round is None or row["executionRound"] == execution_round)
     ]
@@ -999,7 +1080,8 @@ def _planned_proxy_queue(
     queue = []
     for _, grouped in groupby(selected, key=lambda row: row[2]):
         windows = list(grouped)
-        queue.append((True, *windows[0]))
+        if not weak_network:
+            queue.append((True, *windows[0]))
         if not preflight_only:
             queue.extend((False, *row) for row in windows)
     return queue, skipped
@@ -1031,7 +1113,7 @@ def _resume_passes(rows, queue):
     return retained
 
 
-def _window_summary(result, coordinate, label):
+def _window_summary(result, coordinate, label, *, weak_network=False):
     preflight, profile, mode, group, execution_round = coordinate
     assessment = result.get("acceptance", {})
     gates = assessment.get("gates", {})
@@ -1048,7 +1130,9 @@ def _window_summary(result, coordinate, label):
         "preflight": preflight,
         "executionStatus": result["executionStatus"],
         "formalGatePassed": result["formalGatePassed"],
-        "measurementComplete": _main_measurement_complete(result, assessment),
+        "measurementComplete": assessment.get("measurementComplete") is True
+        if weak_network
+        else _main_measurement_complete(result, assessment),
         "acceptanceStatus": assessment.get("status"),
         "diagnosticCheck": result.get("diagnosticCheck"),
         "metrics": assessment.get("metrics"),
@@ -1060,7 +1144,7 @@ def _window_summary(result, coordinate, label):
         "isolationRestored": result["isolation"]["restored"],
         "error": result.get("errorMessage"),
         "invalidExecutionReasons": []
-        if preflight
+        if preflight or weak_network
         else _fatal_measurement_reasons(result, assessment),
     }
 
@@ -1078,11 +1162,21 @@ def _invalid_window(summary):
     )
 
 
-def _run_queue(root, queue, summaries, execute):
+def _run_queue(root, queue, summaries, execute, *, weak_conclusions=None):
+    weak_network = weak_conclusions is not None
     completed = {(row["preflight"], row["windowID"]) for row in summaries}
     current_round = None
     for coordinate in queue:
         preflight, profile, mode, _, execution_round = coordinate
+        if (
+            weak_network
+            and profile != "direct"
+            and any(
+                row["windowID"].startswith("direct::") and not row["formalGatePassed"]
+                for row in summaries
+            )
+        ):
+            return 1
         if (
             current_round is not None
             and execution_round != current_round
@@ -1104,7 +1198,9 @@ def _run_queue(root, queue, summaries, execute):
         first_attempt = None
         for attempt_label in (label, label + "-http-retry"):
             result = execute(root / attempt_label, coordinate)
-            summary = _window_summary(result, coordinate, attempt_label)
+            summary = _window_summary(
+                result, coordinate, attempt_label, weak_network=weak_network
+            )
             invalid = _invalid_window(summary)
             if first_attempt is None:
                 summaries.append(summary)
@@ -1117,10 +1213,25 @@ def _run_queue(root, queue, summaries, execute):
                 }
                 summaries[-1] = summary
             save(root / "summary.json", summaries)
+            if weak_network:
+                window = root / attempt_label
+                public = window / "public-report.json"
+                if public.is_file():
+                    save(
+                        weak_conclusions / (label + ".json"),
+                        _json(public, limit=8 * 1024**2),
+                    )
+                save(weak_conclusions / "summary.json", summaries)
+                if summary["formalGatePassed"]:
+                    shutil.rmtree(window)
             print(json.dumps(summary), flush=True)
             if invalid or (summary.get("httpRetry") or {}).get("repeated") is True:
                 return 1
-            if first_attempt is not None or not summary["httpPrematureTerminations"]:
+            if (
+                weak_network
+                or first_attempt is not None
+                or not summary["httpPrematureTerminations"]
+            ):
                 break
             first_attempt = summary
     return (
@@ -1151,6 +1262,11 @@ def main(argv=None):
     parser.add_argument("--mode", choices=("js", "mixed"))
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--hy2-hop-witness", action="store_true")
+    parser.add_argument(
+        "--weak-kernel",
+        type=Path,
+        help="select the Apple Container kernel for the macOS weak-network memory run",
+    )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--profile", default="direct")
     selection.add_argument("--first-round", action="store_true")
@@ -1164,6 +1280,17 @@ def main(argv=None):
     parser.add_argument("--reference-build", type=Path)
     parser.add_argument("--reference-image")
     args = parser.parse_args(argv)
+    weak_network = args.weak_kernel is not None
+    if weak_network:
+        if (
+            not args.apple_container_image
+            or args.preflight_only
+            or args.hy2_hop_witness
+            or args.reference_build
+            or args.reference_image
+        ):
+            parser.error("weak memory runs require formal windows with Apple Container")
+        args.weak_kernel = args.weak_kernel.resolve(strict=True)
     batch = args.first_round or args.execution_round is not None or args.all_rounds
     if args.resume_from is not None and not batch:
         parser.error("--resume-from requires --first-round, --round, or --all-rounds")
@@ -1182,6 +1309,7 @@ def main(argv=None):
                 window_ids=_window_ids(_json(args.window_selection))
                 if args.window_selection is not None
                 else None,
+                weak_network=weak_network,
             )
         except ValueError as error:
             parser.error(str(error))
@@ -1189,7 +1317,7 @@ def main(argv=None):
         if args.profile not in profiles:
             parser.error("unknown pressure profile")
         formal = [(args.profile, mode, None, None) for mode in modes]
-        queue = [(True, *row) for row in formal]
+        queue = [] if weak_network else [(True, *row) for row in formal]
         if not args.preflight_only:
             queue.extend((False, *row) for row in formal)
     if args.hy2_hop_witness and (
@@ -1304,11 +1432,18 @@ def main(argv=None):
         "referenceSHA256": (args.reference_build or {}).get("binarySHA256"),
         "referenceImage": args.reference_image,
         **(
+            {"weakKernelManifestSHA256": sha256(args.weak_kernel)}
+            if weak_network
+            else {}
+        ),
+        **(
             {"hy2HopWitnessFeature": HY2_HOP_WITNESS_FEATURE}
             if args.hy2_hop_witness
             else {}
         ),
-        "excluded": ["direct::js", "direct::mixed"] if batch else [],
+        "excluded": ["direct::js", "direct::mixed"]
+        if batch and not weak_network
+        else [],
         "startAt": args.start_at,
         "skippedPrefix": skipped_prefix,
         "windows": [
@@ -1400,7 +1535,19 @@ def main(argv=None):
                 guard=guard,
             )
 
-        return _run_queue(root, queue, summaries, execute)
+        weak_conclusions = None
+        if weak_network:
+            weak_conclusions = BENCHMARK_ROOT / "conclusions" / root.name
+            weak_conclusions.mkdir(mode=0o700, parents=True, exist_ok=False)
+        try:
+            return _run_queue(
+                root, queue, summaries, execute, weak_conclusions=weak_conclusions
+            )
+        finally:
+            if errors := ownership.cleanup(root):
+                raise RuntimeError(
+                    "owned macOS benchmark cleanup failed: " + ", ".join(errors)
+                )
 
 
 if __name__ == "__main__":

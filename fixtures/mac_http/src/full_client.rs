@@ -8,7 +8,7 @@ mod http;
 #[path = "full_client/report.rs"]
 mod report;
 
-use self::http::{Connection, FlowConnection};
+use self::http::{Connection, FlowConnection, SlowRead};
 use crate::{
     Dialer,
     critical_timer::Backend,
@@ -38,6 +38,8 @@ use tokio_util::sync::CancellationToken;
 const BODY_BYTES: usize = 65536;
 pub(crate) const RAW_REFERENCE_POLICY: &str = "mihomo-raw-delivery-v1";
 pub(crate) const WORKLOAD_VERSION: &str = "mac-compound-http-https-udp-1000-mitm-js-ne-v1";
+pub(crate) const WEAK_WORKLOAD_VERSION: &str = "apple-ne-weak-mitm-js-v1";
+const WEAK_ACTIVE_SECONDS: u64 = 110;
 const MAC_TUN_PATH: &str = "macos-ne-utun";
 const LINUX_TUN_PATH: &str = "linux-real-tun";
 
@@ -160,6 +162,7 @@ struct Config {
     reference: bool,
     raw_reference: bool,
     native_hop_ack_witness: bool,
+    weak: bool,
     backend: Backend,
     policy: ThreadPolicy,
     client_ipv4: Ipv4Addr,
@@ -194,6 +197,25 @@ impl Config {
         let window = text(value, "windowID")?;
         let token = text(value, "token")?;
         let preflight = value["preflightOnly"].as_bool().unwrap_or(false);
+        let weak = value["workloadVersion"] == WEAK_WORKLOAD_VERSION;
+        if weak {
+            if !cfg!(target_os = "macos")
+                || value["path"] != MAC_TUN_PATH
+                || value.get("executionDriver").is_some()
+                || value.get("referenceClient").is_some()
+                || value.get("referenceForProcessingMode").is_some()
+                || value["compound"]["dnsQPS"] != 100
+                || value["flows"] != 64
+                || value["weakNetwork"]
+                    != json!({"cleanSeconds":20,"weakSeconds":60,"recoverySeconds":30,
+                        "holdMilliseconds":2000,"readBytesPerSecond":32768,"repeatSeconds":10})
+            {
+                return Err(error("weak network requires the frozen macOS NE scenario"));
+            }
+        } else if value["workloadVersion"] != WORKLOAD_VERSION || value.get("weakNetwork").is_some()
+        {
+            return Err(error("unknown compound workload version or variant"));
+        }
         let native_hop_ack_witness = match value.get("nativeHopAckWitness") {
             None => false,
             Some(Value::Bool(true))
@@ -220,7 +242,6 @@ impl Config {
             value.get("executionDriver").is_none() && value["path"] == MAC_TUN_PATH
         };
         if (!matches!(mode.as_str(), "js" | "mixed") && !reference)
-            || value["workloadVersion"] != WORKLOAD_VERSION
             || value["generatorTimerScheduling"] != "qos"
             || !path_valid
             || !hex_id(&token, 64)
@@ -229,14 +250,14 @@ impl Config {
             || !window
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-            || number(value, "offeredMbps")? != 1000
+            || number(value, "offeredMbps")? != if weak { 100 } else { 1000 }
             || number(value, "bodyBytes")? != BODY_BYTES as u64
-            || number(value, "seconds")? != 60
+            || number(value, "seconds")? != if weak { WEAK_ACTIVE_SECONDS } else { 60 }
             || number(value, "drainSeconds")? != 10
             || (preflight && value["diagnostic"] != true)
         {
             return Err(error(
-                "full workload requires exact 1Gbps/64KiB/60+10 and js/mixed; preflight must be diagnostic",
+                "compound workload identity or exact frozen dimensions are invalid",
             ));
         }
         let mut targets = Vec::new();
@@ -438,10 +459,37 @@ impl Config {
             reference,
             raw_reference,
             native_hop_ack_witness,
+            weak,
             client_ipv4,
             backend: Backend::from_manifest(value)?,
             policy: ThreadPolicy::from_manifest(value)?,
         })
+    }
+
+    fn active_seconds(&self) -> u64 {
+        if self.weak { WEAK_ACTIVE_SECONDS } else { 60 }
+    }
+
+    fn workload_version(&self) -> &'static str {
+        if self.weak {
+            WEAK_WORKLOAD_VERSION
+        } else {
+            WORKLOAD_VERSION
+        }
+    }
+
+    fn slow_read_selected(&self, flow: &Flow) -> bool {
+        self.weak
+            && flow.direction == "down"
+            && self
+                .flows
+                .iter()
+                .find(|row| {
+                    row.family == flow.family
+                        && row.branch == flow.branch
+                        && row.direction == "down"
+                })
+                .is_some_and(|row| row.flow == flow.flow)
     }
     fn udp_flows(&self) -> Vec<full_udp::Flow> {
         self.flows
@@ -471,6 +519,7 @@ pub(crate) struct MacSocketPlan {
     pub(crate) origins: BTreeSet<Ipv4Addr>,
     pub(crate) controls: BTreeSet<std::net::SocketAddr>,
     pub(crate) tcp: Vec<Option<std::net::SocketAddr>>,
+    pub(crate) weak_h1_flows: BTreeSet<usize>,
     pub(crate) udp: crate::udp_io::BoundDestinations,
 }
 
@@ -509,6 +558,15 @@ pub(crate) fn mac_socket_plan(manifest: &Value) -> io::Result<MacSocketPlan> {
                     SocketAddr::from((target.ipv4, target.port))
                 })
             })
+            .collect(),
+        weak_h1_flows: config
+            .flows
+            .iter()
+            .filter(|flow| {
+                config.slow_read_selected(flow)
+                    && matches!(flow.family.as_str(), "http-plain" | "https-h1")
+            })
+            .map(|flow| flow.flow)
             .collect(),
         udp: config
             .udp_flows()
@@ -578,6 +636,10 @@ async fn http_flow(
     let mut raw_active_sent = 0_u64;
     let mut raw_outside_sent = 0_u64;
     let mut raw_outside_received = 0_u64;
+    let slow_selected = config.slow_read_selected(&flow);
+    let mut slow_batches = Vec::new();
+    let mut slow_samples = Vec::new();
+    let mut phase_completed = [0_u64; 4];
     while let Some(slot) = tokio::select! {_=stop.cancelled()=>None,slot=slots.recv()=>slot} {
         let now = Instant::now();
         if now < start + Duration::from_nanos(slot.scheduled_ns) || now >= active_end {
@@ -586,8 +648,25 @@ async fn http_flow(
             continue;
         }
         attempted += 1;
+        let elapsed = now.saturating_duration_since(start).as_secs();
+        let slow = if slow_selected && (20..80).contains(&elapsed) {
+            let batch = (elapsed - 20) / 10;
+            if slow_batches.last() == Some(&batch) {
+                None
+            } else {
+                slow_batches.push(batch);
+                Some(SlowRead::new(
+                    start,
+                    start + Duration::from_secs(80),
+                    now,
+                    batch,
+                ))
+            }
+        } else {
+            None
+        };
         let observation = connection
-            .exchange(
+            .exchange_with_read_pace(
                 &config,
                 &flow,
                 target,
@@ -596,8 +675,12 @@ async fn http_flow(
                 Some(active_end),
                 drain_end,
                 &stop,
+                slow,
             )
             .await;
+        if let Some(slow) = observation.slow.as_ref() {
+            slow_samples.push(slow.receipt());
+        }
         submitted += observation.sent;
         if !config.raw_reference {
             receipts.update(slot.sequence.to_be_bytes());
@@ -686,6 +769,18 @@ async fn http_flow(
         if entity_admitted && observation.complete && observation.final_valid {
             completed += 1;
             complete[slot.sequence as usize / 8] |= 1 << (slot.sequence % 8);
+            if config.weak {
+                let elapsed = Instant::now().saturating_duration_since(start).as_secs();
+                phase_completed[if elapsed < 20 {
+                    0
+                } else if elapsed < 80 {
+                    1
+                } else if elapsed < 110 {
+                    2
+                } else {
+                    3
+                }] += 1;
+            }
         }
         if let Some(receipt) = observation.receipt.clone() {
             last_receipt = Some(receipt);
@@ -706,6 +801,10 @@ async fn http_flow(
                     "startedOffsetNS":now.saturating_duration_since(start).as_nanos().min(u128::from(u64::MAX)) as u64,
                     "finishedOffsetNS":finished.saturating_duration_since(start).as_nanos().min(u128::from(u64::MAX)) as u64,
                     "durationNS":finished.saturating_duration_since(now).as_nanos().min(u128::from(u64::MAX)) as u64}));
+                if config.weak {
+                    admission.ready.store(true, Ordering::Release);
+                    continue;
+                }
                 admission.terminal.store(true, Ordering::Release);
                 admission.ready.store(true, Ordering::Release);
                 break;
@@ -737,6 +836,14 @@ async fn http_flow(
         "seenSHA256":hash(&seen),"completeSHA256":hash(&complete),
         "receiptSHA256":digest_text(receipts.finalize()),"lastOriginReceipt":last_receipt,
         "errors":errors,"tls":tls,"driver":driver});
+    if config.weak {
+        value["verifiedCompletionPhases"] = json!({"clean":phase_completed[0],"weak":phase_completed[1],
+            "recovery":phase_completed[2],"drain":phase_completed[3]});
+        if slow_selected {
+            value["slowRead"] = json!({"attemptedBatchIndices":slow_batches,"samples":slow_samples,
+                "h2InitialStreamReceiveCreditBytes":if flow.family == "https-h2" { Some(16 * 1024) } else { None }});
+        }
+    }
     if config.raw_reference {
         value["referenceMeasurementPolicy"] = json!(RAW_REFERENCE_POLICY);
         value["contentChecked"] = json!(false);
@@ -928,13 +1035,13 @@ pub async fn run(
             closed.push(connection.close().await);
         }
         return Ok(
-            json!({"schemaVersion":1,"workloadVersion":WORKLOAD_VERSION,"status":"PREPARATION_ERROR",
+            json!({"schemaVersion":1,"workloadVersion":config.workload_version(),"status":"PREPARATION_ERROR",
             "formalWindow":false,"error":failure.to_string(),"preparation":preparation,"drivers":closed,
             "evidence":{},"originCleanupRequired":true}),
         );
     }
     let start = Instant::now() + Duration::from_secs(8);
-    let active_end = start + Duration::from_secs(60);
+    let active_end = start + Duration::from_secs(config.active_seconds());
     let drain_end = active_end + Duration::from_secs(10);
     let udp_flows = config.udp_flows();
     let native_hop_ack_witness = config
@@ -971,6 +1078,7 @@ pub async fn run(
                 expected_source_ipv4,
                 config.preflight,
                 config.raw_reference.then_some(RAW_REFERENCE_POLICY),
+                config.active_seconds(),
             )
             .await
         {
@@ -1062,7 +1170,7 @@ pub async fn run(
             closed.push(connection.close().await);
         }
         return Ok(
-            json!({"schemaVersion":1,"workloadVersion":WORKLOAD_VERSION,"status":"PREPARATION_ERROR",
+            json!({"schemaVersion":1,"workloadVersion":config.workload_version(),"status":"PREPARATION_ERROR",
             "formalWindow":false,"errors":preparation_errors,"preparation":preparation,"originStart":origin_start,
             "activeStartUnixNS":measurement_barrier["activeStartUnixNS"],
             "activeStartUncertaintyNS":measurement_barrier["uncertaintyNS"],
@@ -1111,6 +1219,7 @@ pub async fn run(
             start.into_std(),
             config.backend,
             config.policy,
+            config.weak,
         ) {
             Ok(parts) => {
                 udp_final_slots = parts.udp_final_slots;
@@ -1429,7 +1538,7 @@ pub async fn run(
     } else {
         strict_preflight_pass
     };
-    let mut result = json!({"schemaVersion":1,"workloadVersion":WORKLOAD_VERSION,"windowID":config.window,
+    let mut result = json!({"schemaVersion":1,"workloadVersion":config.workload_version(),"windowID":config.window,
         "processingMode":config.mode,"referenceClient":if config.reference{json!("mihomo")}else{Value::Null},
         "referenceForProcessingMode":if config.reference{manifest["referenceForProcessingMode"].clone()}else{Value::Null},
         "formalWindow":!config.preflight,
@@ -1445,6 +1554,9 @@ pub async fn run(
         }else if manifest["path"] == LINUX_TUN_PATH {
             "Linux real-TUN Vole strict rewrite workload; finite preflight is diagnostic"
         }else{"macOS NE real-TUN workload; finite preflight is diagnostic"}});
+    if config.weak {
+        result["weakNetwork"] = manifest["weakNetwork"].clone();
+    }
     if attest_boundaries {
         let control = &controls[0];
         result["clockWindow"] = json!({"activeStartNS":control.local_ns(start),

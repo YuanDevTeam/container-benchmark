@@ -24,7 +24,6 @@ from .mac_full_plan import (
     HTTP_FAMILIES,
     LINUX_PACKET_PATH,
     PACKET_PATH,
-    WORKLOAD_VERSION,
     digest,
     manifest_for_profile,
 )
@@ -309,6 +308,7 @@ def prepare(
     native_hop_ack_witness=False,
     packet_path=PACKET_PATH,
     linux_dns_source_ipv4=None,
+    weak_network=False,
 ):
     """Freeze one fresh full window; resource execution belongs to its caller."""
     # The complete profile budget is checked before even validating a destination
@@ -331,7 +331,11 @@ def prepare(
     if type(controller_port) is not int or not 1024 <= controller_port <= 65535:
         raise ValueError("controller requires a private nonprivileged loopback port")
     public = manifest_for_profile(
-        profile, mode, group_id=group_id, packet_path=packet_path
+        profile,
+        mode,
+        group_id=group_id,
+        packet_path=packet_path,
+        weak_network=weak_network,
     )
     flows = full_flows(public)
     origins = _branch_addresses(origin_ipv4)
@@ -483,6 +487,7 @@ def prepare(
             "prepare_route_hold_ms": 250,
             "output_dir": "/run/benchmark/origin-" + branch + "-result",
             "ready_file": "/run/benchmark/origin-" + branch + "-ready.json",
+            **({"weak_network": True} if weak_network else {}),
         }
         path = root / "origins" / (branch + ".json")
         _save_private(path, origin_config)
@@ -527,7 +532,7 @@ def prepare(
         "h1Port": selected_ports["tlsH1"],
         "h2Port": selected_ports["tlsH2"],
         "dnsServerPort": selected_ports["dns"],
-        "dnsQPS": 1000,
+        "dnsQPS": public["workload"]["dns"]["qps"],
         "dnsNonce": dns_nonce,
         "dnsExpectedIPv4": "192.0.2.254",
     }
@@ -558,7 +563,8 @@ def prepare(
         "operation": "pressure",
         "kind": "text",
         "transport": "http-https-udp-full",
-        "workloadVersion": WORKLOAD_VERSION,
+        "workloadVersion": public["workloadVersion"],
+        **({"weakNetwork": public["weakNetwork"]} if weak_network else {}),
         "path": packet_path,
         **(
             {"executionDriver": "linux-vole"}
@@ -566,11 +572,11 @@ def prepare(
             else {}
         ),
         "serverBackend": "native-linux-vm",
-        "offeredMbps": 1000,
+        "offeredMbps": public["workload"]["rateMbps"],
         "flows": 64,
         "bodyBytes": 65536,
-        "seconds": 60,
-        "drainSeconds": 10,
+        "seconds": public["workload"]["activeSeconds"],
+        "drainSeconds": public["workload"]["drainSeconds"],
         "diagnostic": preflight_only,
         "preflightOnly": preflight_only,
         **({"nativeHopAckWitness": True} if native_hop_ack_witness else {}),
@@ -706,7 +712,7 @@ def prepare(
         "scope": "Linux Vole CLI with real TUN and owned Linux VM endpoints"
         if packet_path == LINUX_PACKET_PATH
         else SCOPE,
-        "workloadVersion": WORKLOAD_VERSION,
+        "workloadVersion": public["workloadVersion"],
         "source": source_record,
         "benchmarkSource": benchmark_record,
         "profileID": profile.name,

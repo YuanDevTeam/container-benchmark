@@ -306,7 +306,7 @@ Task { @MainActor in
             value = try StagedWindow.stage(.standardInput)
         case ["status"]:
             value = try await Controller.providerMessage(Controller.ownedManager(), command: "status")
-        case ["phase", "active"], ["phase", "drain"]:
+        case ["phase", "active"], ["phase", "weak"], ["phase", "recovery"], ["phase", "drain"]:
             value = try await Controller.providerMessage(Controller.ownedManager(), command: arguments[1])
         case ["stop"]:
             value = try await Controller.stop()
@@ -314,7 +314,7 @@ Task { @MainActor in
             value = try await Controller.remove()
         default:
             guard arguments.count == 2 else {
-                throw TestFailure("Usage: container | stage | start <launch.json> | status | phase active|drain | stop | discard <launch.json> | remove")
+                throw TestFailure("Usage: container | stage | start <launch.json> | status | phase active|weak|recovery|drain | stop | discard <launch.json> | remove")
             }
             switch arguments[0] {
             case "start":

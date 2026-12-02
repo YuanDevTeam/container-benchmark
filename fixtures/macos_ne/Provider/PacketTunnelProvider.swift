@@ -141,7 +141,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 break
             case "active" where self.running && self.phaseSamples["drain"] == nil:
                 self.phaseSamples["active"] = self.phaseSamples["active"] ?? Footprint.snapshot()
-            case "drain" where self.running && self.phaseSamples["active"] != nil:
+            case "weak" where launch.weakNetwork == true && self.running
+                && self.phaseSamples["active"] != nil && self.phaseSamples["recovery"] == nil:
+                self.phaseSamples["weak"] = self.phaseSamples["weak"] ?? Footprint.snapshot()
+            case "recovery" where launch.weakNetwork == true && self.running
+                && self.phaseSamples["weak"] != nil && self.phaseSamples["drain"] == nil:
+                self.phaseSamples["recovery"] = self.phaseSamples["recovery"] ?? Footprint.snapshot()
+            case "drain" where self.running && self.phaseSamples["active"] != nil
+                && (launch.weakNetwork != true || self.phaseSamples["recovery"] != nil):
                 self.phaseSamples["drain"] = self.phaseSamples["drain"] ?? Footprint.snapshot()
             default:
                 completionHandler(nil)
@@ -187,7 +194,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
             var coverage = ["initialization"]
-            coverage += ["active", "drain"].filter { self.phaseSamples[$0] != nil }
+            coverage += ["active", "weak", "recovery", "drain"].filter { self.phaseSamples[$0] != nil }
             if wasRunning && result.stopped { coverage.append("core-stop") }
             if wasRunning && result.destroyed { coverage.append("core-destroy") }
             // Footprint has no sampling worker. The lease is canceled and all

@@ -209,6 +209,7 @@ def stop(state, token):
         == 0
     ):
         command("ip", "link", "delete", data["link"])
+    remove_alias(data)
     shutil.rmtree(state)
 
 
@@ -255,6 +256,14 @@ def publish(state, token, ports):
     destination = f"ip saddr {{ {clients} }} ip daddr {ingress}"
     incoming = f"ip saddr {{ {clients} }} ip daddr {private}"
     outgoing = f"ip saddr {private} ip daddr {{ {clients} }}"
+    if topology := data.get("lanTopology"):
+        links = live_links()
+        require_topology_leases(links, topology)
+        if not alias_is_present(links, data["ownedAlias"]):
+            raise RuntimeError("VM proxy ingress lost its owned data alias")
+        interface = topology["data"]["interface"]
+        incoming = f'iifname "{interface}" {incoming}'
+        outgoing = f'oifname "{interface}" {outgoing}'
     changed = data.get("forwardingChanged", [])
     if not data.get("forwardTable"):
         changed = [
@@ -437,6 +446,110 @@ def physical_link(links, interface):
     return physical
 
 
+def live_links():
+    return json.loads(command("ip", "-j", "addr", "show", capture=True).stdout)
+
+
+def assigned_addresses(links):
+    return {
+        row["local"]
+        for link in links
+        for row in link.get("addr_info", [])
+        if row.get("local")
+    }
+
+
+def require_topology_leases(links, topology):
+    for role in ("management", "data"):
+        expected = topology[role]
+        name = expected["interface"]
+        link = next((row for row in links if row["ifname"] == name), {})
+        leases = [
+            (row.get("local"), row.get("prefixlen"))
+            for row in link.get("addr_info", ())
+            if row.get("family") == "inet"
+            and row.get("scope") == "global"
+            and row.get("dynamic")
+            and row.get("label", name) == name
+            and not row.get("deprecated")
+        ]
+        if "UP" not in link.get("flags", ()) or leases != [
+            (expected["ipv4"], expected["prefixlen"])
+        ]:
+            raise ValueError(f"VM {role} DHCP lease changed since discovery")
+
+
+def alias_is_present(links, alias):
+    return any(
+        row.get("family") == "inet"
+        and row.get("local") == alias["ipv4"]
+        and row.get("prefixlen") == 32
+        and row.get("label", alias["interface"]) == alias["label"]
+        for link in links
+        if link["ifname"] == alias["interface"] and link["ifindex"] == alias["ifindex"]
+        for row in link.get("addr_info", ())
+    )
+
+
+def remove_alias(data):
+    alias = data.get("ownedAlias")
+    if not alias or (
+        alias["label"] == alias["interface"] and not data.get("aliasAdded")
+    ):
+        return
+    if alias_is_present(live_links(), alias):
+        command(
+            "ip",
+            "-4",
+            "address",
+            "del",
+            alias["ipv4"] + "/32",
+            "dev",
+            alias["interface"],
+            "label",
+            alias["label"],
+        )
+
+
+def install_alias(data, physical, token, save):
+    interface, address = physical["ifname"], data["ipv4"]
+    command("arping", "-D", "-q", "-c", "2", "-w", "3", "-I", interface, address)
+    links = live_links()
+    require_topology_leases(links, data["lanTopology"])
+    if physical_link(links, interface)["ifindex"] != physical[
+        "ifindex"
+    ] or address in assigned_addresses(links):
+        raise RuntimeError("VM data interface or reserved alias changed before binding")
+    # An IPv4 alias label is limited to 15 characters including the NIC name.
+    suffix = token[: max(0, 14 - len(interface))]
+    label = f"{interface}:{suffix}" if suffix else interface
+    alias = {
+        "interface": interface,
+        "ifindex": physical["ifindex"],
+        "ipv4": address,
+        "label": label,
+    }
+    save(ownedAlias=alias)
+    command(
+        "ip",
+        "-4",
+        "address",
+        "add",
+        address + "/32",
+        "dev",
+        interface,
+        "label",
+        label,
+        "noprefixroute",
+    )
+    try:
+        save(aliasAdded=True)
+    except OSError:
+        # The add succeeded, so rollback is safe even if the receipt write failed.
+        remove_alias(data)
+        raise
+
+
 def require_bound_ipv4(links, interface, address):
     if not any(
         row.get("family") == "inet" and row.get("local") == address
@@ -445,8 +558,9 @@ def require_bound_ipv4(links, interface, address):
         raise ValueError(f"VM interface {interface} does not own {address}")
 
 
-def role_addresses(network, role, links, active):
+def role_addresses(network, role, links, active, *, owned_alias=False):
     kind = network.get("kind", "ipvlan")
+    assigned = assigned_addresses(links)
     if kind == "bind":
         origins = network["bind"]
         if role.endswith("-hit"):
@@ -454,11 +568,18 @@ def role_addresses(network, role, links, active):
         elif role.endswith("-miss"):
             origins = origins[1:]
         occupied = {
-            item["ipv4"] for item in active if item["network"].get("kind") == kind
+            item["ipv4"]
+            for item in active
+            if owned_alias or item["network"].get("kind") == kind
         }
+        if owned_alias:
+            occupied |= assigned
         for origin in origins:
             interface, address = origin["interface"], origin["ipv4"]
-            require_bound_ipv4(links, interface, address)
+            if owned_alias:
+                physical_link(links, interface)
+            else:
+                require_bound_ipv4(links, interface, address)
             if address not in occupied:
                 return interface, address + "/32", "", address
         raise RuntimeError("no reusable VM origin binding is available")
@@ -466,7 +587,11 @@ def role_addresses(network, role, links, active):
     interface = network["interface"]
     if kind == "forward":
         ingress = network["ingress4"]
-        require_bound_ipv4(links, interface, ingress)
+        if owned_alias:
+            if ingress in assigned:
+                raise ValueError("reserved VM proxy alias is already assigned")
+        else:
+            require_bound_ipv4(links, interface, ingress)
         for name in network["interfaces"]:
             physical_link(links, name)
         private = ipaddress.IPv4Network(network["private4"])
@@ -480,7 +605,8 @@ def role_addresses(network, role, links, active):
         ):
             raise ValueError("VM proxy private subnet overlaps an existing route")
         if any(
-            item["network"].get("kind") == kind and item["ipv4"] == ingress
+            (owned_alias or item["network"].get("kind") == kind)
+            and item["ipv4"] == ingress
             for item in active
         ):
             raise RuntimeError("VM proxy ingress is already in use")
@@ -488,12 +614,7 @@ def role_addresses(network, role, links, active):
         return interface, f"{source}/{private.prefixlen}", "", ingress
 
     physical_link(links, interface)
-    occupied = {
-        row["local"]
-        for link in links
-        for row in link.get("addr_info", [])
-        if row.get("local")
-    }
+    occupied = assigned
     for item in active:
         occupied.update((item.get("ipv4"), item.get("ipv6"), item.get("sourceIPv4")))
     for slot, cidr in enumerate(network["ipv4"]):
@@ -530,21 +651,31 @@ def start(state, token, data):
             raise RuntimeError(
                 f"server VM requires a local mount point at {destination}"
             )
-    links = json.loads(command("ip", "-j", "addr", "show", capture=True).stdout)
+    links = live_links()
     active = [json.loads(read(record)) for record in BASE.glob("*/state.json")]
     bindings = data.get("originBindings", ())
+    topology = data.get("lanTopology")
+    if topology:
+        require_topology_leases(links, topology)
     if bindings:
-        for origin in bindings:
-            require_bound_ipv4(links, origin["interface"], origin["ipv4"])
+        if not topology:
+            for origin in bindings:
+                require_bound_ipv4(links, origin["interface"], origin["ipv4"])
         interfaces = {origin["interface"] for origin in bindings}
         for item in active:
             previous = item.get("originBindings", ())
-            if {
-                origin["interface"] for origin in previous
-            } == interfaces and previous != bindings:
+            previous_interfaces = {origin["interface"] for origin in previous}
+            previous_topology = item.get("lanTopology")
+            if (
+                (topology or previous_topology)
+                and interfaces & previous_interfaces
+                and (previous_topology != topology or previous != bindings)
+            ):
+                raise RuntimeError("VM LAN topology changed while a role is active")
+            if previous_interfaces == interfaces and previous != bindings:
                 raise RuntimeError("VM origin bindings changed while a role is active")
     interface, ipv4_cidr, ipv6_cidr, ingress = role_addresses(
-        network, data["role"], links, active
+        network, data["role"], links, active, owned_alias=topology is not None
     )
     unit = f"vole-bench-server-{token[:16]}.service"
     namespace, link = "vb-" + token[:16], "vb" + token[:12]
@@ -561,9 +692,13 @@ def start(state, token, data):
 
     def save(**progress):
         data.update(progress)
-        (state / "state.json").write_text(json.dumps(data))
+        pending = state / "state.next"
+        pending.write_text(json.dumps(data))
+        pending.replace(state / "state.json")
 
     save()
+    if topology:
+        install_alias(data, physical_link(links, interface), token, save)
     shutil.copyfile("/etc/hosts", state / "hosts")
     netns = []
     if kind != "bind":
@@ -630,6 +765,7 @@ def start(state, token, data):
         "vcpus": os.cpu_count(),
         "roleCpuQuota": 5,
         "roleMemoryLimitBytes": 4 * 1024**3,
+        **({"lanTopology": topology} if topology else {}),
     }
 
 

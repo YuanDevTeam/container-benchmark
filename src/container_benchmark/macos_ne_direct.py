@@ -1,7 +1,7 @@
 """Run isolated macOS Packet Tunnel pressure windows.
 
-The caller supplies IPv4 aliases already owned by the lab VM. Its DHCP leases
-remain management endpoints. This command changes only its own VPN profile.
+The lab VM serves separate business and management endpoints. This command
+changes only its own VPN profile.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from .mac_full_peer import observe_peer_window
 from .mac_full_plan import build_plan
 from .mac_http_h2_source import h2_source
 from .macos_ne_host_build import PROVIDER_ID, registered_provider
-from .macos_ne_isolation import NetworkIsolation
+from .macos_ne_isolation import NetworkIsolation, _route_lookup
 from .paths import BENCHMARK_ROOT
 from .pressure_catalog import catalogue
 from .server_vm import CONFIG_ENV, resolve_configuration
@@ -38,6 +38,7 @@ from .server_vm import CONFIG_ENV, resolve_configuration
 PROFILE_NAME = "Vole macOS NE Benchmark"
 FIXTURE_CLIENT = "198.18.0.2"
 FIXTURE_DNS = "198.18.0.1"
+DARWIN_IP_BOUND_IF = 25
 
 
 def _command(host, *args, timeout=45, input_data=None):
@@ -142,6 +143,21 @@ def _origins(config):
         raise ValueError("macOS DIRECT requires two VM origin bindings")
     rows = network["bind"]
     return {key: row["ipv4"] for key, row in zip(("hit", "miss"), rows, strict=True)}
+
+
+def _warm_origin_control_paths(manifest, physical, sources):
+    # Resolve both interface-scoped LAN neighbors before the NE captures the
+    # same origin IPs. Darwin can otherwise select the gateway for a cold alias.
+    interface_index = socket.if_nametoindex(physical)
+    for origin in manifest["origins"]:
+        address, port = origin["controlAddress"].rsplit(":", 1)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+            connection.setsockopt(
+                socket.IPPROTO_IP, DARWIN_IP_BOUND_IF, interface_index
+            )
+            connection.settimeout(3)
+            connection.bind((sources[origin["cnBranch"]], 0))
+            connection.connect((address, int(port)))
 
 
 def _execute_generator(
@@ -487,6 +503,10 @@ def run_window(
                 for origin in origins:
                     origin.start(prepared, manifest)
                     origin.observe("before")
+                if "management" in args.vm_network:
+                    _warm_origin_control_paths(
+                        manifest, args.physical_interface, sources
+                    )
                 relay.start(manifest["runID"], manifest["compound"]["dnsNonce"])
                 verify_inputs(root / "inputs", prepared)
                 record["inputVerification"]["before"] = True
@@ -756,13 +776,13 @@ def main(argv=None):
         "ne-build",
         "generator-build",
         "vm-config",
-        "management-config",
         "origin",
         "assets",
     ):
         parser.add_argument("--" + arg, required=True, type=Path)
     parser.add_argument("--revision", required=True)
-    parser.add_argument("--physical-interface", required=True)
+    parser.add_argument("--management-config", type=Path)
+    parser.add_argument("--physical-interface")
     parser.add_argument("--mode", choices=("js", "mixed"))
     parser.add_argument("--preflight-only", action="store_true")
     selection = parser.add_mutually_exclusive_group()
@@ -824,18 +844,31 @@ def main(argv=None):
     args.origin_record = {"binaryPath": str(origin), "binarySHA256": sha256(origin)}
     args.vm_network = resolve_configuration(args.vm_config)
     args.addresses = _origins(args.vm_network)
-    management_addresses = tuple(
-        _origins(resolve_configuration(args.management_config)).values()
-    )
-    protected = management_addresses
+    if "management" in args.vm_network:
+        if args.management_config is not None:
+            parser.error("the VM config already defines the management interface")
+        management_addresses = (args.vm_network["management"]["ipv4"],)
+        dedicated_management = management_addresses
+        protected = (args.vm_network["data"]["ipv4"],)
+    else:
+        if args.management_config is None:
+            parser.error("the VM config requires a separate --management-config")
+        management_addresses = tuple(
+            _origins(resolve_configuration(args.management_config)).values()
+        )
+        dedicated_management = ()
+        protected = management_addresses
     aliases = tuple(args.addresses.values())
-    if len(set(aliases)) != 2 or set(aliases) & set(protected):
+    reserved = (*protected, *dedicated_management)
+    if len(set(aliases)) != 2 or set(aliases) & set(reserved):
         raise ValueError("business origin aliases must differ from the VM DHCP leases")
     if proxy:
         peer_ipv4 = macos_ne_proxy.peer_ipv4(args.vm_network)
-        if peer_ipv4 in (*protected, *aliases):
+        if peer_ipv4 in (*reserved, *aliases):
             raise ValueError("the peer listener needs its own physical route")
         protected = (*protected, peer_ipv4)
+    if args.physical_interface is None:
+        args.physical_interface = _route_lookup(aliases[0]).interface
     ne_build, extension = _build_record(args.ne_build, args.source, generator=False)
     if (
         Path(ne_build["hostPath"]) != args.host
@@ -888,6 +921,7 @@ def main(argv=None):
     guard = NetworkIsolation(
         captured_ipv4=(*aliases, FIXTURE_DNS),
         protected_ipv4=protected,
+        management_ipv4=dedicated_management,
         physical_scoped_ipv4=aliases,
         physical_interface=args.physical_interface,
         local_ipv4=(FIXTURE_CLIENT,),
@@ -933,6 +967,11 @@ def main(argv=None):
                 or source_identity(BENCHMARK_ROOT) != benchmark
             ):
                 raise ValueError("the frozen benchmark source changed between windows")
+            if (
+                dedicated_management
+                and resolve_configuration(args.vm_config) != args.vm_network
+            ):
+                raise ValueError("the VM DHCP bindings changed between windows")
             return run_window(
                 path,
                 args,

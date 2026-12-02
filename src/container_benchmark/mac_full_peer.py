@@ -21,6 +21,8 @@ from .port_budget import validate_profile_ports
 from .pressure_catalog import catalogue
 from .pressure_peer_health import verify_peer_identity
 
+PEER_UPLOAD_PATHS = ("pressure-peers",)
+
 
 def peer_identity_verification(expected, before, after):
     """Validate actual owned process observations against prelaunch inputs."""
@@ -164,6 +166,7 @@ def serving(
             samples,
             tuple(origins),
             origins[0],
+            upload_paths=PEER_UPLOAD_PATHS,
         ) as lab:
             guest = lab.guest.guest
             with lab.serving(profile) as selected:

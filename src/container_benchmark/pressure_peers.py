@@ -1151,12 +1151,15 @@ def lab(
     dns,
     *,
     kernel=None,
+    upload_paths=(),
 ):
     directory = root / "pressure-peers"
     directory.mkdir()
     materialize_input_directory(root / "artifacts", directory / "artifacts", copy=True)
     pin = reference._certificate(directory)
-    with ServerGuest(root, image, role="protocol-peer", kernel=kernel) as guest:
+    with ServerGuest(
+        root, image, role="protocol-peer", kernel=kernel, upload_paths=upload_paths
+    ) as guest:
         guest.check_tools(toolchain=False)
         names = {
             witnesses["domain_positive"]: origins[0].ipv4,

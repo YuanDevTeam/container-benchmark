@@ -6,10 +6,161 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from container_benchmark.server_vm import configuration, resolve_configuration
-from container_benchmark.server_vm_runtime import check_host_ports, role_addresses
+from container_benchmark.server_vm_runtime import (
+    check_host_ports,
+    install_alias,
+    remove_alias,
+    role_addresses,
+)
+
+_SPLIT_CONFIG = {
+    "ssh": "lab",
+    "management": {"interface": "mgmt0"},
+    "data": {
+        "interface": "lan0",
+        "ipv4": ["192.168.8.31", "192.168.8.32", "192.168.8.33"],
+    },
+    "proxy": {"private4": "10.254.252.0/30", "clients4": ["192.168.8.243"]},
+}
+
+
+def _link(name, address, *, index):
+    return {
+        "ifname": name,
+        "ifindex": index,
+        "flags": ["UP"],
+        "mtu": 1500,
+        "addr_info": [
+            {
+                "family": "inet",
+                "local": address,
+                "prefixlen": 24,
+                "scope": "global",
+                "dynamic": True,
+            }
+        ],
+    }
 
 
 class ServerVmNetworkTests(unittest.TestCase):
+    def test_separated_network_uses_one_data_interface_and_lease_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vm.json"
+            path.write_text(json.dumps(_SPLIT_CONFIG))
+            with patch("container_benchmark.server_vm.subprocess.run") as ssh:
+                config = configuration(path)
+                ssh.assert_not_called()
+                self.assertEqual(config["management"], {"interface": "mgmt0"})
+                links = [
+                    _link("lan0", "192.168.8.225", index=2),
+                    _link("mgmt0", "192.168.65.2", index=3),
+                ]
+                ssh.return_value = SimpleNamespace(
+                    returncode=0, stdout=json.dumps(links)
+                )
+                resolved = resolve_configuration(path)
+                ssh.assert_called_once()
+                self.assertEqual(
+                    resolved["management"],
+                    {"interface": "mgmt0", "ipv4": "192.168.65.2", "prefixlen": 24},
+                )
+                self.assertEqual(
+                    resolved["data"],
+                    {"interface": "lan0", "ipv4": "192.168.8.225", "prefixlen": 24},
+                )
+                for role, address in (
+                    ("hit", "192.168.8.31"),
+                    ("miss", "192.168.8.32"),
+                ):
+                    self.assertEqual(
+                        role_addresses(
+                            resolved["direct"],
+                            "full-origin-" + role,
+                            links,
+                            [],
+                            owned_alias=True,
+                        ),
+                        ("lan0", address + "/32", "", address),
+                    )
+                with patch(
+                    "container_benchmark.server_vm_runtime.command",
+                    return_value=SimpleNamespace(stdout='[{"dst":"192.168.8.0/24"}]'),
+                ):
+                    self.assertEqual(
+                        role_addresses(
+                            resolved["proxy"],
+                            "protocol-peer",
+                            links,
+                            [],
+                            owned_alias=True,
+                        ),
+                        ("lan0", "10.254.252.2/30", "", "192.168.8.33"),
+                    )
+                self.assertEqual(resolved["proxy"]["interfaces"], ["lan0"])
+                links[1]["addr_info"][0]["local"] = "192.168.8.224"
+                ssh.return_value.stdout = json.dumps(links)
+                with self.assertRaisesRegex(ValueError, "networks must be disjoint"):
+                    resolve_configuration(path)
+                links[1]["addr_info"][0]["local"] = "192.168.65.2"
+                links[0]["addr_info"][0]["local"] = "192.168.7.225"
+                ssh.return_value.stdout = json.dumps(links)
+                with self.assertRaisesRegex(ValueError, "in the data DHCP subnet"):
+                    resolve_configuration(path)
+
+    def test_owned_alias_cleanup_requires_the_exact_link_and_label(self):
+        links = [
+            _link("lan0", "192.168.8.225", index=2),
+            _link("mgmt0", "192.168.65.2", index=3),
+        ]
+        data = {
+            "ipv4": "192.168.8.31",
+            "lanTopology": {
+                role: {
+                    "interface": link["ifname"],
+                    "ipv4": link["addr_info"][0]["local"],
+                    "prefixlen": 24,
+                }
+                for role, link in zip(("data", "management"), links, strict=True)
+            },
+        }
+        with (
+            patch(
+                "container_benchmark.server_vm_runtime.live_links", return_value=links
+            ),
+            patch("container_benchmark.server_vm_runtime.command") as command,
+        ):
+            install_alias(data, links[0], "1" * 32, data.update)
+            self.assertEqual(len(command.call_args_list), 2)
+            self.assertEqual(command.call_args_list[0].args[0], "arping")
+            self.assertEqual(
+                command.call_args_list[1].args[1:4], ("-4", "address", "add")
+            )
+            alias = data["ownedAlias"]
+            row = {"family": "inet", "local": data["ipv4"], "prefixlen": 32}
+            links[0]["addr_info"].append(row)
+            command.reset_mock()
+            remove_alias(data)
+            command.assert_not_called()
+            row["label"] = alias["label"]
+            links[0]["ifindex"] = 4
+            remove_alias(data)
+            command.assert_not_called()
+            links[0]["ifindex"] = 2
+            # The tagged address can be recovered even before completion is saved.
+            data.pop("aliasAdded")
+            remove_alias(data)
+            command.assert_called_once_with(
+                "ip",
+                "-4",
+                "address",
+                "del",
+                "192.168.8.31/32",
+                "dev",
+                "lan0",
+                "label",
+                alias["label"],
+            )
+
     def test_dhcp_roles_follow_live_leases_in_configured_interface_order(self):
         config = {
             "ssh": "lab",

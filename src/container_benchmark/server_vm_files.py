@@ -67,7 +67,15 @@ def stamp(path):
     raise ValueError(f"unsupported server workspace file type: {path.name}")
 
 
-def inventory(root):
+def in_projection(name, paths):
+    """Match a declared subtree or an ancestor directory needed to install it."""
+    return not paths or any(
+        name == path or name.startswith(path + "/") or path.startswith(name + "/")
+        for path in paths
+    )
+
+
+def inventory(root, *, projection=()):
     files = {}
     for parent, directories, names in os.walk(root):
         parent = Path(parent)
@@ -81,6 +89,21 @@ def inventory(root):
                 name
                 for name in names
                 if name not in LOCAL_ONLY and not name.startswith(".owned-")
+            ]
+        if projection:
+            directories[:] = [
+                name
+                for name in directories
+                if in_projection(
+                    (parent / name).relative_to(root).as_posix(), projection
+                )
+            ]
+            names = [
+                name
+                for name in names
+                if in_projection(
+                    (parent / name).relative_to(root).as_posix(), projection
+                )
             ]
         for name in (*directories, *names):
             path = parent / name

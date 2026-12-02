@@ -303,7 +303,18 @@ class Origin:
 
     def __init__(self, root, image, branch, build):
         self.root, self.branch, self.build = Path(root), branch, build
-        self.guest = ServerGuest(self.root, image, role="full-origin-" + branch)
+        uploads = (
+            "artifacts/mac-full-origin",
+            f"inputs/origins/{branch}.json",
+            "inputs/tls/origin-leaf.pem",
+            "inputs/tls/origin-leaf.key",
+            f"origin-owner-{branch}",
+        )
+        if branch == "hit":
+            uploads += ("inputs/dns-origin.json",)
+        self.guest = ServerGuest(
+            self.root, image, role="full-origin-" + branch, upload_paths=uploads
+        )
         self.record = {
             "branch": branch,
             "container": self.guest.record,

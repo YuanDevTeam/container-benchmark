@@ -85,11 +85,18 @@ def configuration(path=None):
     if not selected:
         raise ValueError(f"set {CONFIG_ENV} to the benchmark server VM JSON file")
     value = json.loads(Path(selected).read_text())
-    if not isinstance(value, dict) or set(value) != {"ssh", "direct", "proxy"}:
+    if not isinstance(value, dict) or set(value) not in (
+        {"ssh", "direct", "proxy"},
+        {"ssh", "management", "data", "proxy"},
+    ):
         raise ValueError("unexpected server VM configuration")
     target = value.get("ssh")
     if not isinstance(target, str) or not SSH_TARGET.fullmatch(target):
         raise ValueError("server VM requires an SSH host or user@host")
+    if "management" in value:
+        return {"ssh": target} | _separated_networks(
+            value["management"], value["data"], value["proxy"]
+        )
     direct_value, proxy_value = value["direct"], value["proxy"]
     if isinstance(direct_value, dict) and "bind" in direct_value:
         return {"ssh": target} | _reused_networks(direct_value, proxy_value)
@@ -107,6 +114,40 @@ def configuration(path=None):
         "direct": direct,
         "proxy": proxy,
     }
+
+
+def _separated_networks(management, data, proxy):
+    for role, value, fields in (
+        ("management", management, {"interface"}),
+        ("data", data, {"interface", "ipv4"}),
+    ):
+        if (
+            not isinstance(value, dict)
+            or set(value) != fields
+            or not isinstance(value["interface"], str)
+            or not INTERFACE.fullmatch(value["interface"])
+        ):
+            raise ValueError(f"server VM requires a valid {role} interface")
+    if management["interface"] == data["interface"]:
+        raise ValueError("server VM management and data require different interfaces")
+    addresses = data["ipv4"]
+    if (
+        not isinstance(addresses, list)
+        or len(addresses) != 3
+        or not all(isinstance(address, str) for address in addresses)
+        or len({ipaddress.IPv4Address(address) for address in addresses}) != 3
+    ):
+        raise ValueError(
+            "server VM data requires three distinct reserved IPv4 addresses"
+        )
+    if not isinstance(proxy, dict) or set(proxy) != {"private4", "clients4"}:
+        raise ValueError("server VM split proxy requires private4 and clients4")
+    cn, other, ingress = addresses
+    interface = data["interface"]
+    return _reused_networks(
+        {"bind": [{"interface": interface, "ipv4": ip} for ip in (cn, other)]},
+        proxy | {"interface": interface, "ingress4": ingress},
+    ) | {"management": management, "data": {"interface": interface}}
 
 
 def _reused_networks(direct, proxy):
@@ -185,12 +226,12 @@ def _reused_networks(direct, proxy):
     return {"direct": {"kind": "bind", "bind": origins}, "proxy": forward}
 
 
-def _dhcp_addresses(links, interfaces):
+def _dhcp_leases(links, interfaces):
     addresses = {}
     for interface in interfaces:
         link = next((row for row in links if row["ifname"] == interface), {})
         leases = [
-            row["local"]
+            row
             for row in link.get("addr_info", ())
             if row.get("family") == "inet"
             and row.get("scope") == "global"
@@ -210,7 +251,8 @@ def resolve_configuration(path=None):
     """Read both VM leases together before materializing the role addresses."""
     config = configuration(path)
     proxy = config["proxy"]
-    if proxy.get("kind") != "forward" or "ingress4" in proxy:
+    separated = "management" in config
+    if not separated and (proxy.get("kind") != "forward" or "ingress4" in proxy):
         return config
     target = config["ssh"]
     proc = subprocess.run(
@@ -223,16 +265,56 @@ def resolve_configuration(path=None):
     if proc.returncode:
         message = proc.stderr.decode(errors="replace").strip()
         raise RuntimeError(f"VM DHCP discovery failed for {target}: {message}")
-    addresses = _dhcp_addresses(json.loads(proc.stdout), proxy["interfaces"])
+    links = json.loads(proc.stdout)
+    if separated:
+        return _resolve_separated_networks(config, links)
+    leases = _dhcp_leases(links, proxy["interfaces"])
     direct = {
         "bind": [
-            origin | {"ipv4": addresses[origin["interface"]]}
+            origin | {"ipv4": leases[origin["interface"]]["local"]}
             for origin in config["direct"]["bind"]
         ]
     }
     forward = {key: proxy[key] for key in ("interface", "private4", "clients4")}
-    forward["ingress4"] = addresses[proxy["interface"]]
+    forward["ingress4"] = leases[proxy["interface"]]["local"]
     return {"ssh": target} | _reused_networks(direct, forward)
+
+
+def _resolve_separated_networks(config, links):
+    interfaces = {role: config[role]["interface"] for role in ("management", "data")}
+    leases = _dhcp_leases(links, interfaces.values())
+    resolved = {}
+    networks = {}
+    for role, interface in interfaces.items():
+        lease = leases[interface]
+        prefix = lease.get("prefixlen")
+        if type(prefix) is not int or not 1 <= prefix <= 32:
+            raise ValueError(f"VM {role} DHCP lease has no usable IPv4 prefix")
+        address = ipaddress.IPv4Interface(f"{lease['local']}/{prefix}")
+        resolved[role] = {
+            "interface": interface,
+            "ipv4": str(address.ip),
+            "prefixlen": prefix,
+        }
+        networks[role] = address.network
+    lan = networks["data"]
+    if lan.overlaps(networks["management"]):
+        raise ValueError("VM management and data DHCP networks must be disjoint")
+    proxy = config["proxy"]
+    private = ipaddress.IPv4Network(proxy["private4"])
+    if any(private.overlaps(network) for network in networks.values()):
+        raise ValueError("VM proxy private exit overlaps a DHCP network")
+    aliases = [item["ipv4"] for item in config["direct"]["bind"]] + [proxy["ingress4"]]
+    if any(
+        address not in lan
+        or address in (lan.network_address, lan.broadcast_address)
+        or str(address) == resolved["data"]["ipv4"]
+        for address in map(ipaddress.IPv4Address, aliases)
+    ):
+        raise ValueError(
+            "VM reserved data addresses must be usable in the data DHCP subnet"
+        )
+    return config | resolved
 
 
 def _ssh_command(target, *arguments):
@@ -276,6 +358,7 @@ class ServerGuest:
         capabilities=(),
         drop_capabilities=(),
         sources=None,
+        upload_paths=(),
     ):
         if kernel is not None:
             raise ValueError(
@@ -290,6 +373,9 @@ class ServerGuest:
             tuple(drop_capabilities),
         )
         self.session = session
+        self.upload_paths = tuple(
+            files.relative(path).as_posix() for path in upload_paths
+        )
         self.token = uuid.uuid4().hex
         self.name = "vole-bench-server-" + self.token[:16]
         self.staging = self.root / "server-vm" / self.name
@@ -302,6 +388,12 @@ class ServerGuest:
             "started": False,
             "joined": False,
         }
+        if self.upload_paths:
+            self.record["workspaceUpload"] = {
+                "paths": list(self.upload_paths),
+                "archiveBytes": 0,
+                "archives": 0,
+            }
         self.ipv4 = self.ipv6 = ""
         self.source_ipv4 = self.source_ipv6 = ""
         self._launch_attempted = False
@@ -368,11 +460,23 @@ class ServerGuest:
 
     def _push(self):
         with self._file_lock:
-            current = files.inventory(self.root)
+            current = files.inventory(self.root, projection=self.upload_paths)
+            previous = self._local_files
+            if self.upload_paths:
+                # A received output outside this projection is not a deletion.
+                previous = {
+                    name: info
+                    for name, info in previous.items()
+                    if files.in_projection(name, self.upload_paths)
+                }
             archive = self.staging / "input.tar"
-            if files.pack(self.root, archive, self._local_files, current):
+            if files.pack(self.root, archive, previous, current):
                 try:
                     self._upload(archive, archive.name)
+                    if self.upload_paths:
+                        record = self.record["workspaceUpload"]
+                        record["archiveBytes"] += archive.stat().st_size
+                        record["archives"] += 1
                     self._manage("import", timeout=180)
                 finally:
                     archive.unlink(missing_ok=True)
@@ -418,6 +522,8 @@ class ServerGuest:
             raise ValueError("server control paths must have exactly one owner")
         for name in (*pull, *push):
             files.relative(name)
+        if any(not files.in_projection(name, self.upload_paths) for name in push):
+            raise ValueError("server control input is outside the role upload paths")
         self._push()
         argv = self._runtime_argv("watch", json.dumps({"pull": pull, "push": push}))
         password = _SUDO_PASSWORDS.get(self.config["ssh"])
@@ -587,6 +693,12 @@ class ServerGuest:
         }
         if network.get("kind") in {"bind", "forward"}:
             payload["originBindings"] = self.config["direct"]["bind"]
+        if "management" in self.config:
+            payload["lanTopology"] = {
+                "management": self.config["management"],
+                "data": self.config["data"],
+                "proxy": self.config["proxy"],
+            }
         try:
             ownership.register_server_vm(self.name, active)
             active.touch(exist_ok=False)

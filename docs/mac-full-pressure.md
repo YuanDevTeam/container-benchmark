@@ -39,11 +39,11 @@ uv run --locked python -m container_benchmark.mac_full_campaign --list
 
 NE 的 IPv4 捕获仅包含本轮专用的合成业务地址及显式测试 DNS 地址。上游和控制连接走原出口。保持宿主默认路由、系统 DNS、代理、既有 VPN 和其他应用网络策略；测试域名和 CA 由测试发生器私有使用。确认设置前后默认网络路径一致，发现冲突或清理未完成时停止推进。ChatGPT 等应用的连接与正文不进入测试采集范围。
 
-`macos_ne_host_build` 以显式 Core 静态库构建和签名测试 App，`macos_native_client_build` 通过当前 Core 的 Cargo.lock 构建原生 socket 发生器。`macos_ne_direct` 接收两份构建记录、Linux 原站程序、固定 GeoData 和两份 VM 配置。管理配置使用 DHCP 租约，业务配置绑定本轮独占且与管理地址不同的 VM 地址。`--preflight-only` 只执行两个有限 P0 窗口。默认在两窗都通过隔离和业务前检后执行两个正式窗口。用相应模块的 `--help` 查看输入。Apple 签名和系统授权由本机 Xcode 及 Network Extension 提供。
+`macos_ne_host_build` 以显式 Core 静态库构建和签名测试 App，`macos_native_client_build` 通过当前 Core 的 Cargo.lock 构建原生 socket 发生器。`macos_ne_direct` 接收两份构建记录、Linux 原站程序、固定 GeoData 和 VM 配置。推荐的双网卡配置在同一个 `--vm-config` 内声明管理网卡和业务网卡。旧配置通过 `--management-config` 单独提供管理地址。可省略 `--physical-interface`，由第一个原站的路由发现业务接口。`--preflight-only` 只执行有限 P0 窗口。Apple 签名和系统授权由本机 Xcode 及 Network Extension 提供。[VM 配置](server-vm.md#网络和输入)
 
 用 `--mode js` 或 `--mode mixed` 单独执行指定模式的预检和正式测量。始终复用同一个签名测试 App ID 和扩展 ID。升级时在原安装路径覆盖同一签名身份。测完断开测试 VPN 并清理当窗材料，保留测试 App 和 VPN 配置供后续复用。
 
-PROXY 用独立的 VM IPv4 监听地址发布代理，VM 内代理命名空间的私网 IPv4 作为两个原站的预期业务来源。监听入口和 VM 管理地址留在物理接口。用 `--profile vless-xhttp-reality --preflight-only --mode js` 单独校验来源和分流。批量执行使用 `--all-rounds`、`--round N` 或等同 `--round 1` 的 `--first-round`。队列排除 DIRECT，并在每个剩余组首窗做有限预检。
+PROXY 用独立的 VM IPv4 监听地址发布代理，VM 内代理命名空间的私网 IPv4 作为两个原站的预期业务来源。代理监听入口走有线网卡，独立管理地址保持原 Host Only 路由。用 `--profile vless-xhttp-reality --preflight-only --mode js` 单独校验来源和分流。批量执行使用 `--all-rounds`、`--round N` 或等同 `--round 1` 的 `--first-round`。队列排除 DIRECT，并在每个剩余组首窗做有限预检。
 
 正式测量有效且已恢复隔离时，遇到 HTTP 提前终止先保存首窗，再用相同配置在独立目录复测一次。逐窗摘要保留复测结果和首窗记录。复测仍提前终止时登记为重复断流，在下一窗前停下定位。复测无提前终止时按原门槛评估，首次断流记录保留。前检、执行有效性和隔离异常立即停止。其余未通过窗口在轮末集中处理。
 

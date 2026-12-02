@@ -22,7 +22,13 @@ class ServerVMFilesTests(unittest.TestCase):
             (host / "program").chmod(0o755)
             (host / "obsolete").write_text("old")
             (host / "empty").mkdir()
+            (host / ".owned-resources.lock").touch()
             previous = files.inventory(host)
+            self.assertNotIn(".owned-resources.lock", previous)
+            self.assertEqual(
+                files.inventory(host, projection=("program",)),
+                {"program": previous["program"]},
+            )
             archive = root / "payload.tar"
             self.assertTrue(files.pack(host, archive, {}, previous))
             files.unpack(vm, archive)

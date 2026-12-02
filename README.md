@@ -238,3 +238,27 @@ uv run --locked ruff format --check .
 ## macOS 综合压力
 
 `mac_full_campaign --list` 离线列出纯 JS 和 JS 加内置规则窗口。`macos_ne_direct` 使用签名的 macOS NE 测试宿主执行 DIRECT 两窗预检和正式测量。 [Mac 全负载压力](docs/mac-full-pressure.md)
+
+## MITM＋JS 压测结论（2026-12-02）
+
+Linux DIRECT 与 macOS 弱网专项均使用 Core `228f823`、Linux 来宾 `7.3.7-vole-kata430` 和同一版完整 GeoData（`a2d2ba3b`）。Linux 使用真实 TUN，按 1 Gbps 供给测试两种改写模式。
+
+| Linux DIRECT | 有效吞吐 | UDP 丢包 | DNS 成功 | 峰值 RSS（参考） |
+| --- | ---: | ---: | ---: | ---: |
+| 纯 JS | 998.94 Mbps | 0% | 60,000／60,000 | 42.45 MiB |
+| JS＋内置规则 | 998.37 Mbps | 0% | 60,000／60,000 | 42.90 MiB |
+
+macOS 在真实 NE／utun 上以 100 Mbps 综合供给覆盖 175 个组合，每个组合各跑纯 JS 与 JS＋内置规则。两份签名 NE 构建使用同一 Core 静态库。六轮共通过 **350／350** 窗，唯一性能验收指标为整个 NE 进程的 `phys_footprint` 生命周期峰值 ≤45 MiB。
+
+| 轮次 | 通过窗口 | 最高 `phys_footprint` |
+| --- | ---: | ---: |
+| 1 | 82／82 | 26.91 MiB |
+| 2 | 100／100 | 25.77 MiB |
+| 3 | 42／42 | 24.75 MiB |
+| 4 | 68／68 | 23.92 MiB |
+| 5 | 52／52 | 35.28 MiB |
+| 6 | 6／6 | 27.61 MiB |
+
+全局最高值出现在 `masque-h3-ip-dns::js`。同组合的混合窗按原条件复测通过，六类慢读均取得有效样本，内存峰值为 31.31 MiB。该窗有效吞吐为 53.28 Mbps，下行 UDP 丢包率为 43.63%，均属弱网观察指标。共享正文预算为 4 MiB，正式构建未采集其占用峰值。
+
+逐窗结论保存在本地 `conclusions/apple-weak-228f823-summary.json`，涵盖分阶段内存、业务指标、慢读取证和构建摘要。Linux 两窗的结论保存在 `conclusions/linux-direct-final-v5/`。

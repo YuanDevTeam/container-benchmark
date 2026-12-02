@@ -1463,18 +1463,17 @@ class CampaignTests(unittest.TestCase):
                 Group(0, root, parsed, {}, None, root / "rules/cn", {}, Mock())
             self.assertEqual(list(root.iterdir()), [])
 
-    def test_group_mount_contains_the_frozen_offline_packages(self):
+    def test_group_mount_contains_the_frozen_runtime_inputs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for name in ("artifacts", "rules", "builder-tools"):
+            for name in ("artifacts", "rules"):
                 (root / name).mkdir()
-            package = root / "builder-tools/fixture.deb"
-            package.write_bytes(b"frozen package")
+            inputs = {"artifacts/vole": b"built CLI", "rules/geosite.dat": b"GeoData"}
+            for name, data in inputs.items():
+                (root / name).write_bytes(data)
             group = Group(0, root, None, {}, None, root / "rules/cn", {}, Mock())
-            self.assertEqual(
-                (group.root / "builder-tools/fixture.deb").read_bytes(),
-                package.read_bytes(),
-            )
+            for name, data in inputs.items():
+                self.assertEqual((group.root / name).read_bytes(), data)
 
     def test_real_profile_configs_share_servers_without_port_or_path_collisions(self):
         names = [

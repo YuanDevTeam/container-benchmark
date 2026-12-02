@@ -344,7 +344,7 @@ class BatchTests(unittest.TestCase):
         profiles = catalogue()
         names = (
             "vmess-v2ray-h2-tls",
-            "vless-v2ray-ws-ed-path",
+            "vmess-v2ray-ws-ed-path",
             "vless-caddy-xhttp-h3-mtls",
         )
         with (

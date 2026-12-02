@@ -20,7 +20,7 @@
 
 ## 性能参考与独立必要门禁
 
-下表的 950 Mbps 与既有 Linux 负载合同保持原范围。`mac-compound-http-https-udp-1000-mitm-js-ne-v1` 独立使用公共 Rust 发生器：`js`／`mixed` 都提供相同 1 Gbps 综合负载，默认有效吞吐≥800 Mbps、适用的加权 UDP 丢包≤1%，整个 macOS NE `phys_footprint`≤45 MiB。其完整性、实际处理、TLS、严格 DNS、原站封账、CN 路由、输入身份及正常 Stop／join／清理均为独立必要门禁，有限 P0 不授予完整窗口资格。全量目录的 179 个 profile 分别运行两种模式，共 358 个主窗口、28 组、6 轮；详见该版本的[公开合同与入口](mac-full-pressure.md)。
+下表的 950 Mbps 与既有 Linux 负载合同保持原范围。`mac-compound-http-https-udp-1000-mitm-js-ne-v1` 独立使用公共 Rust 发生器：`js`／`mixed` 都提供相同 1 Gbps 综合负载，默认有效吞吐≥800 Mbps、适用的加权 UDP 丢包≤1%，整个 macOS NE `phys_footprint`≤45 MiB。其完整性、实际处理、TLS、严格 DNS、原站封账、CN 路由、输入身份及正常 Stop／join／清理均为独立必要门禁，有限 P0 不授予完整窗口资格。全量目录的 175 个 profile 分别运行两种模式，共 350 个主窗口、27 组、6 轮。详见该版本的[公开合同与入口](mac-full-pressure.md)。
 
 该版本的 Linux Mihomo fallback 使用同一公共 Rust 负载源码和冻结 h2、真实 TUN／内核 socket，以及 `off` 原文协议处理。平台、栈、调度和处理能力差异单列。`mihomo-actual-io-v1` 只使用实际接收吞吐和 UDP 丢包率，免除内容、完整性及 DNS 配额门禁。未发送业务包单列，丢包率分母使用实际发送包数。有效参考要求计数、窗口、路由、所属路径、时钟／封账、可信二进制和 owner 正常退出证据。Linux RSS 仅作观测。详细计量、生命周期及历史边界见[参考合同](mac-full-pressure.md#linux-mihomo-协议容量参考)。
 

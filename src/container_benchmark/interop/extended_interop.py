@@ -25,7 +25,13 @@ TRANSPORT_PATH = "/interop-transport/"
 XHTTP_PATH = "/interop-mtls/"
 XHTTP_HANDLER_PORT = 24780
 EARLY_DATA_HEADER = "X-Interop-Early-Data"
-VLESS_V2RAY_VARIANTS = ("h2-plain", "h2-tls", "ws-ed-header", "ws-ed-path")
+VMESS_V2RAY_VARIANTS = (
+    "http-cover",
+    "h2-plain",
+    "h2-tls",
+    "ws-ed-header",
+    "ws-ed-path",
+)
 V2RAY_REPOSITORY = "v2fly/v2ray-core"
 CADDY_REPOSITORY = "caddyserver/caddy"
 
@@ -137,21 +143,15 @@ def official_caddy(root):
 def cases(protocols):
     """Small representative additions, not the historical fault/chain matrix."""
     result = []
-    for protocol in ("vmess", "vless"):
-        if protocol not in protocols:
-            continue
-        for variant in (
-            ("http-cover", *VLESS_V2RAY_VARIANTS)
-            if protocol == "vmess"
-            else VLESS_V2RAY_VARIANTS
-        ):
+    if "vmess" in protocols:
+        for index, variant in enumerate(VMESS_V2RAY_VARIANTS):
             result.append(
                 {
-                    "id": protocol + "-v2ray-" + variant,
-                    "protocol": protocol,
+                    "id": "vmess-v2ray-" + variant,
+                    "protocol": "vmess",
                     "backend": "v2ray",
                     "variant": variant,
-                    "port": 24710 + len(result),
+                    "port": 24710 + index,
                 }
             )
     if "vless" in protocols:
@@ -176,27 +176,13 @@ def _private_json(path, value):
 
 
 def _v2ray(selected, root, pin):
-    if any(
-        case["protocol"] != "vmess"
-        and (case["protocol"] != "vless" or case["variant"] not in VLESS_V2RAY_VARIANTS)
-        for case in selected
-    ):
-        raise ValueError(
-            "official V2Ray peers require VMess or a declared VLESS fallback"
-        )
+    if any(case["protocol"] != "vmess" for case in selected):
+        raise ValueError("official V2Ray peers require VMess")
     inbounds = []
     for case in selected:
-        protocol, variant = case["protocol"], case["variant"]
-        settings = {"clients": [{"id": UUID}]}
-        overrides = {"uuid": UUID, "tls": False}
-        if protocol == "vless":
-            settings["decryption"] = "none"
-            # These fallback cases use V2Ray's native raw UDP,
-            # never an implicit XUDP decoder or a probe-time fallback.
-            overrides["packet-encoding"] = "none"
-        else:
-            settings["clients"][0]["alterId"] = 0
-            overrides.update(alterId=0, cipher="aes-128-gcm")
+        variant = case["variant"]
+        settings = {"clients": [{"id": UUID, "alterId": 0}]}
+        overrides = {"uuid": UUID, "tls": False, "alterId": 0, "cipher": "aes-128-gcm"}
         stream = {"security": "none"}
         if variant == "http-cover":
             headers = {"Host": [CERTIFICATE_NAME]}
@@ -290,7 +276,7 @@ def _v2ray(selected, root, pin):
                 "tag": case["id"],
                 "listen": "0.0.0.0",
                 "port": case["port"],
-                "protocol": protocol,
+                "protocol": "vmess",
                 "settings": settings,
                 "streamSettings": stream,
             }

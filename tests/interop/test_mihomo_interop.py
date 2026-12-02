@@ -78,8 +78,8 @@ class InteropTests(unittest.TestCase):
 
     def test_default_catalog_retains_all_native_supplements_without_duplicates(self):
         catalog = interop.selected_cases(interop.PROTOCOLS, interop.BACKENDS)
-        self.assertEqual(len(catalog), 89)
-        self.assertEqual(len({case["id"] for case in catalog}), 89)
+        self.assertEqual(len(catalog), 85)
+        self.assertEqual(len({case["id"] for case in catalog}), 85)
         self.assertEqual(
             {
                 name: sum(case["backend"] == name for case in catalog)
@@ -91,7 +91,7 @@ class InteropTests(unittest.TestCase):
                 "shadowsocks-rust": 4,
                 "xray": 17,
                 "hysteria2": 3,
-                "v2ray": 9,
+                "v2ray": 5,
                 "caddy": 3,
                 "trusttunnel": 0,
                 "mieru": 0,
@@ -106,6 +106,8 @@ class InteropTests(unittest.TestCase):
             interop.selected_cases(["socks5"], ["caddy"])
         with self.assertRaisesRegex(ValueError, "empty"):
             interop.selected_cases(["ss"], ["xray"])
+        with self.assertRaisesRegex(ValueError, "empty"):
+            interop.selected_cases(["vless"], ["v2ray"])
 
     def test_named_listeners_and_client_certificate_policy_match(self):
         for case in interop.cases(interop.PROTOCOLS):

@@ -32,7 +32,6 @@ TCP 载体已观察到 32 次跨逻辑 UDP 会话 NAT 错回。UDP 载体的正�
 | 所需入站能力 | 选择 | 前序缺口与来源 |
 | --- | --- | --- |
 | SS2022 多用户 EIH 身份密钥 | shadowsocks-rust | Mihomo 的 `listener/inbound/shadowsocks.go` 未提供相应 EIH 身份与用户密钥配置；普通单密钥 SS2022 仍用 Mihomo |
-| VLESS 旧 H2 明文／TLS、WebSocket 自定义早数据头／路径 | V2Ray-core | Mihomo 的 `listener/inbound/vless.go` 不表达对应传输字段；Xray-core `7da5dae6` 的 `transport/internet` 已移除旧 H2，且不表达这两类自定义 WS 早数据输入 |
 | VMess 旧 H2、自定义 WS 早数据头／路径 | V2Ray-core | Mihomo 的 `listener/inbound/vmess.go` 不表达对应入站字段 |
 | VLESS／VMess raw TCP HTTP header 伪装 | Xray-core／V2Ray-core | Mihomo 对应 `listener/inbound/vless.go`／`vmess.go` 未提供 raw TCP HTTP header 配置 |
 | VLESS XHTTP HTTP/3 入站 | Xray-core | Mihomo 的 `listener/sing_vless/server.go` 不接入 XHTTP H3 |
@@ -61,7 +60,7 @@ MASQUE/H2 IP 的受控 Linux 夹具在原单个 TUN 输出 worker 内合批已�
 
 ## 当前目录与验证范围
 
-目录为 **178 个压力组合、89 个主互通用例**：Mihomo 42、Itsusinn TUIC 2、Xray-core 17、V2Ray-core 9、shadowsocks-rust 4、官方 Hysteria2 3、Caddy 前端 3、MASQUE 9。这是静态选端数量，Caddy 为 factory 分类，其实际协议处理层按上节记录，不是网络通过数量。
+目录包含 **175 个压力组合（含 DIRECT）、85 个主互通用例**。主互通用例按选端分类为 Mihomo 42、Itsusinn TUIC 2、Xray-core 17、V2Ray-core 5（均为 VMess）、shadowsocks-rust 4、官方 Hysteria2 3、Caddy 前端 3、MASQUE 9。Caddy 按 factory 统计，实际协议处理层见上节。网络通过数量以实测记录为准。
 
 普通 Mieru 九项、HY2 mTLS 及可表达的 Salamander、VLESS TCP ECH、客户端字段观察和 HY2 取消边界使用 Mihomo；SS2022 半关闭 EIH 使用 shadowsocks-rust。TrustTunnel 的 H3 独立代表消费同一主目录，不因入口不同默认切换官方 endpoint。
 

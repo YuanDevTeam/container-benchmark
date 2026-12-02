@@ -398,7 +398,7 @@ class PeerKernelTests(unittest.TestCase):
         parsed = self.arguments(extra=["--peer-kernel", str(self.kernel)])
         parsed.core = ["mihomo"]
         assets = self.root / "rules/cn"
-        for name in ("artifacts", "rules/cn", "builder-tools"):
+        for name in ("artifacts", "rules/cn"):
             (self.root / name).mkdir(parents=True, exist_ok=True)
         guest = MagicMock(record={})
         guest.__enter__.return_value = guest

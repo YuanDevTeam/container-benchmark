@@ -40,7 +40,7 @@ class MacFullInputPlanTests(unittest.TestCase):
 
     def test_every_catalogue_profile_retains_exact_family_cell_and_udp_plan(self):
         profiles = catalogue()
-        self.assertEqual(len(profiles), 179)
+        self.assertEqual(len(profiles), 175)
         for profile in profiles.values():
             for mode in ("js", "mixed"):
                 with self.subTest(profile=profile.name, mode=mode):

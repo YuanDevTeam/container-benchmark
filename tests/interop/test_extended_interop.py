@@ -23,39 +23,30 @@ from .test_native_peer_releases import release_record
 class ExtendedInteropTests(unittest.TestCase):
     def test_selects_only_representative_native_listener_gaps(self):
         cases = extended.cases(["vmess", "vless"])
-        self.assertEqual(len(cases), 12)
-        self.assertEqual(len({case["id"] for case in cases}), 12)
-        self.assertEqual(len({case["port"] for case in cases}), 12)
-        self.assertEqual(len(extended.cases(["vmess"])), 5)
-        self.assertEqual(len(extended.cases(["vless"])), 7)
+        self.assertEqual(len(cases), 8)
+        self.assertEqual(len({case["id"] for case in cases}), 8)
+        self.assertEqual(len({case["port"] for case in cases}), 8)
         self.assertEqual(extended.cases(["ss", "trojan", "hysteria2"]), [])
+        vmess_cases = [case for case in cases if case["backend"] == "v2ray"]
+        self.assertEqual(vmess_cases, extended.cases(["vmess"]))
         self.assertEqual(
-            {case["variant"] for case in cases if case["backend"] == "v2ray"},
+            {case["variant"] for case in vmess_cases},
             {"http-cover", "h2-plain", "h2-tls", "ws-ed-header", "ws-ed-path"},
         )
+        self.assertTrue(all(case["protocol"] == "vmess" for case in vmess_cases))
+        vless_cases = [case for case in cases if case["backend"] == "caddy"]
+        self.assertEqual(vless_cases, extended.cases(["vless"]))
         self.assertEqual(
-            [case["variant"] for case in cases if case["backend"] == "caddy"],
+            [case["variant"] for case in vless_cases],
             ["xhttp-h3-mtls", "xhttp-h3-mtls-missing", "xhttp-h3-mtls-untrusted-ca"],
         )
         self.assertEqual(
-            [case["expected"] for case in cases if case["backend"] == "caddy"],
+            [case["expected"] for case in vless_cases],
             ["pass", "tls-client-auth-rejection", "tls-client-auth-rejection"],
-        )
-        self.assertEqual(
-            {
-                case["variant"]
-                for case in cases
-                if case["protocol"] == "vless" and case["backend"] == "v2ray"
-            },
-            set(extended.VLESS_V2RAY_VARIANTS),
         )
 
     def test_v2ray_transport_configuration_preserves_tcp_and_udp_protocols(self):
-        selected = [
-            case
-            for case in extended.cases(["vmess", "vless"])
-            if case["backend"] == "v2ray"
-        ]
+        selected = extended.cases(["vmess"])
         with tempfile.TemporaryDirectory() as directory:
             path = extended.configure(
                 selected, Path(directory), "192.0.2.5", "a" * 64, None
@@ -64,7 +55,7 @@ class ExtendedInteropTests(unittest.TestCase):
             self.assertEqual(path.name, "v2ray.json")
             if os.name != "nt":
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(len(config["inbounds"]), 9)
+        self.assertEqual(len(config["inbounds"]), 5)
         self.assertEqual(config["outbounds"], [{"protocol": "freedom"}])
         for case, inbound in zip(selected, config["inbounds"], strict=True):
             with self.subTest(case=case["id"]):
@@ -72,15 +63,11 @@ class ExtendedInteropTests(unittest.TestCase):
                 client = case["node_overrides"]
                 self.assertEqual(inbound["listen"], "0.0.0.0")
                 self.assertEqual(inbound["port"], case["port"])
-                self.assertEqual(inbound["protocol"], case["protocol"])
+                self.assertEqual(inbound["protocol"], "vmess")
                 self.assertEqual(client["uuid"], "07070707-0707-4707-8707-070707070707")
-                if case["protocol"] == "vless":
-                    self.assertEqual(inbound["settings"]["decryption"], "none")
-                    self.assertEqual(client["packet-encoding"], "none")
-                    self.assertNotIn("alterId", inbound["settings"]["clients"][0])
-                    self.assertNotIn("cipher", client)
-                else:
-                    self.assertEqual(client["cipher"], "aes-128-gcm")
+                self.assertEqual(inbound["settings"]["clients"][0]["alterId"], 0)
+                self.assertEqual(client["alterId"], 0)
+                self.assertEqual(client["cipher"], "aes-128-gcm")
                 if case["variant"] == "http-cover":
                     self.assertEqual(client["network"], "http")
                     self.assertEqual(stream["network"], "tcp")
@@ -126,19 +113,18 @@ class ExtendedInteropTests(unittest.TestCase):
                     self.assertNotIn("fingerprint", client)
                     self.assertNotIn("tlsSettings", stream)
 
-    def test_v2ray_factory_rejects_undeclared_vless_fallback(self):
-        case = {
-            "id": "vless-v2ray-http-cover",
-            "protocol": "vless",
-            "backend": "v2ray",
-            "variant": "http-cover",
-            "port": 24719,
-        }
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            self.assertRaisesRegex(ValueError, "declared VLESS fallback"),
-        ):
-            extended.configure([case], Path(directory), "192.0.2.5", "a" * 64, None)
+    def test_v2ray_factory_rejects_vless(self):
+        for vmess in extended.cases(["vmess"]):
+            case = vmess | {
+                "protocol": "vless",
+                "id": "vless-v2ray-" + vmess["variant"],
+            }
+            with (
+                self.subTest(case=case["id"]),
+                tempfile.TemporaryDirectory() as directory,
+                self.assertRaisesRegex(ValueError, "require VMess"),
+            ):
+                extended.configure([case], Path(directory), "192.0.2.5", "a" * 64, None)
 
     def test_caddy_requires_verified_client_identity_and_one_xray_handler(self):
         selected = [

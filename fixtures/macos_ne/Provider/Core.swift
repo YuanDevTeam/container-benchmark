@@ -91,7 +91,7 @@ final class BenchmarkCore {
         let vlessFields: Set<String> = [
             "type", "name", "server", "port", "uuid", "udp", "tls", "network", "packet-encoding",
             "servername", "alpn", "reality-opts", "jls-opts", "ech-opts", "xhttp-opts",
-            "ws-opts", "grpc-opts", "http-opts", "h2-opts", "skip-cert-verify", "fingerprint",
+            "ws-opts", "grpc-opts", "http-opts", "skip-cert-verify", "fingerprint",
             "client-fingerprint", "name-cert-verify", "smux", "certificate", "private-key",
             "flow", "encryption", "mptcp", "shadow-tls-opts",
         ]
@@ -160,7 +160,6 @@ enum OwnedProxyNode {
                         "v2ray-http-upgrade", "v2ray-http-upgrade-fast-open"],
             "grpc-opts": ["grpc-service-name"],
             "http-opts": ["method", "path", "headers"],
-            "h2-opts": ["host", "path"],
             "reality-opts": ["public-key", "short-id"],
             "jls-opts": ["username", "password"],
             "shadow-tls-opts": ["version", "password"],

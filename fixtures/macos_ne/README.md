@@ -44,8 +44,9 @@ The staging envelope contains `runID`, `coreConfig`, `geoIPBase64`,
 `fixtureDnsIPv4`. PROXY windows also supply `proxyEndpointIPv4` and
 `proxyEndpointPorts` for the owned VM ingress. The endpoint stays outside the
 captured origin and synthetic DNS routes. The Provider verifies the single
-VLESS node, its inherited XHTTP download endpoint, the CN/OTHER split, and the
-DIRECT DNS relay on the selected physical interface. Startup status reports the
+owned proxy node and its protocol-specific fields, the CN/OTHER split, and the
+DIRECT DNS relay on the selected physical interface. XHTTP download inherits
+the same owned endpoint. Startup status reports the
 accepted peer scope. Optional `tunnelRemoteIPv4` selects a noncaptured lab peer.
 Optional `maxSessionSeconds` bounds the Provider session. The App writes a
 fresh 0700 window directory under its entitled `windowRoot`, decodes each

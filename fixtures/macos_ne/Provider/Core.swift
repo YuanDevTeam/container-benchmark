@@ -87,18 +87,9 @@ final class BenchmarkCore {
             "ipv6", "proxy-groups", "dns", "hosts", "sniffer", "tun", "tls", "rules", "proxies",
         ]
         let tunFields: Set<String> = ["enable", "mtu", "auto-route", "auto-detect-interface", "dns-hijack"]
-        // VLESS transport and security flags from the owned catalogue factories.
-        let vlessFields: Set<String> = [
-            "type", "name", "server", "port", "uuid", "udp", "tls", "network", "packet-encoding",
-            "servername", "alpn", "reality-opts", "jls-opts", "ech-opts", "xhttp-opts",
-            "ws-opts", "grpc-opts", "http-opts", "skip-cert-verify", "fingerprint",
-            "client-fingerprint", "name-cert-verify", "smux", "certificate", "private-key",
-            "flow", "encryption", "mptcp", "shadow-tls-opts",
-        ]
         guard Set(config.keys).isSubset(of: coreFields), Set(tunConfig.keys).isSubset(of: tunFields),
               let nodes = config["proxies"] as? [[String: Any]], nodes.count == 1,
-              let node = nodes.first, Set(node.keys).isSubset(of: vlessFields),
-              node["type"] as? String == "vless", let name = node["name"] as? String, name == "edge",
+              let node = nodes.first, let name = node["name"] as? String, name == "edge",
               node["server"] as? String == peer, let port = node["port"] as? Int,
               launch.proxyEndpointPorts?.contains(port) == true,
               groups.count == 2, Set(groups.compactMap { $0["name"] as? String }) == ["CN", "OTHER"],
@@ -110,9 +101,9 @@ final class BenchmarkCore {
               rules[0] == "GEOSITE,cn,CN", rules[2] == "GEOIP,cn,REJECT",
               hosts.keys.contains(where: { rules[1] == "DOMAIN,\($0),REJECT" }),
               Set(rules[3..<5]) == Set(hosts.values.map { "IP-CIDR,\($0)/32,OTHER,no-resolve" }) else {
-            throw TestFailure("PROXY requires the exact owned VLESS peer and CN/OTHER split")
+            throw TestFailure("PROXY requires the exact owned peer and CN/OTHER split")
         }
-        try OwnedProxyNode.requireTransportOptions(node)
+        try OwnedProxyNode.validate(node)
         if node["certificate"] != nil || node["private-key"] != nil {
             guard let cert = node["certificate"] as? String, cert.hasPrefix("-----BEGIN CERTIFICATE-----"),
                   let key = node["private-key"] as? String,
@@ -154,12 +145,105 @@ final class BenchmarkCore {
 }
 
 enum OwnedProxyNode {
-    static func requireTransportOptions(_ node: [String: Any]) throws {
+    private static let commonFields: Set<String> = ["type", "name", "server", "port", "udp"]
+    private static let protocolFields: [String: Set<String>] = [
+        "vless": [
+            "uuid", "tls", "network", "packet-encoding", "servername", "alpn", "reality-opts",
+            "jls-opts", "ech-opts", "xhttp-opts", "ws-opts", "grpc-opts", "http-opts",
+            "skip-cert-verify", "fingerprint", "client-fingerprint", "name-cert-verify", "smux",
+            "certificate", "private-key", "flow", "encryption", "mptcp", "shadow-tls-opts",
+        ],
+        "socks5": ["tls", "name-cert-verify", "fingerprint", "skip-cert-verify"],
+        "anytls": ["password", "sni", "fingerprint", "skip-cert-verify"],
+        "ss": ["cipher", "password", "udp-over-tcp", "udp-over-tcp-version", "plugin", "plugin-opts"],
+        "trojan": [
+            "password", "sni", "fingerprint", "skip-cert-verify", "network", "alpn", "ws-opts", "grpc-opts",
+        ],
+        "vmess": [
+            "uuid", "alterId", "cipher", "tls", "servername", "fingerprint", "skip-cert-verify",
+            "network", "alpn", "packet-encoding", "ws-opts", "grpc-opts", "http-opts", "h2-opts",
+        ],
+    ]
+    private static let fixtureIdentity = "fixture.invalid"
+
+    static func validate(_ node: [String: Any]) throws {
+        guard let type = node["type"] as? String, let fields = protocolFields[type],
+              Set(node.keys).isSubset(of: commonFields.union(fields)) else {
+            throw TestFailure("Unsupported owned PROXY protocol or fields")
+        }
+        try requireTransportOptions(node)
+        if type == "vless" { return }
+        try requireFixtureTLS(node)
+        if type == "ss" { try requireShadowsocksPlugin(node) }
+        if let raw = node["ws-opts"], let options = raw as? [String: Any],
+           let headers = options["headers"], headers as? [String: String] != ["Host": fixtureIdentity] {
+            throw TestFailure("PROXY WebSocket headers must identify the fixture")
+        }
+        if let raw = node["http-opts"], let options = raw as? [String: Any],
+           options["headers"] as? [String: [String]] != ["Host": [fixtureIdentity]] {
+            throw TestFailure("PROXY HTTP camouflage must identify the fixture")
+        }
+        if let raw = node["h2-opts"], let options = raw as? [String: Any],
+           options["host"] as? [String] != [fixtureIdentity] {
+            throw TestFailure("PROXY H2 authority must identify the fixture")
+        }
+    }
+
+    private static func requireFixtureTLS(_ options: [String: Any]) throws {
+        for field in ["sni", "servername", "name-cert-verify"] {
+            if let raw = options[field], raw as? String != fixtureIdentity {
+                throw TestFailure("PROXY TLS name must identify the fixture")
+            }
+        }
+        if let raw = options["fingerprint"] {
+            guard let pin = raw as? String, pin.utf8.count == 64,
+                  pin.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                throw TestFailure("PROXY TLS requires a bounded fixture pin")
+            }
+        }
+        if let raw = options["skip-cert-verify"], raw as? Bool != false {
+            throw TestFailure("PROXY TLS certificate verification must stay enabled")
+        }
+    }
+
+    private static func requireShadowsocksPlugin(_ node: [String: Any]) throws {
+        if node["plugin"] == nil && node["plugin-opts"] == nil { return }
+        guard let plugin = node["plugin"] as? String, let options = node["plugin-opts"] as? [String: Any],
+              options["host"] as? String == fixtureIdentity else {
+            throw TestFailure("Shadowsocks plugin must use the owned identity")
+        }
+        let fields = Set(options.keys)
+        switch plugin {
+        case "shadow-tls":
+            guard fields == ["host", "version", "password", "fingerprint", "skip-cert-verify"],
+                  options["version"] as? Int == 3, let password = options["password"] as? String,
+                  !password.isEmpty, password.utf8.count <= 256 else {
+                throw TestFailure("Unsupported owned ShadowTLS options")
+            }
+            try requireFixtureTLS(options)
+        case "obfs":
+            guard fields == ["host", "mode"], let mode = options["mode"] as? String,
+                  ["http", "tls"].contains(mode) else {
+                throw TestFailure("Unsupported owned obfs options")
+            }
+        case "v2ray-plugin":
+            guard fields == ["host", "mode", "path", "mux", "tls"],
+                  options["mode"] as? String == "websocket", options["path"] as? String == "/interop-ss-plugin/",
+                  options["mux"] as? Bool == true, options["tls"] as? Bool == false else {
+                throw TestFailure("Unsupported owned WebSocket plugin options")
+            }
+        default:
+            throw TestFailure("Unsupported owned Shadowsocks plugin")
+        }
+    }
+
+    private static func requireTransportOptions(_ node: [String: Any]) throws {
         let optionFields: [String: Set<String>] = [
             "ws-opts": ["path", "headers", "max-early-data", "early-data-header-name",
                         "v2ray-http-upgrade", "v2ray-http-upgrade-fast-open"],
             "grpc-opts": ["grpc-service-name"],
             "http-opts": ["method", "path", "headers"],
+            "h2-opts": ["host", "path"],
             "reality-opts": ["public-key", "short-id"],
             "jls-opts": ["username", "password"],
             "shadow-tls-opts": ["version", "password"],

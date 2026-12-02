@@ -1,6 +1,6 @@
 # 验证场景与验收口径
 
-既有 Linux 网络验收业务使用隔离容器中的真实 raw-IP TUN，保留 Controller、完整官方 CN GeoData、正常 CLI 与既定服务端选择。[Mac 全负载压力](mac-full-pressure.md) 定义 macOS NE 真实 utun 验收，提供 DIRECT 实测和全量离线编排入口。Linux Mihomo real-TUN 提供独立的协议容量参考。当前默认只使用 1 Gbps。实测结论按负载、执行路径和版本分别记录，历史结果保留原有身份。
+既有 Linux 网络验收业务使用隔离容器中的真实 raw-IP TUN，保留 Controller、完整官方 CN GeoData、正常 CLI 与既定服务端选择。MITM＋JS 主矩阵使用 1 Gbps，macOS 另有 100 Mbps 弱网内存专项。实测结论按负载、执行路径和版本记录。 [MITM＋JS 综合压测](mac-full-pressure.md)
 
 ## 场景分层
 
@@ -20,9 +20,7 @@
 
 ## 性能参考与独立必要门禁
 
-下表的 950 Mbps 与既有 Linux 负载合同保持原范围。`mac-compound-http-https-udp-1000-mitm-js-ne-v1` 独立使用公共 Rust 发生器：`js`／`mixed` 都提供相同 1 Gbps 综合负载，默认有效吞吐≥800 Mbps、适用的加权 UDP 丢包≤1%，整个 macOS NE `phys_footprint`≤45 MiB。其完整性、实际处理、TLS、严格 DNS、原站封账、CN 路由、输入身份及正常 Stop／join／清理均为独立必要门禁，有限 P0 不授予完整窗口资格。全量目录的 175 个 profile 分别运行两种模式，共 350 个主窗口、27 组、6 轮。详见该版本的[公开合同与入口](mac-full-pressure.md)。
-
-该版本的 Linux Mihomo fallback 使用同一公共 Rust 负载源码和冻结 h2、真实 TUN／内核 socket，以及 `off` 原文协议处理。平台、栈、调度和处理能力差异单列。`mihomo-actual-io-v1` 只使用实际接收吞吐和 UDP 丢包率，免除内容、完整性及 DNS 配额门禁。未发送业务包单列，丢包率分母使用实际发送包数。有效参考要求计数、窗口、路由、所属路径、时钟／封账、可信二进制和 owner 正常退出证据。Linux RSS 仅作观测。详细计量、生命周期及历史边界见[参考合同](mac-full-pressure.md#linux-mihomo-协议容量参考)。
+下表适用于既有 Linux 传输压力。MITM＋JS 主矩阵、macOS 弱网专项及主矩阵的 Mihomo 容量参考使用独立合同。 [MITM＋JS 综合压测](mac-full-pressure.md)
 
 | 结论 | 关注内容 | 与其他结论的关系 |
 | --- | --- | --- |

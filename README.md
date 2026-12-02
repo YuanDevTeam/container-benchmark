@@ -162,7 +162,7 @@ CA 使用独立 `0600`材料文件，不安装系统信任，私钥随临时资�
 `http_pressure`默认 streaming 九窗，`--profile h12`为十窗；支持离线`--list`及模式／速率／流量筛选。
 纯 UDP 只验配置隔离，不证明 HTTP／MITM 命中；实际改写、原样回放、业务字节、内容和独立原站封账分别记录。
 该旧 `http_pressure` 范围的主动 rewrite／MITM 没有等价 Mihomo 处理器，等价处理参考验收不适用。
-独立版本的 [Mac 全负载压力](docs/mac-full-pressure.md) 使用公共 Rust 发生器，分别执行 `js`／`mixed` 的 1 Gbps 综合窗口；其默认性能目标为 800 Mbps／适用 UDP 丢包≤1%，整个 macOS NE 的 `phys_footprint`≤45 MiB。该Mac JS范围在精确窗口完成严格优化阶段后使用40%比例差距：吞吐≥min(800,0.6×Mihomo实测)、UDP丢包≤max(1%,min(100%,1.4×Mihomo实测丢包率))；阶段资格及其他门禁保持。显式追加的 Linux Mihomo real-TUN 参考使用 `mihomo-raw-delivery-v1`，只按实际发送／接收载荷和交付比例测量容量，不校验内容或完整性；部分交付与零接收照实计量。Mihomo 使用原文协议处理，不执行 MITM／JS，平台、协议栈和调度差异单列；旧 Linux 950 Mbps、10%阶段及历史判定保持原范围。
+Linux 和 macOS 的 MITM＋JS 主矩阵共用 1 Gbps 综合负载，为每个组合定义纯 JS 和 JS＋内置规则两窗。`linux_compound --list` 与 `mac_full_campaign --list` 可离线列出目录。macOS 另有 100 Mbps 弱网内存专项。运行入口、验收标准和 Mihomo 容量参考见 [MITM＋JS 综合压测](docs/mac-full-pressure.md)。
 
 ECH／GREASE／H3 透明旁路使用 `interop.http_transparency`，除 source／binary／output 外，
 传 `--boring-out /path/to/boring-sys-build/out`和`--boring-include /path/to/boring-sys-build/out/boringssl/include`。
@@ -235,10 +235,6 @@ uv run --locked ruff format --check .
 每个TUN实例只逐条删除带本实例唯一comment的IPv4／IPv6 NAT规则，保留既有及其他实例规则；重复关闭不得重复删除。
 设置与业务异常保留首因；清理或结论持久化失败时保留自有scratch及未回收记录，供原owner恢复。
 
-## macOS 综合压力
-
-`mac_full_campaign --list` 离线列出纯 JS 和 JS 加内置规则窗口。`macos_ne_direct` 使用签名的 macOS NE 测试宿主执行 DIRECT 两窗预检和正式测量。 [Mac 全负载压力](docs/mac-full-pressure.md)
-
 ## MITM＋JS 压测结论（2026-12-02）
 
 Linux DIRECT 与 macOS 弱网专项均使用 Core `228f823`、Linux 来宾 `7.3.7-vole-kata430` 和同一版完整 GeoData（`a2d2ba3b`）。Linux 使用真实 TUN，按 1 Gbps 供给测试两种改写模式。
@@ -259,6 +255,6 @@ macOS 在真实 NE／utun 上以 100 Mbps 综合供给覆盖 175 个组合，每
 | 5 | 52／52 | 35.28 MiB |
 | 6 | 6／6 | 27.61 MiB |
 
-全局最高值出现在 `masque-h3-ip-dns::js`。同组合的混合窗按原条件复测通过，六类慢读均取得有效样本，内存峰值为 31.31 MiB。该窗有效吞吐为 53.28 Mbps，下行 UDP 丢包率为 43.63%，均属弱网观察指标。共享正文预算为 4 MiB，正式构建未采集其占用峰值。
+全局最高值出现在 `masque-h3-ip-dns::js`。HTTP、UDP、DNS、吞吐和恢复情况随弱网结果记录。
 
 逐窗结论保存在本地 `conclusions/apple-weak-228f823-summary.json`，涵盖分阶段内存、业务指标、慢读取证和构建摘要。Linux 两窗的结论保存在 `conclusions/linux-direct-final-v5/`。

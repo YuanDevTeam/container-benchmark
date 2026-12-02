@@ -156,6 +156,7 @@ uv run --locked python -m container_benchmark.http_pressure \
 原站内容与来源及 Stop；可选 library 追加 Linux 无界面 Invoke 宿主合同。
 `http_generations`通过生产 Invoke／Free 验证 CA 与活跃连接的配置代次。测试宿主下载并验证完整插件原文，显式重连后才更新活跃会话。
 CA 使用独立 `0600`材料文件，不安装系统信任，私钥随临时资源删除。
+[Android HTTP JS 功能探针](fixtures/android_http_js/README.md)使用同一份 Core 插件夹具，覆盖离线 Invoke、JNI、真实 TUN 上的 HTTP/H1 与 HTTPS/H1/H2，以及重连和 Stop。
 `http_experience`与`http_body_experience`使用同样的 source／binary／output 参数，
 分别验证五状态日常／少量慢连接，以及四个 H1／H2 正文有限任务；有限体验不套用定速性能门槛。
 

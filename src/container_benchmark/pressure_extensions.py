@@ -8,6 +8,7 @@ from copy import deepcopy
 from .inputs import save
 from .interop import quic_clients, ss_plugins
 from .interop.ss_plugin_namespace import HOST as PLUGIN_GATEWAY
+from .port_budget import realm_fixed_ports
 
 
 def profiles(profile_type):
@@ -107,7 +108,7 @@ def configure(profile, root, peer, pin):
         save(path, config)
         path.chmod(0o600)
         return node, commands[1:]
-    control, stun = base + 2, base + 3
+    control, stun = realm_fixed_ports(case)
     path = root / "peer/config.json"
     config = json.loads(path.read_text())
     local = getattr(peer, "source_ipv4", peer.ipv4)

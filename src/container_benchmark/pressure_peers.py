@@ -24,7 +24,7 @@ from .inputs import (
 )
 from .interop import mihomo_interop as reference
 from .peer_buffers import RECEIVE_BYTES, receive_buffer_profile
-from .port_budget import validate_profile_ports
+from .port_budget import masque_dns_port, validate_profile_ports
 from .pressure_peer_health import MAX_PROCESSES, bounded_text, read_json
 from .protocol_peer import COVER_PORT, PORT, _reality_keys
 from .server_vm import ServerGuest
@@ -170,6 +170,7 @@ class PeerLab:
         origins=(),
         names=None,
         guest_root="/work",
+        apple_container=False,
     ):
         self.root, self.guest, self.pin, self.dns = (
             root,
@@ -179,6 +180,7 @@ class PeerLab:
         )
         self.origins, self.names = tuple(origins), dict(names or {})
         self.guest_root = guest_root
+        self.apple_container = apple_container
         self.identities = {}
         self.active = False
         self.identity_expected = None
@@ -383,9 +385,60 @@ class PeerLab:
                 )
         return result
 
+    def _prepare_prebuilt_native(self, backend):
+        from .prebuilt_peer import EXECUTABLES, verify
+
+        receipt = verify(self.root / "artifacts", backend)
+        identity = {
+            "binary_sha256": receipt["binarySHA256"],
+            "compiler_version": receipt["compilerVersion"],
+            "official_release_binary": False,
+            "go_toolchain": receipt["buildInputs"]["go_toolchain"],
+            "prebuiltPeer": receipt,
+        }
+        if backend == "masque":
+            from .interop.masque_interop import PEER_SOURCE
+            from .peer_binary_cache import module_versions
+
+            log = self.root / "masque-network-tools.log"
+            self.guest.execute(["nft", "--version"], log, timeout=15)
+            identity.update(
+                peer="Cloudflare extension protocol fixture",
+                official_public_libraries=module_versions(
+                    PEER_SOURCE,
+                    {
+                        "quic-go": "github.com/quic-go/quic-go",
+                        "connect-ip-go": "github.com/quic-go/connect-ip-go",
+                        "golang.org/x/net": "golang.org/x/net",
+                    },
+                ),
+                sources=receipt["buildInputs"]["sources"],
+                nftables_runtime_version=log.read_text().strip(),
+                peer_scope=(
+                    "Cloudflare extension fixture using official public libraries; "
+                    "not a WARP deployment"
+                ),
+            )
+        else:
+            log = self.root / "wireguard-version.log"
+            self.guest.execute(
+                ["/work/artifacts/" + EXECUTABLES[backend], "--version"],
+                log,
+                timeout=30,
+            )
+            identity.update(
+                receipt["source"],
+                official_stable_source=True,
+                runtime_version=log.read_text().strip(),
+            )
+        self.identities[backend] = identity
+        return identity
+
     def prepare(self, backend):
         if backend in self.identities:
             return self.identities[backend]
+        if self.apple_container and backend in ("masque", "wireguard"):
+            return self._prepare_prebuilt_native(backend)
         from .interop import native_peer_releases as releases
         from .interop.extended_interop import official_caddy, official_v2ray
         from .interop.mieru_interop import official_mieru
@@ -553,6 +606,7 @@ class PeerLab:
             self.dns,
             origins=self.origins,
             names=self.names,
+            apple_container=self.apple_container,
         )
         # The owner keeps tools prepared for this guest across profile changes.
         worker.identities = self.identities
@@ -673,15 +727,33 @@ class PeerLab:
             node = reference.node(case, self.guest.ipv4, self.pin)
         else:
             case = deepcopy(profile.case)
-            commands = reference._configure_peer(
-                profile.backend,
-                [case],
-                self.root,
-                self.guest,
-                self.pin,
-                self.guest,
-                allowed_origin_ips=tuple(origin.ipv4 for origin in self.origins),
-            )
+            origins = tuple(origin.ipv4 for origin in self.origins)
+            if (
+                self.apple_container
+                and profile.backend == "tuic"
+                and self.identities["tuic"].get("release") == "v2.0.0"
+            ):
+                from .interop import tuic_interop
+
+                commands = tuic_interop.configure(
+                    [case],
+                    self.root,
+                    self.guest.ipv4,
+                    self.pin,
+                    self.guest,
+                    allowed_origin_ips=origins,
+                    mac_udp_destinations=profile.udp_destinations,
+                )
+            else:
+                commands = reference._configure_peer(
+                    profile.backend,
+                    [case],
+                    self.root,
+                    self.guest,
+                    self.pin,
+                    self.guest,
+                    allowed_origin_ips=origins,
+                )
             node = reference.node(
                 case, self.guest.ipv4, self.pin, root=self.root / "cases/profile"
             )
@@ -795,8 +867,6 @@ class PeerLab:
         """Publish client ingress only, excluding observers and helper listeners."""
         public = set(feature_ports)
         case = profile.case or {}
-        if case.get("pressure_extension") == "quic" and case.get("realm"):
-            public.add(case.get("pressure_aux_base", 36000) + 3)  # STUN
         tcp = (
             {port for command in commands for port in command.get("ready_ports", ())}
             | {command.get("ready_port") for command in commands}
@@ -912,7 +982,11 @@ class PeerLab:
             raise ValueError("MASQUE pressure requires both owned origins")
         targets = {origin.ipv4: origin.ipv4 for origin in self.origins} | self.names
         instance = profile.case.get("pressure_instance")
-        dns_port = profile.case.get("pressure_aux_base", native.DNS_PORT - 4) + 4
+        dns_port = (
+            masque_dns_port(profile.case)
+            if profile.case.get("node_dns")
+            else native.DNS_PORT
+        )
         commands = native.configure(
             [profile.case],
             self.root,
@@ -1253,7 +1327,15 @@ def lab(
                 "applied": True,
                 "source": "vm-role-readback",
             }
-        owner = PeerLab(directory, guest, pin, dns, origins=origins, names=names)
+        owner = PeerLab(
+            directory,
+            guest,
+            pin,
+            dns,
+            origins=origins,
+            names=names,
+            apple_container=apple_container,
+        )
         try:
             yield owner
         finally:

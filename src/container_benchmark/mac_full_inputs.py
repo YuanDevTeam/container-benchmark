@@ -28,7 +28,12 @@ from .mac_full_plan import (
     manifest_for_profile,
 )
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
-from .port_budget import validate_case_ports, validate_profiles_ports
+from .port_budget import (
+    masque_dns_port,
+    realm_fixed_ports,
+    validate_case_ports,
+    validate_profiles_ports,
+)
 
 BRANCHES = ("hit", "miss")
 DEFAULT_PORTS = {
@@ -96,9 +101,7 @@ def _realm_endpoint_roles(
     options = node.get("realm-opts")
     if not isinstance(options, dict) or options.get("enable") is not True:
         raise ValueError("Realm node requires its selected active control options")
-    base = case.get("pressure_aux_base", 36000)
-    # The complete profile preflight has already bounded this auxiliary base.
-    control, stun = base + 2, base + 3
+    control, stun = realm_fixed_ports(case)
     peer = _private_ipv4(proxy_endpoint_ipv4 or expected_sources["hit"])
     if (
         expected_sources["miss"] != expected_sources["hit"]
@@ -112,10 +115,37 @@ def _realm_endpoint_roles(
         "inactiveFallback": {"server": "203.0.113.250", "port": 1},
         # Ephemeral guest addresses belong to the hashed execution inputs.
         # Semantic scope identities retain their verified role and fixed port.
+        "businessListener": {"owner": "owned-peer", "port": case["port"]},
         "control": {"scheme": "https", "owner": "owned-peer", "port": control},
         "stun": [{"owner": "owned-peer", "port": stun}],
-        "fixedCandidateCoverage": "declared-listener-and-control-only",
+        "fixedCandidateCoverage": "declared-listener-control-and-stun",
         "negotiatedBusinessEndpoints": "REQUIRES_RUNTIME_PROOF",
+    }
+
+
+def _masque_dns_endpoint_roles(profile, node, source):
+    """Bind the selected node's one optional in-tunnel resolver."""
+    if profile.backend != "masque":
+        return None
+    case = profile.case or {}
+    if not case.get("node_dns"):
+        if "dns" in node or "remote-dns-resolve" in node:
+            raise ValueError("MASQUE node does not declare an owned resolver")
+        return None
+    port = masque_dns_port(case)
+    address = f"{_private_ipv4(source)}:{port}"
+    scheme = "udp" if case.get("connect_ip") else "tcp"
+    endpoint = address if scheme == "udp" else "tcp://" + address
+    if (
+        node.get("type") != "masque"
+        or node.get("port") != case["port"]
+        or node.get("remote-dns-resolve") is not True
+        or node.get("dns") != [endpoint]
+    ):
+        raise ValueError("MASQUE DNS differs from the owned peer resolver")
+    return {
+        "kind": "owned-masque-node-dns-v1",
+        "dns": {"scheme": scheme, "owner": "owned-peer", "port": port},
     }
 
 
@@ -300,7 +330,7 @@ def prepare(
     if (profile.name == "direct") != (proxy_node is None):
         raise ValueError("each proxy profile requires its actual staged node")
     node_ports = ()
-    realm_roles = None
+    endpoint_roles = None
     if proxy_node is not None:
         if (
             not isinstance(proxy_node, dict)
@@ -309,11 +339,15 @@ def prepare(
         ):
             raise ValueError("staged proxy node requires its actual name")
         node_ports = validate_case_ports(proxy_node)
-        realm_roles = _realm_endpoint_roles(
+        endpoint_roles = _realm_endpoint_roles(
             profile, proxy_node, node_ports, expected_sources, proxy_endpoint_ipv4
         )
-        if realm_roles is not None:
-            node_ports = (realm_roles["control"]["port"],)
+        if endpoint_roles is not None:
+            node_ports = (
+                endpoint_roles["businessListener"]["port"],
+                endpoint_roles["control"]["port"],
+                endpoint_roles["stun"][0]["port"],
+            )
         elif "port" in proxy_node:
             port = proxy_node["port"]
             if (
@@ -324,6 +358,14 @@ def prepare(
                 raise ValueError("staged node requires a concrete primary port")
             if port:
                 node_ports = (*node_ports, port)
+        if profile.backend == "masque":
+            if expected_sources["hit"] != expected_sources["miss"]:
+                raise ValueError("MASQUE requires a common owned peer resolver")
+            endpoint_roles = _masque_dns_endpoint_roles(
+                profile, proxy_node, expected_sources["hit"]
+            )
+            if endpoint_roles is not None:
+                node_ports = (*node_ports, endpoint_roles["dns"]["port"])
         if not node_ports or not set(node_ports) <= set(profile_ports):
             raise ValueError(
                 "actual proxy candidates differ from the pre-resource preflight"
@@ -661,7 +703,7 @@ def prepare(
             "declaredCandidates": list(profile_ports),
             "actualCandidates": sorted(set(node_ports)),
             "maximumCandidatePorts": 50,
-            **({"endpointRoles": realm_roles} if realm_roles is not None else {}),
+            **({"endpointRoles": endpoint_roles} if endpoint_roles is not None else {}),
         },
         "geoData": {
             "revision": revision,

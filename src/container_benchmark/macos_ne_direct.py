@@ -31,6 +31,7 @@ from .mac_http_h2_source import h2_source
 from .macos_ne_host_build import PROVIDER_ID, registered_provider
 from .macos_ne_isolation import NetworkIsolation, _route_lookup
 from .paths import BENCHMARK_ROOT
+from .port_budget import validate_profile_ports
 from .pressure_catalog import catalogue
 from .processes import OwnedProcess
 from .server_vm import CONFIG_ENV, resolve_configuration
@@ -155,9 +156,16 @@ def _server_artifacts(origin, peers, machine):
         origin = (origin / platform / "mac-full-origin").resolve(strict=True)
     if peers is not None and (peers / platform).is_dir():
         peers = peers / platform
+    receipts = {
+        name + "-build.json" for name in macos_ne_proxy.NATIVE_EXECUTABLES.values()
+    }
     for binary in (origin, *(peers.iterdir() if peers is not None else ())):
         if not binary.is_file():
-            raise ValueError(f"{binary.name} is not a server executable")
+            raise ValueError(f"{binary.name} is not a server executable or receipt")
+        if binary != origin and binary.name in receipts:
+            if binary.is_symlink() or not 0 < binary.stat().st_size <= 128 * 1024:
+                raise ValueError(f"{binary.name} is not a bounded peer receipt")
+            continue
         with binary.open("rb") as stream:
             header = stream.read(64)
         if (
@@ -569,7 +577,7 @@ def run_window(
         if profile.name == "direct"
         else {},
         "driverProcess": {},
-        "portPreflightBeforeResources": True,
+        "portPreflightBeforeResources": False,
         "inputVerification": {"before": False, "after": False},
         "isolation": {"checks": 0, "restored": False},
         "environment": platform_id
@@ -595,12 +603,18 @@ def run_window(
     }
     prepared = manifest = None
     try:
+        record["candidatePorts"] = list(validate_profile_ports(profile))
+        record["portPreflightBeforeResources"] = True
+        container_image = getattr(args, "apple_container_image", None)
         peer_executables = (
-            macos_ne_proxy.required_executables(profile, args.peer_artifact_inventory)
+            macos_ne_proxy.required_executables(
+                profile,
+                args.peer_artifact_inventory,
+                apple_container=container_image is not None,
+            )
             if profile.name != "direct"
             else None
         )
-        container_image = getattr(args, "apple_container_image", None)
         physical_interface = args.physical_interface
         if guard is not None:
             baseline = guard.preflight()
@@ -643,7 +657,8 @@ def run_window(
                         record=record["peer"],
                     )
                 )
-                record["candidatePorts"] = record["peer"]["candidatePorts"]
+                if record["peer"]["candidatePorts"] != record["candidatePorts"]:
+                    raise ValueError("live peer port scope differs from preflight")
                 record["proxyOriginSourceIPv4"] = peer["originSources"]
             if container_image:
                 guard = _container_guard(addresses, sources, peer, record)

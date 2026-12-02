@@ -138,6 +138,30 @@ def validate_case_ports(case, *, defaults=(), require_hopping=False):
     return bounded_ports(*candidates, require_hopping=hopping)
 
 
+def _auxiliary_base(case, default):
+    base = case.get("pressure_aux_base", default)
+    if type(base) is not int or not 1024 <= base <= 65531:
+        raise ValueError("pressure auxiliary port range is invalid")
+    return base
+
+
+def realm_fixed_ports(case):
+    base = _auxiliary_base(case, 36000)
+    ports = (base + 2, base + 3)
+    if case["port"] in ports:
+        raise ValueError("Realm control and STUN require distinct listener ports")
+    return ports
+
+
+def masque_dns_port(case):
+    from .interop.masque_interop import DNS_PORT
+
+    port = _auxiliary_base(case, DNS_PORT - 4) + 4
+    if case["port"] == port:
+        raise ValueError("MASQUE DNS requires a separate listener port")
+    return port
+
+
 def validate_profile_ports(profile):
     """Preflight complete proxy candidates, including actual fixed primaries.
 
@@ -160,13 +184,10 @@ def validate_profile_ports(profile):
         case.setdefault("port", 24530)
     defaults = (case["port"],) if "port" in case else ()
     candidates = validate_case_ports(case, defaults=defaults)
-    # The Realm factory rebases its actual client control endpoint before
-    # serving. Keep that concrete proxy endpoint in the pre-resource union.
     if case.get("pressure_extension") == "quic" and case.get("realm"):
-        base = case.get("pressure_aux_base", 36000)
-        if type(base) is not int or not 1024 <= base <= 65531:
-            raise ValueError("pressure auxiliary port range is invalid")
-        candidates = bounded_ports(candidates, base + 2)
+        candidates = bounded_ports(candidates, realm_fixed_ports(case))
+    elif profile.backend == "masque" and case.get("node_dns"):
+        candidates = bounded_ports(candidates, masque_dns_port(case))
     if profile.backend == "direct":
         if candidates:
             raise ValueError("DIRECT cannot declare proxy candidate ports")

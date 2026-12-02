@@ -51,6 +51,27 @@ def guest_image(guest):
     return image
 
 
+def build_inputs(name, image, sources, toolchain, *, package=".", test=False):
+    return {
+        "name": name,
+        "image": image,
+        "sources": sources,
+        "go_toolchain": {key: toolchain[key] for key in ("version", "archive_sha256")},
+        "package": package,
+        "test": test,
+        "flags": (["-mod=readonly"] if "go.mod" in sources else []) + ["-trimpath"],
+        "cgo_enabled": False,
+        "architecture": architecture(),
+    }
+
+
+def build_key(inputs):
+    return (
+        "go-peer-binary:"
+        + hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    )
+
+
 def prepare(
     root,
     image,
@@ -79,19 +100,9 @@ def prepare(
     go = {key: toolchain[key] for key in ("version", "archive_sha256")}
     if sha256(archive) != go["archive_sha256"]:
         raise ValueError("Go peer toolchain archive identity differs")
-    inputs = {
-        "name": name,
-        "image": image,
-        "sources": source_files(source),
-        "go_toolchain": go,
-        "package": package,
-        "test": test,
-        "flags": (["-mod=readonly"] if (source / "go.mod").is_file() else [])
-        + ["-trimpath"],
-        "cgo_enabled": False,
-        "architecture": architecture(),
-    }
-    key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    inputs = build_inputs(
+        name, image, source_files(source), go, package=package, test=test
+    )
 
     def build(staging):
         work = root / (name + "-builder-" + uuid.uuid4().hex[:8])
@@ -162,7 +173,7 @@ def prepare(
     artifacts = root / "artifacts"
     artifacts.mkdir(exist_ok=True)
     identity = daily(
-        "go-peer-binary:" + key, build, directory=artifacts.resolve(), immutable=True
+        build_key(inputs), build, directory=artifacts.resolve(), immutable=True
     )
     _check_binary(artifacts / name)
     if source_files(source) != inputs["sources"]:

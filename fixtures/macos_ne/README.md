@@ -46,8 +46,9 @@ The staging envelope contains `runID`, `coreConfig`, `geoIPBase64`,
 captured origin and synthetic DNS routes. The Provider verifies the single
 owned proxy node and its protocol-specific fields, the CN/OTHER split, and the
 DIRECT DNS relay on the selected physical interface. XHTTP download inherits
-the same owned endpoint. Startup status reports the
-accepted peer scope. Optional `tunnelRemoteIPv4` selects a noncaptured lab peer.
+the same owned endpoint. Realm control and STUN, and optional MASQUE node DNS,
+use the frozen ports on the selected peer. Startup status reports the accepted
+peer scope. Optional `tunnelRemoteIPv4` selects a noncaptured lab peer.
 Optional `maxSessionSeconds` bounds the Provider session. The App writes a
 fresh 0700 window directory under its entitled `windowRoot`, decodes each
 GeoData file exactly and sets the Core `dataDir` to the staged `inputs` folder.

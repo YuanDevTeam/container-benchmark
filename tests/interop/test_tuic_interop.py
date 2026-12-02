@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from container_benchmark import download_cache
 from container_benchmark import guest_architecture as arch
@@ -38,6 +38,49 @@ def elf():
 
 
 class OfficialTuicTests(unittest.TestCase):
+    def test_mac_tuic_v2_restricts_private_origin_egress_before_start(self):
+        case = dict(reference.cases(["tuic"])[0], backend="tuic")
+        origins = ("192.168.65.2", "192.168.65.3")
+        guest = SimpleNamespace(
+            ipv4="192.168.65.4",
+            guest=SimpleNamespace(role="protocol-peer", record={"network_mode": "nat"}),
+            execute=Mock(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            commands = tuic.configure(
+                [case],
+                root,
+                origins[0],
+                "b" * 64,
+                guest,
+                allowed_origin_ips=origins,
+                mac_udp_destinations=64,
+            )
+            config = json.loads((root / commands[0]["argv"][-1][6:]).read_text())
+            rules = (root / "peer/tuic-mac-origins.nft").read_text()
+        self.assertEqual(
+            config["experimental"], {"drop_private": False, "drop_loopback": True}
+        )
+        self.assertEqual(
+            [row["addr"] for row in config["acl"]],
+            [
+                "192.168.65.2/32",
+                "192.168.65.3/32",
+                "*",
+            ],
+        )
+        self.assertEqual(config["acl"][-1]["outbound"], "drop")
+        self.assertEqual(
+            config["acl"][0]["ports"], "tcp/28201,tcp/28202,tcp/28203,udp/28300-28363"
+        )
+        self.assertIn("policy drop", rules)
+        self.assertIn(f"ct direction reply udp sport {case['port']} accept", rules)
+        self.assertIn(
+            "ip daddr { 192.168.65.2, 192.168.65.3 } udp dport 28300-28363", rules
+        )
+        guest.execute.assert_called_once()
+
     def test_latest_stable_excludes_development_and_orders_versions_numerically(self):
         releases = [
             release("v2.0.0-dev7"),

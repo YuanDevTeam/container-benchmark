@@ -18,6 +18,23 @@ from .paths import BENCHMARK_ROOT
 CACHE_ROOT = BENCHMARK_ROOT / ".cache/dependencies"
 
 
+def _entry_name(key):
+    slug = re.sub(r"[^A-Za-z0-9_.-]", "-", key)[:48]
+    return slug + "-" + hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def verified_entry(key, *, root=None):
+    """Open an already verified cache entry without fetching or refreshing it."""
+    root = CACHE_ROOT if root is None else Path(root)
+    entry = root / _entry_name(key)
+    if root.is_symlink() or root.parent.is_symlink() or entry.is_symlink():
+        raise ValueError("unsafe prebuilt dependency cache path")
+    record = _record(entry, key)
+    if record is None:
+        raise ValueError(f"verified prebuilt dependency is unavailable: {key}")
+    return record, entry / record["payload"]
+
+
 def today() -> str:
     """Use the host's local calendar day, not a rolling 24-hour timeout."""
     return date.today().isoformat()
@@ -185,8 +202,7 @@ def _daily(
     if root.is_symlink() or root.parent.is_symlink():
         raise ValueError("unsafe shared dependency cache directory")
     root.mkdir(parents=True, exist_ok=True)
-    slug = re.sub(r"[^A-Za-z0-9_.-]", "-", key)[:48]
-    entry = root / (slug + "-" + hashlib.sha256(key.encode()).hexdigest()[:16])
+    entry = root / _entry_name(key)
     if entry.is_symlink():
         raise ValueError("unsafe shared dependency entry")
     entry.mkdir(exist_ok=True)

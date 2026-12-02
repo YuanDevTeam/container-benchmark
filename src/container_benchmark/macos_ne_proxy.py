@@ -6,9 +6,10 @@ import ipaddress
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import mac_full_peer, mac_full_runtime
+from . import mac_full_inputs, mac_full_peer, mac_full_runtime
 from .geodata import witnesses
 from .port_budget import validate_case_ports, validate_profile_ports
+from .prebuilt_peer import EXECUTABLES as NATIVE_EXECUTABLES
 from .pressure_catalog import catalogue
 from .pressure_peer_health import file_identity
 
@@ -37,15 +38,19 @@ def artifact_inventory(source):
     return {path.name: file_identity(path)["sha256"] for path in entries}
 
 
-def required_executables(profile, inventory):
-    if profile.backend in ("masque", "wireguard"):
+def required_executables(profile, inventory, *, apple_container=False):
+    native = NATIVE_EXECUTABLES.get(profile.backend)
+    if native is not None and not apple_container:
         raise ValueError(
             f"{profile.name}: {profile.backend} requires a VM peer adapter for "
             "an attested prebuilt server; the current builder needs a container image"
         )
-    if profile.backend not in PEER_EXECUTABLES:
-        raise ValueError(f"{profile.name}: unsupported macOS proxy peer backend")
-    names = {"mihomo", *PEER_EXECUTABLES[profile.backend]}
+    if native is not None:
+        names = {"mihomo", native, native + "-build.json"}
+    else:
+        if profile.backend not in PEER_EXECUTABLES:
+            raise ValueError(f"{profile.name}: unsupported macOS proxy peer backend")
+        names = {"mihomo", *PEER_EXECUTABLES[profile.backend]}
     if (profile.case or {}).get("ech") and profile.backend == "custom":
         names.add("xray")
     if missing := names - inventory.keys():
@@ -95,6 +100,38 @@ def _scope(vm_config):
 def peer_ipv4(vm_config):
     """Return the exact protected peer ingress from already resolved settings."""
     return _scope(vm_config)[1]
+
+
+def _require_node_endpoints(profile, node, ingress, source, publication, peer_ports):
+    node_ports = validate_case_ports(node)
+    roles = mac_full_inputs._realm_endpoint_roles(
+        profile, node, node_ports, dict.fromkeys(("hit", "miss"), source), ingress
+    )
+    if roles is not None:
+        if (
+            roles["businessListener"]["port"] not in publication["udp"]
+            or roles["control"]["port"] not in publication["tcp"]
+            or roles["stun"][0]["port"] not in publication["udp"]
+        ):
+            raise ValueError("Realm lacks its owned business, control or STUN listener")
+        return roles
+    if (
+        node.get("server") != ingress
+        or type(node.get("port")) is not int
+        or node["port"] not in peer_ports
+        or not set(node_ports) <= set(peer_ports)
+    ):
+        raise ValueError("the staged node differs from the launched proxy")
+    roles = mac_full_inputs._masque_dns_endpoint_roles(profile, node, source)
+    if roles is not None:
+        dns = roles["dns"]
+        transport = "tcp" if profile.case.get("network") == "h2" else "udp"
+        if (
+            node["port"] not in publication[transport]
+            or dns["port"] not in publication[dns["scheme"]]
+        ):
+            raise ValueError("MASQUE lacks its owned node DNS listener")
+    return roles
 
 
 @contextmanager
@@ -195,13 +232,11 @@ def serving(
         )
         if set(publication) != {"tcp", "udp"} or peer_ports != list(candidates):
             raise ValueError("the launched proxy differs from its frozen ports")
-        if (
-            node.get("server") != ingress
-            or type(node.get("port")) is not int
-            or node["port"] not in peer_ports
-            or not set(validate_case_ports(node)) <= set(peer_ports)
-        ):
-            raise ValueError("the staged node differs from the launched proxy")
+        roles = _require_node_endpoints(
+            profile, node, ingress, source, publication, peer_ports
+        )
+        if roles is not None:
+            record["endpointRoles"] = roles
         if record["stagedClientTLS"]:
             raise ValueError("the current macOS test host requires inline client TLS")
         record.update(peerIngressIPv4=ingress, peerSourceIPv4=source)

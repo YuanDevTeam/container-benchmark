@@ -148,34 +148,40 @@ def _reused_networks(direct, proxy):
     }
     if not dhcp and len(origin_ips) != 2:
         raise ValueError("reused VM origins require distinct IPv4 addresses")
-    ingress = {"interface": proxy["interface"]}
-    if not dhcp:
-        ingress["ipv4"] = str(ipaddress.IPv4Address(proxy["ingress4"]))
+    interface = proxy["interface"]
+    ingress = None if dhcp else ipaddress.IPv4Address(proxy["ingress4"])
     private = ipaddress.IPv4Network(proxy["private4"])
     clients = proxy["clients4"]
     if not isinstance(clients, list) or not clients:
         raise ValueError("reused VM proxy requires owned client IPv4 addresses")
     sources = {ipaddress.IPv4Address(address) for address in clients}
     if (
-        ingress not in origins
+        not isinstance(interface, str)
+        or interface not in interfaces
+        or (ingress is not None and not _private_ipv4(ingress))
+        or (
+            ingress in origin_ips
+            and {"interface": interface, "ipv4": str(ingress)} not in origins
+        )
         or private.prefixlen != 30
         or not all(_private_ipv4(address) for address in private.hosts())
         or any(address in private for address in origin_ips | sources)
+        or (ingress is not None and (ingress in private or ingress in sources))
     ):
         raise ValueError(
-            "proxy ingress must reuse an origin address with a private /30"
+            "proxy ingress must use an owned interface and a separate private /30"
         )
     if sources & origin_ips or not all(_private_ipv4(address) for address in sources):
         raise ValueError("proxy clients require distinct private IPv4 addresses")
     forward = {
         "kind": "forward",
-        "interface": proxy["interface"],
+        "interface": interface,
         "interfaces": sorted(interfaces),
         "private4": str(private),
         "clients4": sorted(map(str, sources)),
     }
-    if not dhcp:
-        forward["ingress4"] = ingress["ipv4"]
+    if ingress is not None:
+        forward["ingress4"] = str(ingress)
     return {"direct": {"kind": "bind", "bind": origins}, "proxy": forward}
 
 
@@ -669,10 +675,9 @@ class ServerGuest:
 
     def publish(self, *, tcp=(), udp=()):
         if self.record.get("networkMode") == "forward" and (tcp or udp):
-            self._manage(
-                "publish",
-                json.dumps({"tcp": sorted(set(tcp)), "udp": sorted(set(udp))}),
-            )
+            ports = {"tcp": sorted(set(tcp)), "udp": sorted(set(udp))}
+            self._manage("publish", json.dumps(ports))
+            self.record["publishedPorts"] = ports
 
     def select_work(self, directory):
         relative = Path(directory).resolve().relative_to(self.root.resolve()).as_posix()

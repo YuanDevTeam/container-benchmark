@@ -103,6 +103,8 @@ private enum Controller {
                   status["running"] as? Bool == true,
                   status["includedIPv4"] as? [String] == launch.includedIPv4,
                   status["physicalInterface"] as? String == launch.physicalInterface,
+                  status["proxyEndpointIPv4"] as? String == launch.proxyEndpointIPv4,
+                  status["proxyEndpointPorts"] as? [Int] == launch.proxyEndpointPorts,
                   status["mtu"] as? Int == 1500,
                   let interface = status["interfaceName"] as? String,
                   interface.range(of: #"^utun[0-9]+$"#, options: .regularExpression) != nil,

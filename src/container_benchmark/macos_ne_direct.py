@@ -1,4 +1,4 @@
-"""Run the four serial DIRECT windows on an isolated macOS Packet Tunnel.
+"""Run isolated macOS Packet Tunnel pressure windows.
 
 The caller supplies IPv4 aliases already owned by the lab VM. Its DHCP leases
 remain management endpoints. This command changes only its own VPN profile.
@@ -20,10 +20,12 @@ import time
 from contextlib import ExitStack, suppress
 from pathlib import Path
 
-from . import mac_full_inputs, mac_full_runtime, ownership
+from . import mac_full_inputs, mac_full_runtime, macos_ne_proxy, ownership
 from .inputs import redact, save, sha256, source_identity
 from .mac_dns_relay import MacDNSRelay
 from .mac_driver import MacDriverProcess, _json, verify_inputs
+from .mac_full_peer import observe_peer_window
+from .mac_full_plan import build_plan
 from .mac_http_h2_source import h2_source
 from .macos_ne_host_build import PROVIDER_ID, registered_provider
 from .macos_ne_isolation import NetworkIsolation
@@ -200,7 +202,7 @@ def _execute_generator(
     return result
 
 
-def _provider_inputs(host, root, manifest, physical):
+def _provider_inputs(host, root, manifest, physical, proxy=None):
     encoded = {}
     for name, field in (("geoip.dat", "geoIPBase64"), ("geosite.dat", "geoSiteBase64")):
         source = root / "inputs/geodata" / name
@@ -215,6 +217,11 @@ def _provider_inputs(host, root, manifest, physical):
         "fixtureClientIPv4": FIXTURE_CLIENT,
         "fixtureDnsIPv4": FIXTURE_DNS,
     }
+    if proxy is not None:
+        spec.update(
+            proxyEndpointIPv4=proxy["peerIPv4"],
+            proxyEndpointPorts=proxy["peerPorts"],
+        )
     receipt = _command(host, "stage", input_data=json.dumps(spec | encoded).encode())
     window = Path(receipt["windowPath"])
     launch, final = Path(receipt["launchFile"]), Path(receipt["receiptFile"])
@@ -242,9 +249,11 @@ def _wait_restored(guard, baseline, interface):
 
 
 def _run_tunnel(
-    root, host, manifest, binary, physical, guard, baseline, record, epochs
+    root, host, manifest, binary, physical, guard, baseline, record, epochs, proxy=None
 ):
-    window, launch_file, receipt_file = _provider_inputs(host, root, manifest, physical)
+    window, launch_file, receipt_file = _provider_inputs(
+        host, root, manifest, physical, proxy
+    )
     record["providerScratch"] = str(window)
     interface = None
     epoch = None
@@ -254,6 +263,11 @@ def _run_tunnel(
         interface = started["interfaceName"]
         if started.get("runID") != manifest["runID"]:
             raise ValueError("connected test NE run identity differs")
+        if proxy is not None and (
+            started.get("proxyEndpointIPv4") != proxy["peerIPv4"]
+            or started.get("proxyEndpointPorts") != proxy["peerPorts"]
+        ):
+            raise ValueError("connected test NE did not attest the exact peer endpoint")
         epoch = tuple(
             started.get(key)
             for key in ("pid", "processStartSeconds", "processStartMicroseconds")
@@ -335,7 +349,9 @@ def _run_tunnel(
             primary.add_note(f"test NE cleanup: {stop_error}")
 
 
-def run_window(root, args, mode, *, preflight, ne_build, generator_build, guard):
+def run_window(
+    root, args, profile, mode, *, preflight, ne_build, generator_build, guard
+):
     root.mkdir(mode=0o700)
     platform_id = {
         "platform": platform.system(),
@@ -344,7 +360,7 @@ def run_window(root, args, mode, *, preflight, ne_build, generator_build, guard)
     }
     record = {
         "schemaVersion": 1,
-        "profileID": "direct",
+        "profileID": profile.name,
         "processingMode": mode,
         "preflightOnly": preflight,
         "networkExecuted": False,
@@ -352,7 +368,9 @@ def run_window(root, args, mode, *, preflight, ne_build, generator_build, guard)
         "formalGatePassed": False,
         "candidatePorts": [],
         "origins": {},
-        "peer": {"status": "NOT_APPLICABLE", "joined": True},
+        "peer": {"status": "NOT_APPLICABLE", "joined": True}
+        if profile.name == "direct"
+        else {},
         "driverProcess": {},
         "portPreflightBeforeResources": True,
         "inputVerification": {"before": False, "after": False},
@@ -371,12 +389,17 @@ def run_window(root, args, mode, *, preflight, ne_build, generator_build, guard)
             | {
                 "h2Source": generator_build["h2Source"],
                 "sharedSources": generator_build["sharedSources"],
-                "fixtureSources": generator_build["sharedSources"],
+                "fixtureSources": {
+                    "src/" + name: digest
+                    for name, digest in generator_build["sharedSources"].items()
+                },
             },
         },
     }
     prepared = manifest = None
     try:
+        baseline = guard.preflight()
+        record["isolation"]["before"] = baseline.receipt
         with ExitStack() as stack:
             origins = [
                 stack.enter_context(
@@ -392,56 +415,98 @@ def run_window(root, args, mode, *, preflight, ne_build, generator_build, guard)
                 branch: mac_full_runtime.route_source(address, 28201)
                 for branch, address in addresses.items()
             }
-            relay = stack.enter_context(
-                MacDNSRelay(
-                    root / "dns-relay",
-                    sources["hit"],
-                    addresses["hit"],
-                    24004,
-                    backend_interface=args.physical_interface,
+            peer = None
+            if profile.name != "direct":
+                peer = stack.enter_context(
+                    macos_ne_proxy.serving(
+                        root,
+                        profile,
+                        tuple(origin.guest for origin in origins),
+                        vm_config=args.vm_network,
+                        peer_artifacts=args.peer_artifacts,
+                        assets=args.assets,
+                        core_files_root=root / "peer-core-files",
+                        record=record["peer"],
+                    )
                 )
-            )
-            record["dnsRelay"] = relay.record
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as controller:
-                controller.bind(("127.0.0.1", 0))
-                controller_port = controller.getsockname()[1]
-            prepared = mac_full_inputs.prepare(
-                root / "inputs",
-                args.source,
-                catalogue()["direct"],
-                mode,
-                assets=args.assets,
-                revision=args.revision,
-                origin_ipv4=addresses,
-                expected_origin_source_ipv4=sources,
-                dns_upstream=relay.address,
-                dns_socket_priority=6,
-                controller_port=controller_port,
-                preflight_only=preflight,
-            )
-            record["preparation"] = prepared
-            manifest = _json(root / "inputs/manifest.json")
-            for origin in origins:
-                origin.start(prepared, manifest)
-                origin.observe("before")
-            relay.start(manifest["runID"], manifest["compound"]["dnsNonce"])
-            verify_inputs(root / "inputs", prepared)
-            record["inputVerification"]["before"] = True
-            baseline = guard.preflight()
-            record["isolation"]["before"] = baseline.receipt
-            _run_tunnel(
-                root,
-                args.host,
-                manifest,
-                args.generator,
-                args.physical_interface,
-                guard,
-                baseline,
-                record,
-                args.provider_epochs,
-            )
+                record["candidatePorts"] = record["peer"]["candidatePorts"]
+                record["proxyOriginSourceIPv4"] = peer["originSources"]
+            with MacDNSRelay(
+                root / "dns-relay",
+                sources["hit"],
+                addresses["hit"],
+                24004,
+                backend_interface=args.physical_interface,
+            ) as relay:
+                record["dnsRelay"] = relay.record
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as controller:
+                    controller.bind(("127.0.0.1", 0))
+                    controller_port = controller.getsockname()[1]
+                prepared = mac_full_inputs.prepare(
+                    root / "inputs",
+                    args.source,
+                    profile,
+                    mode,
+                    assets=args.assets,
+                    revision=args.revision,
+                    origin_ipv4=addresses,
+                    expected_origin_source_ipv4=peer["originSources"]
+                    if peer
+                    else sources,
+                    proxy_node=peer["node"] if peer else None,
+                    proxy_endpoint_ipv4=peer["peerIPv4"] if peer else None,
+                    dns_upstream=relay.address,
+                    dns_socket_priority=6,
+                    controller_port=controller_port,
+                    preflight_only=preflight,
+                )
+                record["preparation"] = prepared
+                manifest = _json(root / "inputs/manifest.json")
+                for origin in origins:
+                    origin.start(prepared, manifest)
+                    origin.observe("before")
+                relay.start(manifest["runID"], manifest["compound"]["dnsNonce"])
+                verify_inputs(root / "inputs", prepared)
+                record["inputVerification"]["before"] = True
+                observed = observe_peer_window(peer, manifest, "before")
+                if observed["verified"] is not True:
+                    raise ValueError("proxy peer identity failed before the window")
+                baseline = guard.preflight()
+                record["isolation"]["before"] = baseline.receipt
+                try:
+                    _run_tunnel(
+                        root,
+                        args.host,
+                        manifest,
+                        args.generator,
+                        args.physical_interface,
+                        guard,
+                        baseline,
+                        record,
+                        args.provider_epochs,
+                        peer,
+                    )
+                finally:
+                    observe_peer_window(peer, manifest, "after")
             for origin in origins:
                 origin.observe("after")
+            if not preflight and args.reference_build is not None:
+                verify_inputs(root / "inputs", prepared)
+                record["inputVerification"]["after"] = True
+                mac_full_runtime.attach_observations(
+                    record, manifest, actual_sends=True
+                )
+                mac_full_runtime._maybe_reference(
+                    root,
+                    args.reference_image,
+                    manifest,
+                    prepared,
+                    record,
+                    peer,
+                    args.reference_build,
+                    ne_build["binarySHA256"],
+                    origins=tuple(origin.guest for origin in origins),
+                )
         verify_inputs(root / "inputs", prepared)
         record["inputVerification"]["after"] = True
         record["executionStatus"] = "DIAGNOSTIC" if preflight else "MEASURED"
@@ -460,6 +525,13 @@ def run_window(root, args, mode, *, preflight, ne_build, generator_build, guard)
                 mac_full_runtime.attach_observations(
                     record, manifest, actual_sends=True
                 )
+                if preflight and profile.name != "direct":
+                    diagnostic = record["diagnosticCheck"]
+                    diagnostic["checks"]["proxyPeerIdentityAndLifecycle"] = (
+                        record["peer"].get("identityVerified") is True
+                        and record["peer"].get("status") == "PASS"
+                        and record["isolation"]["restored"] is True
+                    )
                 mac_full_runtime.finalize_window(
                     root, manifest, prepared, record, ne_build["binarySHA256"]
                 )
@@ -486,16 +558,58 @@ def main(argv=None):
     parser.add_argument("--physical-interface", required=True)
     parser.add_argument("--mode", choices=("js", "mixed"))
     parser.add_argument("--preflight-only", action="store_true")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--profile", default="direct")
+    selection.add_argument("--first-round", action="store_true")
+    parser.add_argument("--peer-artifacts", type=Path)
+    parser.add_argument("--reference-build", type=Path)
+    parser.add_argument("--reference-image")
     args = parser.parse_args(argv)
+    profiles = catalogue()
+    modes = (args.mode,) if args.mode else ("js", "mixed")
+    if args.first_round:
+        plan = build_plan()
+        first = plan["rounds"][0]
+        formal = [
+            (row["profileID"], row["processingMode"], row["groupID"])
+            for row in plan["windows"]
+            if row["windowID"] in first["windowIDs"]
+            and row["profileID"] != "direct"
+            and row["processingMode"] in modes
+        ]
+        preflights = [formal[0]]
+    else:
+        if args.profile not in profiles:
+            parser.error("unknown pressure profile")
+        formal = [(args.profile, mode, None) for mode in modes]
+        preflights = formal
+    queue = [(True, *row) for row in preflights]
+    if not args.preflight_only:
+        queue.extend((False, *row) for row in formal)
+    proxy = any(profile != "direct" for _, profile, _, _ in queue)
+    if proxy and args.peer_artifacts is None:
+        parser.error("proxy pressure requires the frozen official --peer-artifacts")
+    if bool(args.reference_build) != bool(args.reference_image):
+        parser.error(
+            "a Linux reference requires both --reference-build and --reference-image"
+        )
+    if args.reference_build is not None:
+        args.reference_build = _json(args.reference_build)
     root = mac_full_runtime._run_root(args.root)
     args.host = args.host.resolve(strict=True)
     origin = args.origin.resolve(strict=True)
     args.origin_record = {"binaryPath": str(origin), "binarySHA256": sha256(origin)}
-    args.addresses = _origins(resolve_configuration(args.vm_config))
+    args.vm_network = resolve_configuration(args.vm_config)
+    args.addresses = _origins(args.vm_network)
     protected = tuple(_origins(resolve_configuration(args.management_config)).values())
     aliases = tuple(args.addresses.values())
     if len(set(aliases)) != 2 or set(aliases) & set(protected):
         raise ValueError("business origin aliases must differ from the VM DHCP leases")
+    if proxy:
+        peer_ipv4 = macos_ne_proxy.peer_ipv4(args.vm_network)
+        if peer_ipv4 in (*protected, *aliases):
+            raise ValueError("the peer listener needs its own physical route")
+        protected = (*protected, peer_ipv4)
     ne_build, extension = _build_record(args.ne_build, args.source, generator=False)
     if (
         Path(ne_build["hostPath"]) != args.host
@@ -539,45 +653,72 @@ def main(argv=None):
                 "BENCHMARK_CACHE_FREEZE": "1",
             }
         )
+        save(
+            root / "selection.json",
+            {
+                "excluded": ["direct::js", "direct::mixed"] if args.first_round else [],
+                "windows": [
+                    {
+                        "preflight": preflight,
+                        "profileID": profile,
+                        "processingMode": mode,
+                        "groupID": group,
+                    }
+                    for preflight, profile, mode, group in queue
+                ],
+            },
+        )
         summaries = []
-        modes = (args.mode,) if args.mode else ("js", "mixed")
-        for preflight in (True, False):
-            if not preflight and args.preflight_only:
-                break
-            for mode in modes:
-                label = ("preflight-" if preflight else "formal-") + mode
-                result = run_window(
-                    root / label,
-                    args,
-                    mode,
-                    preflight=preflight,
-                    ne_build=ne_build,
-                    generator_build=generator_build,
-                    guard=guard,
-                )
-                summary = {
-                    "window": label,
-                    "executionStatus": result["executionStatus"],
-                    "formalGatePassed": result["formalGatePassed"],
-                    "diagnosticCheck": result.get("diagnosticCheck"),
-                    "metrics": result.get("acceptance", {}).get("metrics"),
-                    "isolationRestored": result["isolation"]["restored"],
-                    "error": result.get("errorMessage"),
-                }
-                summaries.append(summary)
-                save(root / "summary.json", summaries)
-                print(json.dumps(summary), flush=True)
-                if (
-                    not summary["isolationRestored"]
-                    or summary["error"]
-                    or preflight
-                    and (summary["diagnosticCheck"] or {}).get("passed") is not True
-                ):
-                    return 1
+        for preflight, profile, mode, group in queue:
+            label = ("preflight-" if preflight else "formal-") + mode
+            if profile != "direct":
+                label = profile + "-" + label
+            result = run_window(
+                root / label,
+                args,
+                profiles[profile],
+                mode,
+                preflight=preflight,
+                ne_build=ne_build,
+                generator_build=generator_build,
+                guard=guard,
+            )
+            assessment = result.get("acceptance", {})
+            summary = {
+                "window": label,
+                "windowID": profile + "::" + mode,
+                "groupID": group,
+                "preflight": preflight,
+                "executionStatus": result["executionStatus"],
+                "formalGatePassed": result["formalGatePassed"],
+                "acceptanceStatus": assessment.get("status"),
+                "diagnosticCheck": result.get("diagnosticCheck"),
+                "metrics": assessment.get("metrics"),
+                "gates": {
+                    name: gate["status"]
+                    for name, gate in assessment.get("gates", {}).items()
+                },
+                "peakPhysFootprintBytes": assessment.get("gates", {})
+                .get("memory", {})
+                .get("peakBytes"),
+                "referenceStatus": result.get("referenceStatus"),
+                "proxyOriginSourceIPv4": result.get("proxyOriginSourceIPv4"),
+                "isolationRestored": result["isolation"]["restored"],
+                "error": result.get("errorMessage"),
+            }
+            summaries.append(summary)
+            save(root / "summary.json", summaries)
+            print(json.dumps(summary), flush=True)
+            if (
+                not summary["isolationRestored"]
+                or summary["error"]
+                or preflight
+                and (summary["diagnosticCheck"] or {}).get("passed") is not True
+            ):
+                return 1
         return (
             0
-            if args.preflight_only
-            or all(row["formalGatePassed"] for row in summaries[-len(modes) :])
+            if all(row["formalGatePassed"] for row in summaries if not row["preflight"])
             else 1
         )
 

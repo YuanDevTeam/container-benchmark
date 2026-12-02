@@ -117,6 +117,65 @@ class ServerVmNetworkTests(unittest.TestCase):
                 ("lan1", "10.254.252.2/30", "", "192.168.8.237"),
             )
 
+    def test_proxy_accepts_separate_alias_only_on_an_owned_live_interface(self):
+        config = {
+            "ssh": "lab",
+            "direct": {
+                "bind": [
+                    {"interface": "lan0", "ipv4": "192.168.8.31"},
+                    {"interface": "lan1", "ipv4": "192.168.8.32"},
+                ]
+            },
+            "proxy": {
+                "interface": "lan1",
+                "ingress4": "192.168.8.33",
+                "private4": "10.254.252.0/30",
+                "clients4": ["192.168.8.243"],
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vm.json"
+            path.write_text(json.dumps(config))
+            with patch("container_benchmark.server_vm.subprocess.run") as ssh:
+                proxy = resolve_configuration(path)["proxy"]
+                ssh.assert_not_called()
+            for patch_value in (
+                {"interface": "foreign"},
+                {"ingress4": "192.168.8.31"},
+                {"ingress4": "192.168.8.243"},
+                {"ingress4": "10.254.252.2"},
+                {"ingress4": "8.8.8.8"},
+            ):
+                path.write_text(
+                    json.dumps(config | {"proxy": config["proxy"] | patch_value})
+                )
+                with self.assertRaisesRegex(ValueError, "proxy ingress"):
+                    configuration(path)
+
+        links = [
+            {
+                "ifname": interface,
+                "mtu": 1500,
+                "flags": ["UP"],
+                "addr_info": [],
+            }
+            for interface in ("lan0", "lan1")
+        ]
+        alias = {"family": "inet", "local": "192.168.8.33"}
+        links[0]["addr_info"].append(alias)
+        with self.assertRaises(ValueError):
+            role_addresses(proxy, "protocol-peer", links, [])
+        links[0]["addr_info"].remove(alias)
+        links[1]["addr_info"].append(alias)
+        with patch(
+            "container_benchmark.server_vm_runtime.command",
+            return_value=SimpleNamespace(stdout='[{"dst":"192.168.8.0/24"}]'),
+        ):
+            self.assertEqual(
+                role_addresses(proxy, "protocol-peer", links, []),
+                ("lan1", "10.254.252.2/30", "", "192.168.8.33"),
+            )
+
     def test_proxy_publication_keeps_wildcard_and_ingress_listeners(self):
         listeners = (
             "LISTEN 0 10 0.0.0.0:24000 0.0.0.0:*\n"

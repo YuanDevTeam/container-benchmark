@@ -21,9 +21,13 @@ enum StagedWindow {
         }
         let geoIP = try decodeDAT(envelope.removeValue(forKey: "geoIPBase64"))
         let geoSite = try decodeDAT(envelope.removeValue(forKey: "geoSiteBase64"))
+        let proxy = envelope.removeValue(forKey: "proxyEndpointIPv4")
+        let proxyPorts = envelope.removeValue(forKey: "proxyEndpointPorts")
         let remote = envelope.removeValue(forKey: "tunnelRemoteIPv4")
         let lease = envelope.removeValue(forKey: "maxSessionSeconds")
-        guard envelope.isEmpty, remote == nil || remote is String, lease == nil || lease is Int else {
+        guard envelope.isEmpty, proxy == nil || proxy is String,
+              proxyPorts == nil || proxyPorts is [Int],
+              remote == nil || remote is String, lease == nil || lease is Int else {
             throw TestFailure("Unsupported fields in owned staging envelope")
         }
 
@@ -51,6 +55,7 @@ enum StagedWindow {
             runID: runID, coreConfigFile: coreFile.path, receiptFile: receiptFile.path,
             includedIPv4: includedIPv4, physicalInterface: physicalInterface,
             fixtureClientIPv4: fixtureClientIPv4, fixtureDnsIPv4: fixtureDnsIPv4,
+            proxyEndpointIPv4: proxy as? String, proxyEndpointPorts: proxyPorts as? [Int],
             tunnelRemoteIPv4: remote as? String, maxSessionSeconds: lease as? Int
         )
         try launch.validate(owner: uid)

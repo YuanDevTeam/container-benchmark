@@ -33,12 +33,10 @@ final class BenchmarkCore {
               tunConfig["dns-hijack"] as? [String] == ["\(launch.fixtureDnsIPv4):53"],
               config["ipv6"] as? Bool == false,
               config["geo-auto-update"] as? Bool == false,
-              (config["proxies"] as? [[String: Any]] ?? []).isEmpty,
               (config["proxy-providers"] as? [String: Any] ?? [:]).isEmpty,
               (config["rule-providers"] as? [String: Any] ?? [:]).isEmpty,
               let groups = config["proxy-groups"] as? [[String: Any]],
               !groups.isEmpty,
-              groups.allSatisfy({ $0["type"] as? String == "select" && $0["proxies"] as? [String] == ["DIRECT"] }),
               let hosts = config["hosts"] as? [String: String], !hosts.isEmpty,
               Set(hosts.values) == Set(launch.includedIPv4.filter { $0 != launch.fixtureDnsIPv4 }),
               let rules = config["rules"] as? [String], rules.last == "MATCH,REJECT",
@@ -49,6 +47,15 @@ final class BenchmarkCore {
               let httpContext = inputs["httpContext"] as? [String: Any],
               httpContext["mitmEnabled"] as? Bool == true,
               httpContext["rewriteEnabled"] as? Bool == true else {
+            throw TestFailure("Core configuration is outside the bounded benchmark scope")
+        }
+        if let peer = launch.proxyEndpointIPv4 {
+            try requireOwnedProxy(config, tunConfig: tunConfig, groups: groups, hosts: hosts,
+                                  rules: rules, launch: launch, peer: peer)
+        } else if !(config["proxies"] as? [[String: Any]] ?? []).isEmpty
+                    || !groups.allSatisfy({
+                        $0["type"] as? String == "select" && $0["proxies"] as? [String] == ["DIRECT"]
+                    }) {
             throw TestFailure("Core configuration is outside the bounded DIRECT benchmark scope")
         }
         for key in ["port", "socks-port", "mixed-port", "redir-port", "tproxy-port"] {
@@ -69,6 +76,86 @@ final class BenchmarkCore {
             "httpConfigYaml": plugin,
             "httpContext": httpContext,
         ], instance: instance)
+    }
+
+    private func requireOwnedProxy(
+        _ config: [String: Any], tunConfig: [String: Any], groups: [[String: Any]],
+        hosts: [String: String], rules: [String], launch: LaunchSpec, peer: String
+    ) throws {
+        let coreFields: Set<String> = [
+            "log-level", "external-controller", "secret", "geodata-mode", "geo-auto-update",
+            "ipv6", "proxy-groups", "dns", "hosts", "sniffer", "tun", "tls", "rules", "proxies",
+        ]
+        let tunFields: Set<String> = ["enable", "mtu", "auto-route", "auto-detect-interface", "dns-hijack"]
+        // The first round uses ordinary VLESS transports with an owned primary peer.
+        // Their alternate XHTTP download leg inherits every endpoint option.
+        let vlessFields: Set<String> = [
+            "type", "name", "server", "port", "uuid", "udp", "tls", "network", "packet-encoding",
+            "servername", "alpn", "reality-opts", "jls-opts", "ech-opts", "xhttp-opts",
+            "ws-opts", "grpc-opts", "http-opts", "h2-opts", "skip-cert-verify", "fingerprint",
+            "client-fingerprint", "name-cert-verify", "smux", "certificate", "private-key",
+        ]
+        guard Set(config.keys).isSubset(of: coreFields), Set(tunConfig.keys).isSubset(of: tunFields),
+              let nodes = config["proxies"] as? [[String: Any]], nodes.count == 1,
+              let node = nodes.first, Set(node.keys).isSubset(of: vlessFields),
+              node["type"] as? String == "vless", let name = node["name"] as? String, name == "edge",
+              node["server"] as? String == peer, let port = node["port"] as? Int,
+              launch.proxyEndpointPorts?.contains(port) == true,
+              groups.count == 2, Set(groups.compactMap { $0["name"] as? String }) == ["CN", "OTHER"],
+              groups.allSatisfy({
+                  Set($0.keys) == ["name", "type", "proxies"]
+                      && $0["type"] as? String == "select" && $0["proxies"] as? [String] == [name]
+              }),
+              hosts.count == 2, Set(hosts.values).count == 2, rules.count == 6,
+              rules[0] == "GEOSITE,cn,CN", rules[2] == "GEOIP,cn,REJECT",
+              hosts.keys.contains(where: { rules[1] == "DOMAIN,\($0),REJECT" }),
+              Set(rules[3..<5]) == Set(hosts.values.map { "IP-CIDR,\($0)/32,OTHER,no-resolve" }) else {
+            throw TestFailure("PROXY requires the exact owned VLESS peer and CN/OTHER split")
+        }
+        if let rawXhttp = node["xhttp-opts"] {
+            guard let xhttp = rawXhttp as? [String: Any],
+                  Set(xhttp.keys).isSubset(of: ["path", "mode", "download-settings"]),
+                  xhttp["download-settings"] == nil
+                    || (xhttp["download-settings"] as? [String: Any])?.isEmpty == true else {
+                throw TestFailure("PROXY XHTTP download settings must inherit the owned peer")
+            }
+        }
+        if let rawEch = node["ech-opts"] {
+            guard let ech = rawEch as? [String: Any],
+                  Set(ech.keys) == ["enable", "config"], ech["enable"] as? Bool == true,
+                  let inline = ech["config"] as? String, !inline.isEmpty else {
+                throw TestFailure("PROXY ECH must use the owned static config")
+            }
+        }
+        if node["certificate"] != nil || node["private-key"] != nil {
+            guard let cert = node["certificate"] as? String, cert.hasPrefix("-----BEGIN CERTIFICATE-----"),
+                  let key = node["private-key"] as? String,
+                  ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"].contains(where: {
+                      key.hasPrefix("-----BEGIN \($0)-----")
+                  }) else {
+                throw TestFailure("PROXY client TLS requires an inline fixture identity")
+            }
+        }
+        try requireOwnedDns(config["dns"], hosts: hosts, interface: launch.physicalInterface)
+    }
+
+    private func requireOwnedDns(_ value: Any?, hosts: [String: String], interface: String) throws {
+        let fields: Set<String> = ["enable", "use-hosts", "use-system-hosts", "nameserver", "nameserver-policy"]
+        guard let dns = value as? [String: Any], Set(dns.keys) == fields,
+              dns["enable"] as? Bool == true, dns["use-hosts"] as? Bool == false,
+              dns["use-system-hosts"] as? Bool == false,
+              let servers = dns["nameserver"] as? [String], servers.count == 1,
+              let url = URLComponents(string: servers[0]), let relay = url.host,
+              let port = url.port, (1024...65535).contains(port),
+              servers[0] == "udp://\(relay):\(port)#DIRECT", TunnelTest.privateAddress(relay),
+              !hosts.values.contains(relay), TunnelTest.interfaceHasIPv4(relay, interface: interface),
+              let policy = dns["nameserver-policy"] as? [String: [String]],
+              Set(policy.keys) == Set(hosts.keys),
+              let originServer = policy.values.first, originServer.count == 1,
+              hosts.values.contains(where: { originServer[0] == "udp://\($0):24004#DIRECT" }),
+              policy.values.allSatisfy({ $0 == originServer }) else {
+            throw TestFailure("PROXY DNS is outside the owned DIRECT relay and origin scope")
+        }
     }
 
     func stop() -> (stopped: Bool, destroyed: Bool) {

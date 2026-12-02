@@ -41,7 +41,12 @@ writes one JSON object on stdout.
 
 The staging envelope contains `runID`, `coreConfig`, `geoIPBase64`,
 `geoSiteBase64`, `includedIPv4`, `physicalInterface`, `fixtureClientIPv4` and
-`fixtureDnsIPv4`. Optional `tunnelRemoteIPv4` selects a noncaptured lab peer.
+`fixtureDnsIPv4`. PROXY windows also supply `proxyEndpointIPv4` and
+`proxyEndpointPorts` for the owned VM ingress. The endpoint stays outside the
+captured origin and synthetic DNS routes. The Provider verifies the single
+VLESS node, its inherited XHTTP download endpoint, the CN/OTHER split, and the
+DIRECT DNS relay on the selected physical interface. Startup status reports the
+accepted peer scope. Optional `tunnelRemoteIPv4` selects a noncaptured lab peer.
 Optional `maxSessionSeconds` bounds the Provider session. The App writes a
 fresh 0700 window directory under its entitled `windowRoot`, decodes each
 GeoData file exactly and sets the Core `dataDir` to the staged `inputs` folder.

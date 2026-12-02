@@ -68,6 +68,23 @@ enum TunnelTest {
         guard let value = address(input) else { return false }
         return value >> 17 == (0xc6120000 >> 17)
     }
+
+    static func interfaceHasIPv4(_ input: String, interface: String) -> Bool {
+        guard let expected = address(input) else { return false }
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0, let first else { return false }
+        defer { freeifaddrs(first) }
+        var next: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = next {
+            let item = entry.pointee
+            next = item.ifa_next
+            guard let socketAddress = item.ifa_addr, socketAddress.pointee.sa_family == AF_INET,
+                  let name = item.ifa_name, String(cString: name) == interface else { continue }
+            let actual = UnsafeRawPointer(socketAddress).assumingMemoryBound(to: sockaddr_in.self).pointee
+            if UInt32(bigEndian: actual.sin_addr.s_addr) == expected { return true }
+        }
+        return false
+    }
 }
 
 struct LaunchSpec: Codable {
@@ -78,6 +95,8 @@ struct LaunchSpec: Codable {
     let physicalInterface: String
     let fixtureClientIPv4: String
     let fixtureDnsIPv4: String
+    let proxyEndpointIPv4: String?
+    let proxyEndpointPorts: [Int]?
     let tunnelRemoteIPv4: String?
     let maxSessionSeconds: Int?
 
@@ -100,6 +119,18 @@ struct LaunchSpec: Codable {
               remoteIPv4 == fixtureClientIPv4 || TunnelTest.privateAddress(remoteIPv4),
               (30...240).contains(leaseSeconds) else {
             throw TestFailure("Invalid owned fixture addresses, physical interface, or session identity")
+        }
+        if let peer = proxyEndpointIPv4 {
+            guard TunnelTest.privateAddress(peer), !includedIPv4.contains(peer),
+                  peer != fixtureClientIPv4, includedIPv4.count == 3,
+                  tunnelRemoteIPv4 == nil || tunnelRemoteIPv4 == peer,
+                  let ports = proxyEndpointPorts,
+                  (1...50).contains(ports.count), Set(ports).count == ports.count,
+                  ports.allSatisfy({ (1024...65535).contains($0) }) else {
+                throw TestFailure("Invalid owned PROXY endpoint or port scope")
+            }
+        } else if proxyEndpointPorts != nil {
+            throw TestFailure("PROXY port scope requires an owned endpoint")
         }
         guard coreConfigFile.hasPrefix("/"), receiptFile.hasPrefix("/"),
               URL(fileURLWithPath: coreConfigFile).lastPathComponent == "core-config.json",

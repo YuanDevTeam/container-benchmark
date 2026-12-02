@@ -118,6 +118,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         record["mtu"] = tun["mtu"]
         record["includedIPv4"] = launch?.includedIPv4
         record["physicalInterface"] = launch?.physicalInterface
+        record["proxyEndpointIPv4"] = launch?.proxyEndpointIPv4
+        record["proxyEndpointPorts"] = launch?.proxyEndpointPorts
         record["tun"] = tun
         record["memory"] = Footprint.snapshot()
         record["freshWindow"] = generationUsed

@@ -42,3 +42,5 @@ NE 的 IPv4 捕获仅包含本轮专用的合成业务地址及显式测试 DNS 
 `macos_ne_host_build` 以显式 Core 静态库构建和签名测试 App，`macos_native_client_build` 通过当前 Core 的 Cargo.lock 构建原生 socket 发生器。`macos_ne_direct` 接收两份构建记录、Linux 原站程序、固定 GeoData 和两份 VM 配置。管理配置使用 DHCP 租约，业务配置绑定本轮独占且与管理地址不同的 VM 地址。`--preflight-only` 只执行两个有限 P0 窗口。默认在两窗都通过隔离和业务前检后执行两个正式窗口。用相应模块的 `--help` 查看输入。Apple 签名和系统授权由本机 Xcode 及 Network Extension 提供。
 
 用 `--mode js` 或 `--mode mixed` 单独执行指定模式的预检和正式测量。始终复用同一个签名测试 App ID 和扩展 ID。升级时在原安装路径覆盖同一签名身份。测完断开测试 VPN 并清理当窗材料，保留测试 App 和 VPN 配置供后续复用。
+
+PROXY 用独立的 VM IPv4 监听地址发布代理，VM 内代理命名空间的私网 IPv4 作为两个原站的预期业务来源。监听入口和 VM 管理地址留在物理接口。用 `--profile vless-xhttp-reality --preflight-only --mode js` 单独校验来源和分流，或用 `--first-round` 在代理预检通过后执行计划 G2–G5。已通过的 DIRECT 两窗从首轮队列中排除。提供官方 `--peer-artifacts`。使用 `--reference-build` 和 `--reference-image` 为默认性能未达标的窗口启用 Linux Mihomo 对照。

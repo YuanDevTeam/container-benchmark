@@ -301,7 +301,7 @@ def stage_peer_artifacts(
 class Origin:
     """One branch's actual VM and normal Go server lifecycle."""
 
-    def __init__(self, root, image, branch, build):
+    def __init__(self, root, image, branch, build, *, apple_container=False):
         self.root, self.branch, self.build = Path(root), branch, build
         uploads = (
             "artifacts/mac-full-origin",
@@ -312,8 +312,11 @@ class Origin:
         )
         if branch == "hit":
             uploads += ("inputs/dns-origin.json",)
-        self.guest = ServerGuest(
-            self.root, image, role="full-origin-" + branch, upload_paths=uploads
+        role = "full-origin-" + branch
+        self.guest = (
+            LinuxGuest(self.root, image, role=role)
+            if apple_container
+            else ServerGuest(self.root, image, role=role, upload_paths=uploads)
         )
         self.record = {
             "branch": branch,
@@ -329,6 +332,11 @@ class Origin:
             self.guest.__enter__()
             private_ipv4(self.guest.ipv4)
             install_tools(self.guest, toolchain=False)
+            if isinstance(self.guest, LinuxGuest):
+                self.guest.execute(
+                    ["ln", "-s", "/src/benchmark", "/benchmark"],
+                    self.root / f"origin-{self.branch}-benchmark-link.log",
+                )
             return self
         except BaseException:
             self.guest.__exit__(None, None, None)
@@ -771,7 +779,7 @@ def _run_failure_reference(
         with guest:
             entry["attempted"] = True
             install_tools(guest, toolchain=False)
-            source = peer["source"] if peer else direct_source(guest, origins)
+            source = peer["source"] if peer else direct_source(guest, origins)[0]
             reference_prepared = mac_full_linux_reference.prepare_reference(
                 reference_root,
                 manifest,

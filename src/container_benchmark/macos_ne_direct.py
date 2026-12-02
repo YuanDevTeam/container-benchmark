@@ -1,8 +1,4 @@
-"""Run isolated macOS Packet Tunnel pressure windows.
-
-The lab VM serves separate business and management endpoints. This command
-changes only its own VPN profile.
-"""
+"""Run isolated macOS Packet Tunnel windows against owned Linux servers."""
 
 from __future__ import annotations
 
@@ -10,6 +6,7 @@ import argparse
 import base64
 import fcntl
 import http.client
+import ipaddress
 import json
 import os
 import platform
@@ -23,6 +20,7 @@ from itertools import groupby
 from pathlib import Path
 
 from . import mac_full_inputs, mac_full_runtime, macos_ne_proxy, ownership
+from .containers import owned_network
 from .inputs import redact, save, sha256, source_identity
 from .mac_dns_relay import MacDNSRelay
 from .mac_driver import MacDriverProcess, _json, verify_inputs
@@ -511,6 +509,43 @@ def _http_premature_terminations(record):
     )
 
 
+def _container_guard(addresses, sources, peer, record):
+    network = owned_network()
+    subnet = ipaddress.IPv4Network(network["status"]["ipv4Subnet"])
+    gateway = network["status"]["ipv4Gateway"]
+    aliases = tuple(addresses.values())
+    listeners = (peer["peerIPv4"],) if peer else ()
+    endpoints = (*aliases, *listeners)
+    interface = _route_lookup(aliases[0]).interface
+    if (
+        len(set(endpoints)) != len(endpoints)
+        or gateway in endpoints
+        or any(ipaddress.IPv4Address(address) not in subnet for address in endpoints)
+        or set(sources.values()) != {gateway}
+        or any(_route_lookup(address).interface != interface for address in endpoints)
+    ):
+        raise ValueError("Apple Container endpoints differ from the owned NAT bridge")
+    record["serverTopology"] = {
+        "backend": "apple-container",
+        "network": network["id"],
+        "interface": interface,
+        "subnet": str(subnet),
+        "originIPv4": addresses,
+        "hostSourceIPv4": gateway,
+        "peerIngressIPv4": listeners[0] if listeners else None,
+    }
+    return NetworkIsolation(
+        captured_ipv4=(*aliases, FIXTURE_DNS),
+        protected_ipv4=(gateway, *listeners),
+        physical_scoped_ipv4=aliases,
+        physical_interface=interface,
+        container_bridge=True,
+        local_ipv4=(FIXTURE_CLIENT,),
+        profile_name=PROFILE_NAME,
+        provider_bundle_id=PROVIDER_ID,
+    )
+
+
 def run_window(
     root, args, profile, mode, *, preflight, group_id, ne_build, generator_build, guard
 ):
@@ -565,17 +600,26 @@ def run_window(
             if profile.name != "direct"
             else None
         )
-        baseline = guard.preflight()
-        record["isolation"]["before"] = baseline.receipt
+        container_image = getattr(args, "apple_container_image", None)
+        physical_interface = args.physical_interface
+        if guard is not None:
+            baseline = guard.preflight()
+            record["isolation"]["before"] = baseline.receipt
         with ExitStack() as stack:
             origins = [
                 stack.enter_context(
-                    mac_full_runtime.Origin(root, None, branch, args.origin_record)
+                    mac_full_runtime.Origin(
+                        root,
+                        container_image,
+                        branch,
+                        args.origin_record,
+                        **({"apple_container": True} if container_image else {}),
+                    )
                 )
                 for branch in ("hit", "miss")
             ]
             addresses = {origin.branch: origin.guest.ipv4 for origin in origins}
-            if addresses != args.addresses:
+            if container_image is None and addresses != args.addresses:
                 raise ValueError("VM bindings changed before entering the test NE")
             record["origins"] = {origin.branch: origin.record for origin in origins}
             sources = {
@@ -589,7 +633,8 @@ def run_window(
                         root,
                         profile,
                         tuple(origin.guest for origin in origins),
-                        vm_config=args.vm_network,
+                        vm_config=None if container_image else args.vm_network,
+                        container_image=container_image,
                         peer_artifacts=args.peer_artifacts,
                         peer_artifact_inventory=args.peer_artifact_inventory,
                         peer_executables=peer_executables,
@@ -600,12 +645,16 @@ def run_window(
                 )
                 record["candidatePorts"] = record["peer"]["candidatePorts"]
                 record["proxyOriginSourceIPv4"] = peer["originSources"]
+            if container_image:
+                guard = _container_guard(addresses, sources, peer, record)
+                physical_interface = guard.interface
+                guard.preflight()
             with MacDNSRelay(
                 root / "dns-relay",
                 sources["hit"],
                 addresses["hit"],
                 24004,
-                backend_interface=args.physical_interface,
+                backend_interface=physical_interface,
             ) as relay:
                 record["dnsRelay"] = relay.record
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as controller:
@@ -636,19 +685,20 @@ def run_window(
                     origin.start(prepared, manifest)
                     origin.observe("before")
                 clock_boundaries = ()
-                if "management" in args.vm_network:
-                    _warm_origin_control_paths(
-                        manifest, args.physical_interface, sources
-                    )
-                    if not preflight or args.vm_network.get("sharedInterface"):
-                        clock_boundaries = stack.enter_context(
-                            _origin_clock_forwards(
-                                root,
-                                manifest,
-                                args.vm_network,
-                                record.setdefault("clockControl", {}),
-                            )
+                managed = "management" in args.vm_network
+                if container_image or managed:
+                    _warm_origin_control_paths(manifest, physical_interface, sources)
+                if managed and (
+                    not preflight or args.vm_network.get("sharedInterface")
+                ):
+                    clock_boundaries = stack.enter_context(
+                        _origin_clock_forwards(
+                            root,
+                            manifest,
+                            args.vm_network,
+                            record.setdefault("clockControl", {}),
                         )
+                    )
                 relay.start(manifest["runID"], manifest["compound"]["dnsNonce"])
                 verify_inputs(root / "inputs", prepared)
                 record["inputVerification"]["before"] = True
@@ -663,7 +713,7 @@ def run_window(
                         args.host,
                         manifest,
                         args.generator,
-                        args.physical_interface,
+                        physical_interface,
                         guard,
                         baseline,
                         record,
@@ -918,11 +968,13 @@ def main(argv=None):
         "host",
         "ne-build",
         "generator-build",
-        "vm-config",
         "origin",
         "assets",
     ):
         parser.add_argument("--" + arg, required=True, type=Path)
+    server = parser.add_mutually_exclusive_group(required=True)
+    server.add_argument("--vm-config", type=Path)
+    server.add_argument("--apple-container-image")
     parser.add_argument("--revision", required=True)
     parser.add_argument("--management-config", type=Path)
     parser.add_argument("--physical-interface")
@@ -978,20 +1030,38 @@ def main(argv=None):
         )
     if args.reference_build is not None:
         args.reference_build = _json(args.reference_build)
+    if args.apple_container_image:
+        if (
+            platform.system() != "Darwin"
+            or platform.machine() != "arm64"
+            or not re.fullmatch(
+                r"localhost/vole-benchmark/ubuntu:[0-9a-f]{64}",
+                args.apple_container_image,
+            )
+        ):
+            parser.error(
+                "--apple-container-image requires a prepared ARM64 Apple image"
+            )
+        if args.management_config or args.physical_interface:
+            parser.error("Apple Container discovers its bridge and uses local control")
     root = mac_full_runtime._run_root(args.root)
     args.host = args.host.resolve(strict=True)
-    args.vm_network = resolve_configuration(args.vm_config)
+    args.vm_network = resolve_configuration(args.vm_config) if args.vm_config else {}
     origin, args.peer_artifacts = _server_artifacts(
         args.origin,
         args.peer_artifacts if proxy else None,
-        args.vm_network.get("serverMachine"),
+        "aarch64"
+        if args.apple_container_image
+        else args.vm_network.get("serverMachine"),
     )
     args.origin_record = {"binaryPath": str(origin), "binarySHA256": sha256(origin)}
     args.peer_artifact_inventory = (
         macos_ne_proxy.artifact_inventory(args.peer_artifacts) if proxy else {}
     )
-    args.addresses = _origins(args.vm_network)
-    if "management" in args.vm_network:
+    args.addresses = _origins(args.vm_network) if args.vm_config else {}
+    if args.apple_container_image:
+        protected = dedicated_management = management_addresses = ()
+    elif "management" in args.vm_network:
         if args.management_config is not None:
             parser.error("the VM config already defines the management interface")
         management_addresses = (args.vm_network["management"]["ipv4"],)
@@ -1009,14 +1079,14 @@ def main(argv=None):
         protected = management_addresses
     aliases = tuple(args.addresses.values())
     reserved = (*protected, *dedicated_management)
-    if len(set(aliases)) != 2 or set(aliases) & set(reserved):
+    if args.vm_config and (len(set(aliases)) != 2 or set(aliases) & set(reserved)):
         raise ValueError("business origin aliases must differ from the VM DHCP leases")
-    if proxy:
+    if proxy and args.vm_config:
         peer_ipv4 = macos_ne_proxy.peer_ipv4(args.vm_network)
         if peer_ipv4 in (*reserved, *aliases):
             raise ValueError("the peer listener needs its own physical route")
         protected = (*protected, peer_ipv4)
-    if args.physical_interface is None:
+    if args.vm_config and args.physical_interface is None:
         args.physical_interface = _route_lookup(aliases[0]).interface
     ne_build, extension = _build_record(args.ne_build, args.source, generator=False)
     if (
@@ -1036,6 +1106,11 @@ def main(argv=None):
         "generatorSHA256": generator_build["binarySHA256"],
         "originSHA256": args.origin_record["binarySHA256"],
         "vm": args.vm_network,
+        **(
+            {"appleContainerImage": args.apple_container_image}
+            if args.apple_container_image
+            else {}
+        ),
         "managementIPv4": list(management_addresses),
         "physicalInterface": args.physical_interface,
         "geoRevision": args.revision,
@@ -1067,33 +1142,37 @@ def main(argv=None):
     subprocess.run(
         ["/usr/bin/codesign", "--verify", "--strict", "--deep", str(app)], check=True
     )
-    guard = NetworkIsolation(
-        captured_ipv4=(*aliases, FIXTURE_DNS),
-        protected_ipv4=protected,
-        management_ipv4=dedicated_management,
-        physical_scoped_ipv4=aliases,
-        physical_interface=args.physical_interface,
-        local_ipv4=(FIXTURE_CLIENT,),
-        profile_name=PROFILE_NAME,
-        provider_bundle_id=PROVIDER_ID,
-    )
+    guard = None
+    if args.vm_config:
+        guard = NetworkIsolation(
+            captured_ipv4=(*aliases, FIXTURE_DNS),
+            protected_ipv4=protected,
+            management_ipv4=dedicated_management,
+            physical_scoped_ipv4=aliases,
+            physical_interface=args.physical_interface,
+            local_ipv4=(FIXTURE_CLIENT,),
+            profile_name=PROFILE_NAME,
+            provider_bundle_id=PROVIDER_ID,
+        )
     args.provider_epochs = set()
     root.parent.mkdir(parents=True, exist_ok=True)
     with (BENCHMARK_ROOT / ".work/.macos-ne-direct.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        guard.preflight()
+        if guard is not None:
+            guard.preflight()
         registered_provider(extension.parents[2])
         root.mkdir(mode=0o700)
         (root / ".owned-session").write_text(str(os.getpid()))
         ownership.initialize(root)
         os.environ.update(
             {
-                CONFIG_ENV: str(args.vm_config.resolve(strict=True)),
                 "BENCHMARK_SESSION_ACTIVE": "1",
                 "BENCHMARK_WORK_DIR": str(root),
                 "BENCHMARK_CACHE_FREEZE": "1",
             }
         )
+        if args.vm_config:
+            os.environ[CONFIG_ENV] = str(args.vm_config.resolve(strict=True))
         summaries = []
         if args.resume_from is not None:
             prior = args.resume_from.resolve(strict=True)

@@ -47,6 +47,8 @@ NE 的 IPv4 捕获仅包含本轮专用的合成业务地址及显式测试 DNS 
 
 PROXY 用独立的 VM IPv4 监听地址发布代理，VM 内代理命名空间的私网 IPv4 作为两个原站的预期业务来源。代理监听入口走有线网卡，独立管理地址保持原 Host Only 路由。用 `--profile vless-xhttp-reality --preflight-only --mode js` 单独校验来源和分流。批量执行使用 `--all-rounds`、`--round N` 或等同 `--round 1` 的 `--first-round`。队列排除 DIRECT，并在每个剩余组首窗做有限预检。
 
+需要 Apple Container 对照时，用 `--apple-container-image REF` 选择已验证的 ARM64 预制镜像，并提供同架构原站和官方对端。两处原站及所选代理各使用独立来宾，Mac 自动校验业务 IP 位于自有 benchmark NAT 网桥。DIRECT 原站校验 Mac 网桥地址，PROXY 校验代理来宾地址。管理与时钟探针使用网桥上的限定连接，负载继续经过真实 utun。
+
 正式测量有效且已恢复隔离时，遇到 HTTP 提前终止先保存首窗，再用相同配置在独立目录复测一次。逐窗摘要保留复测结果和首窗记录。复测仍提前终止时登记为重复断流，在下一窗前停下定位。复测无提前终止时按原门槛评估，首次断流记录保留。前检、执行有效性和隔离异常立即停止。其余未通过窗口在轮末集中处理。
 
 `--resume-from` 要求原队列、构建和冻结输入一致，沿用已通过行并重试待测和未通过行。`--start-at PROFILE::MODE` 从选中队列内的精确窗开始，记录略过的前缀。构建或目录变化后可以使用 `--window-selection PATH`，用 JSON 数组显式选择本轮待测和回归的 `PROFILE::MODE`，归档结果保留原输入身份。两种选择方式互斥。提供官方 `--peer-artifacts` 并在每窗校验所需对端的实际摘要。使用 `--reference-build` 和 `--reference-image` 为默认性能未达标的窗口启用 Linux Mihomo 对照。

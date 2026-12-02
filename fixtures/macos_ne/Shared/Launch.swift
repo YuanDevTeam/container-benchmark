@@ -113,8 +113,9 @@ struct LaunchSpec: Codable {
               (2...16).contains(includedIPv4.count), Set(includedIPv4).count == includedIPv4.count,
               includedIPv4.contains(fixtureDnsIPv4), !includedIPv4.contains(fixtureClientIPv4),
               includedIPv4.allSatisfy({ $0 == fixtureDnsIPv4 || TunnelTest.privateAddress($0) }),
-              physicalInterface.range(of: #"^en[0-9]+$"#, options: .regularExpression) != nil,
+              physicalInterface.range(of: #"^(en|bridge)[0-9]+$"#, options: .regularExpression) != nil,
               physicalInterface.withCString({ if_nametoindex($0) }) != 0,
+              !physicalInterface.hasPrefix("bridge") || includedIPv4.count == 3,
               !includedIPv4.contains(remoteIPv4),
               remoteIPv4 == fixtureClientIPv4 || TunnelTest.privateAddress(remoteIPv4),
               (30...240).contains(leaseSeconds) else {

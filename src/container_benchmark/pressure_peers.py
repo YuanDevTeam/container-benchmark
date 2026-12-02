@@ -23,7 +23,7 @@ from .inputs import (
     sha256,
 )
 from .interop import mihomo_interop as reference
-from .peer_buffers import RECEIVE_BYTES
+from .peer_buffers import RECEIVE_BYTES, receive_buffer_profile
 from .port_budget import validate_profile_ports
 from .pressure_peer_health import MAX_PROCESSES, bounded_text, read_json
 from .protocol_peer import COVER_PORT, PORT, _reality_keys
@@ -845,14 +845,25 @@ class PeerLab:
             )
         node, commands = self.configure(profile)
         request = self._identity_request(commands, profile, frozen_artifacts, identity)
-        public_ports = None
-        if self.guest.guest.record.get("networkMode") == "forward":
-            public_ports = self.public_ports(profile, node, commands, feature_ports)
-        self.start(commands, identity_request=request, public_ports=public_ports)
+        guest_record = self.guest.guest.record
+        forwarding = guest_record.get("networkMode") == "forward"
+        container = guest_record.get("network_mode") == "nat"
+        listeners = (
+            self.public_ports(profile, node, commands, feature_ports)
+            if forwarding or container
+            else None
+        )
+        self.start(
+            commands,
+            identity_request=request,
+            public_ports=listeners if forwarding else None,
+        )
         environment = self.guest.guest.record | {
             "server": identity,
             "feature_port_candidates": list(feature_ports),
         }
+        if container:
+            environment["containerPeerPorts"] = listeners
         if self.identities:
             environment["auxiliary_tools"] = deepcopy(self.identities)
         try:
@@ -1152,15 +1163,41 @@ def lab(
     *,
     kernel=None,
     upload_paths=(),
+    apple_container=False,
 ):
+    if apple_container and (image is None or sys.platform != "darwin"):
+        raise ValueError("Apple Container peers require a prepared macOS guest image")
     directory = root / "pressure-peers"
     directory.mkdir()
     materialize_input_directory(root / "artifacts", directory / "artifacts", copy=True)
     pin = reference._certificate(directory)
-    with ServerGuest(
-        root, image, role="protocol-peer", kernel=kernel, upload_paths=upload_paths
-    ) as guest:
-        guest.check_tools(toolchain=False)
+    with contextlib.ExitStack() as stack:
+        if apple_container:
+            from .linux_builder import LinuxGuest, install_tools
+
+            guest = stack.enter_context(
+                LinuxGuest(root, image, role="protocol-peer", kernel=kernel)
+            )
+            install_tools(guest, toolchain=False)
+            guest.execute(
+                ["ln", "-s", "/run/benchmark/pressure-peers", "/work"],
+                directory / "work-link.log",
+            )
+            guest.execute(
+                ["ln", "-s", "/src/benchmark", "/benchmark"],
+                directory / "benchmark-link.log",
+            )
+        else:
+            guest = stack.enter_context(
+                ServerGuest(
+                    root,
+                    image,
+                    role="protocol-peer",
+                    kernel=kernel,
+                    upload_paths=upload_paths,
+                )
+            )
+            guest.check_tools(toolchain=False)
         names = {
             witnesses["domain_positive"]: origins[0].ipv4,
             witnesses["domain_negative"]: origins[1].ipv4,
@@ -1178,36 +1215,44 @@ def lab(
             ],
             directory / "host-names.log",
         )
-        # Linux exposes this shared sysctl read-only inside a role namespace.
-        output = directory / "udp-buffer-readback.json"
-        guest.execute(
-            [
-                "python3",
-                "-B",
-                "-c",
-                "import json, socket\n"
-                "from pathlib import Path\n"
-                "setting = Path('/proc/sys/net/core/rmem_default')\n"
-                "with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:\n"
-                "    default = int(setting.read_text())\n"
-                "    actual = probe.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)\n"
-                "print(json.dumps({'actual_default_bytes': default, "
-                "'actual_socket_bytes': actual}))",
-            ],
-            output,
-            timeout=15,
-        )
-        buffers = read_json(output)
-        if not isinstance(buffers, dict) or buffers != {
-            "actual_default_bytes": RECEIVE_BYTES,
-            "actual_socket_bytes": RECEIVE_BYTES,
-        }:
-            raise RuntimeError("VM peer UDP receive-buffer profile differs from 2 MiB")
-        guest.record["udp_receive_buffer"] = buffers | {
-            "requested_bytes": RECEIVE_BYTES,
-            "applied": True,
-            "source": "vm-role-readback",
-        }
+        if apple_container:
+            guest.record["udp_receive_buffer"] = stack.enter_context(
+                receive_buffer_profile(guest, directory)
+            )
+        else:
+            # Linux exposes this shared sysctl read-only inside a role namespace.
+            output = directory / "udp-buffer-readback.json"
+            guest.execute(
+                [
+                    "python3",
+                    "-B",
+                    "-c",
+                    "import json, socket\n"
+                    "from pathlib import Path\n"
+                    "setting = Path('/proc/sys/net/core/rmem_default')\n"
+                    "with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:\n"
+                    "    default = int(setting.read_text())\n"
+                    "    actual = probe.getsockopt("
+                    "socket.SOL_SOCKET, socket.SO_RCVBUF)\n"
+                    "print(json.dumps({'actual_default_bytes': default, "
+                    "'actual_socket_bytes': actual}))",
+                ],
+                output,
+                timeout=15,
+            )
+            buffers = read_json(output)
+            if not isinstance(buffers, dict) or buffers != {
+                "actual_default_bytes": RECEIVE_BYTES,
+                "actual_socket_bytes": RECEIVE_BYTES,
+            }:
+                raise RuntimeError(
+                    "VM peer UDP receive-buffer profile differs from 2 MiB"
+                )
+            guest.record["udp_receive_buffer"] = buffers | {
+                "requested_bytes": RECEIVE_BYTES,
+                "applied": True,
+                "source": "vm-role-readback",
+            }
         owner = PeerLab(directory, guest, pin, dns, origins=origins, names=names)
         try:
             yield owner

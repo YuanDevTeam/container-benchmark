@@ -18,9 +18,12 @@ _ROUTE = "/sbin/route"
 _IFCONFIG = "/sbin/ifconfig"
 _NETSTAT = "/usr/sbin/netstat"
 _SCUTIL = "/usr/sbin/scutil"
-_LAB_NETS = tuple(
-    ipaddress.IPv4Network(block)
-    for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15")
+_FIXTURE_IPV4 = ipaddress.IPv4Network("198.18.0.0/15")
+_LAB_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    _FIXTURE_IPV4,
 )
 _ULA = ipaddress.IPv6Network("fc00::/7")
 _LINK_LOCAL = ipaddress.IPv6Network("fe80::/10")
@@ -275,6 +278,7 @@ class NetworkIsolation:
         physical_scoped_ipv4=(),
         provider_bundle_id=None,
         management_ipv4=(),
+        container_bridge=False,
     ):
         self.captured = _addresses(captured_ipv4)
         self.protected = _addresses(protected_ipv4)
@@ -292,8 +296,28 @@ class NetworkIsolation:
         address_sets = (self.captured, self.protected, self.management, self.local)
         if len(set().union(*address_sets)) != sum(map(len, address_sets)):
             raise ValueError("test capture, tunnel and protected address sets overlap")
-        if not re.fullmatch(r"en[0-9]+", physical_interface):
+        interface_pattern = r"bridge[0-9]+" if container_bridge else r"en[0-9]+"
+        if not re.fullmatch(interface_pattern, physical_interface):
             raise ValueError("isolation requires a physical Mac interface")
+        self._default_routed_ipv4 = frozenset()
+        if container_bridge:
+            origins = set(self.physical_scoped)
+            captured = set(self.captured)
+            fixture_addresses = (captured - origins).union(self.local)
+            if (
+                len(origins) != 2
+                or not origins <= captured
+                or len(fixture_addresses) != 2
+                or any(ipaddress.IPv4Address(addr) in _FIXTURE_IPV4 for addr in origins)
+                or any(
+                    ipaddress.IPv4Address(addr) not in _FIXTURE_IPV4
+                    for addr in fixture_addresses
+                )
+            ):
+                raise ValueError(
+                    "container isolation requires two origins and two fixture addresses"
+                )
+            self._default_routed_ipv4 = frozenset(fixture_addresses)
         if not profile_name or any(character in profile_name for character in '\r\n"'):
             raise ValueError("isolation requires an exact VPN profile name")
         self.interface = physical_interface
@@ -397,10 +421,23 @@ class NetworkIsolation:
         if any(
             state.lookups[address].interface != self.interface
             for address in (*self.captured, *self.local)
+            if address not in self._default_routed_ipv4
         ):
             raise IsolationError(
                 "an owned test address has a conflicting pre-existing route"
             )
+        # Only the synthetic DNS and tunnel client addresses fall outside the
+        # container subnet. Their inactive routes must remain on the normal link.
+        default = state.defaults[0]
+        if self._default_routed_ipv4 and (
+            default is None
+            or default.interface == self.interface
+            or any(
+                state.lookups[address] != default
+                for address in self._default_routed_ipv4
+            )
+        ):
+            raise IsolationError("a container fixture address bypasses the normal link")
         for interface in state.interfaces:
             if _TUNNEL.fullmatch(interface):
                 routes = {

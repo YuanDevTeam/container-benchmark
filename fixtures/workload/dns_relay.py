@@ -311,7 +311,7 @@ def configuration(path):
     if interface is not None and (
         sys.platform != "darwin"
         or not isinstance(interface, str)
-        or re.fullmatch(r"en[0-9]+", interface) is None
+        or re.fullmatch(r"(?:en|bridge)[0-9]+", interface) is None
     ):
         raise ValueError("relay requires an explicit Darwin physical interface")
     if (

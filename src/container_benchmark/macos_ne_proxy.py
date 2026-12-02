@@ -57,7 +57,7 @@ def required_executables(profile, inventory):
 
 
 def verify_frozen_peer(identity, expected):
-    """Bind the VM's attested running process identities to frozen inputs."""
+    """Bind attested running process identities to frozen inputs."""
     processes = [
         row
         for row in identity["processes"]
@@ -110,14 +110,30 @@ def serving(
     assets,
     core_files_root,
     record,
+    container_image=None,
 ):
     """Start an exact catalogue peer and bind client and origin identities."""
     candidates = validate_profile_ports(profile)
     if profile != catalogue().get(profile.name) or profile.backend == "direct":
         raise ValueError("macOS PROXY requires an exact catalogue proxy profile")
-    addresses, ingress, source = _scope(vm_config)
-    if tuple(origin.ipv4 for origin in origins) != addresses:
-        raise ValueError("the running origin pair differs from the frozen VM bindings")
+    if container_image is None:
+        addresses, ingress, source = _scope(vm_config)
+        if tuple(origin.ipv4 for origin in origins) != addresses:
+            raise ValueError(
+                "the running origin pair differs from the frozen VM bindings"
+            )
+    else:
+        if vm_config is not None:
+            raise ValueError("macOS PROXY requires exactly one server backend")
+        addresses = tuple(
+            mac_full_runtime.private_ipv4(origin.ipv4) for origin in origins
+        )
+        if (
+            len(addresses) != 2
+            or len(set(addresses)) != 2
+            or any(origin.record.get("network_mode") != "nat" for origin in origins)
+        ):
+            raise ValueError("macOS PROXY requires two distinct NAT container origins")
     root = Path(root)
     samples = witnesses(assets, positive="www.qq.com")
     mac_full_runtime.stage_peer_artifacts(
@@ -126,43 +142,66 @@ def serving(
         expected_inventory=peer_artifact_inventory,
         selected_names={Path(path).name for path in peer_executables},
     )
+    expected_executables = peer_executables
+    if container_image is not None:
+        # The container's /work is a symlink. Attestation reads canonical paths.
+        expected_executables = {
+            "/run/benchmark/pressure-peers" + path.removeprefix("/work"): digest
+            for path, digest in peer_executables.items()
+        }
     with mac_full_peer.serving(
         root,
-        None,
+        container_image,
         samples,
         origins,
         profile,
         core_files_root=core_files_root,
         record=record,
+        apple_container=container_image is not None,
     ) as selected:
-        if not verify_frozen_peer(selected["identityExpected"], peer_executables):
+        if not verify_frozen_peer(selected["identityExpected"], expected_executables):
             raise ValueError(
                 f"{profile.name}: live peer differs from frozen executable inputs"
             )
         node, env = selected["node"], selected["environment"]
-        publication = env.get("publishedPorts", {})
+        if container_image is None:
+            publication = env.get("publishedPorts", {})
+            if (
+                selected["endpoint"] != ingress
+                or selected["source"] != source
+                or env.get("ipv4") != ingress
+                or env.get("sourceIPv4") != source
+                or env.get("networkMode") != "forward"
+            ):
+                raise ValueError(
+                    "the launched VM proxy differs from its frozen addresses"
+                )
+        else:
+            guest = selected["guest"]
+            ingress = source = mac_full_runtime.private_ipv4(guest.ipv4)
+            publication = env.get("containerPeerPorts", {})
+            if (
+                ingress in addresses
+                or selected["endpoint"] != ingress
+                or selected["source"] != source
+                or env.get("network_mode") != "nat"
+                or env.get("published_ports")
+                or env.get("published_ports_observed")
+                or any(origin.network != guest.network for origin in origins)
+            ):
+                raise ValueError("the container proxy escaped its owned NAT network")
         peer_ports = sorted(
             set(publication.get("tcp", ())) | set(publication.get("udp", ()))
         )
-        if (
-            selected["endpoint"] != ingress
-            or selected["source"] != source
-            or env.get("ipv4") != ingress
-            or env.get("sourceIPv4") != source
-            or env.get("networkMode") != "forward"
-            or set(publication) != {"tcp", "udp"}
-            or peer_ports != list(candidates)
-        ):
-            raise ValueError(
-                "the launched VM proxy differs from its frozen addresses or ports"
-            )
+        if set(publication) != {"tcp", "udp"} or peer_ports != list(candidates):
+            raise ValueError("the launched proxy differs from its frozen ports")
         if (
             node.get("server") != ingress
             or type(node.get("port")) is not int
             or node["port"] not in peer_ports
             or not set(validate_case_ports(node)) <= set(peer_ports)
         ):
-            raise ValueError("the staged node differs from the published VM proxy")
+            raise ValueError("the staged node differs from the launched proxy")
         if record["stagedClientTLS"]:
             raise ValueError("the current macOS test host requires inline client TLS")
         record.update(peerIngressIPv4=ingress, peerSourceIPv4=source)

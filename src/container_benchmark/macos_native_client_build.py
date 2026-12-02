@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,17 @@ PACKAGE = "macos-native-client"
 FIXTURE = FIXTURE_ROOT / "macos_native_client"
 COMMON = FIXTURE_ROOT / "mac_http" / "src"
 UDP = FIXTURE_ROOT / "mac_full_reference" / "src" / "udp_io.rs"
+CARGO_COMPILER_OVERRIDES = {
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "RUSTC",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC_WRAPPER",
+    "RUSTFLAGS",
+}
 
 
 def _lock_packages(path):
@@ -56,9 +68,18 @@ def build(root, source, *, release=True):
     lock = source / "Cargo.lock"
     original = _lock_packages(lock)
     shutil.copyfile(lock, crate / "Cargo.lock")
+    # Ignore inherited profile and compiler flags while retaining caches and SDKs.
+    cargo_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("CARGO_PROFILE_")
+        and key not in CARGO_COMPILER_OVERRIDES
+        and not (key.startswith("CARGO_TARGET_") and key.endswith("_RUSTFLAGS"))
+    }
     subprocess.run(
         ["cargo", "update", "--workspace", "--offline", "--quiet"],
         cwd=crate,
+        env=cargo_env,
         check=True,
     )
     resolved = _lock_packages(crate / "Cargo.lock")
@@ -77,6 +98,7 @@ def build(root, source, *, release=True):
             *profile,
         ],
         cwd=crate,
+        env=cargo_env,
         check=True,
     )
     binary = target / ("release" if release else "debug") / PACKAGE

@@ -57,41 +57,44 @@ def shape(mode):
     )
 
 
-def addendum(root, mode):
+def addendum(mode):
     if mode == "disabled":
         return None
     kind, scheme, port, active = shape(mode)
-    rules = (
-        [
-            {
-                "url": f"^{scheme}://{re.escape(host)}:{port}/(before/.*|witness)$",
-                "action": "replace",
-                "replacement-mode": "url",
-                "replacement": f"{scheme}://{final}:{FINAL_PORTS[kind]}/after/$1",
-            }
-            for host, final in zip(HOSTS, FINALS, strict=True)
-        ]
-        if active
-        else [{"url": "^http://unmatched.test/witness$", "action": "reject"}]
-    )
-    value = {
-        "http-ports": [PORTS["http"]],
-        "rewrite": {"enabled": True, "rules": rules},
-    }
-    if mode != "plain-rewrite":
-        value["mitm"] = {
-            "enabled": True,
-            "domains": [
-                {"pattern": name}
-                for name in (
-                    ["a.test", "b.test", "opaque.test"]
-                    if active
-                    else ["unmatched.test"]
-                )
-            ],
-            "ports": [port, FINAL_PORTS[kind]],
+    ports = (port,) if scheme == "http" else (port, FINAL_PORTS[kind])
+    if not active:
+        return {
+            "targets": [
+                {
+                    "origins": [f"https://unmatched.test:{p}" for p in ports],
+                    "intercept-only": True,
+                }
+            ]
         }
-    return value
+    return {
+        "targets": [
+            {
+                "origins": [
+                    f"{scheme}://{host}:{origin_port}"
+                    for host in dict.fromkeys((*HOSTS, *FINALS))
+                    for origin_port in ports
+                ],
+                "rules": [
+                    {
+                        "match": {
+                            "url-regex": f"^{scheme}://{re.escape(host)}:{port}/(before/.*|witness)$"
+                        },
+                        "request": {
+                            "url": {
+                                "replace": f"{scheme}://{final}:{FINAL_PORTS[kind]}/after/$1"
+                            }
+                        },
+                    }
+                    for host, final in zip(HOSTS, FINALS, strict=True)
+                ],
+            }
+        ]
+    }
 
 
 def connect(tun, peer, root, mode, branch, *, wrong_ca=False):
@@ -918,16 +921,18 @@ def guest(root, name):
             value["tls"] = {"custom-certifactes": [(root / "cert/ca.pem").read_text()]}
             save(configured["config"], value)
             configured["config"].chmod(0o600)
-            extra = addendum(root, mode)
+            extra = addendum(mode)
             if extra is not None:
                 save(job / "http.json", extra)
                 (job / "http.json").chmod(0o600)
                 configured["argv"] += ["-http-config", str(job / "http.json")]
-                if extra.get("mitm", {}).get("enabled"):
+                if mode != "plain-rewrite":
                     secret = private_ca_file(
                         job / "private-ca.json", root / "mitm/cert"
                     )
-                    configured["argv"] += ["-http-ca", str(secret)]
+                    configured["argv"] += ["-http-mitm", "-http-ca", str(secret)]
+                    if mode == "unmatched":
+                        configured["argv"].append("-http-intercept-only")
             process = NativeProcess(
                 configured["argv"], job / "process", pass_fds=tun.pass_fds
             )

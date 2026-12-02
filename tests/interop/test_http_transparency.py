@@ -9,6 +9,13 @@ from container_benchmark.interop import http_transparency as fixture
 
 
 class TransparencyEvidenceTests(unittest.TestCase):
+    def test_ech_quic_reaches_active_rewrite_with_clear_quic_as_control(self):
+        self.assertIn(("ech-quic-h3", "h3", True, False), fixture.REWRITE_CASES)
+        self.assertEqual(
+            fixture.INTERCEPT_ONLY_CASES, (("quic-h3", "h3", False, False),)
+        )
+        self.assertNotIn(("quic-h3", "h3", False, False), fixture.REWRITE_CASES)
+
     def test_atomic_receipt_visibility_wait_never_retries_business_or_invalid_json(
         self,
     ):

@@ -467,67 +467,68 @@ def configuration(peer, root, *, proxy=False):
     return value
 
 
-def addendum(root, *, mitm, proxy=False):
-    rules = [
-        {
-            "url": f"^http://original\\.test:{HTTP}/replace$",
-            "action": "replace",
-            "replacement-mode": "url",
-            "replacement": f"http://final.test:{HTTP}/final",
-        },
-        {"url": "/reject$", "action": "reject"},
-        {
-            "url": "/redirect$",
-            "action": "redirect307",
-            "replacement-mode": "url",
-            "replacement": "https://final.test/elsewhere",
-        },
-    ]
-    result = {"http-ports": [HTTP], "rewrite": {"enabled": True, "rules": rules}}
-    if proxy:
-        rules[0]["replacement"] = f"http://final.test:{HTTP}{PROXY_STRIPPED}"
-        rules.extend(
-            [
-                {
-                    "url": f"^http://original\\.test:{HTTP}/proxy-explicit$",
-                    "action": "replace",
-                    "replacement-mode": "url",
-                    "replacement": f"http://final.test:{HTTP}{PROXY_EXPLICIT}",
-                },
-                {
-                    "url": "/proxy-explicit$",
-                    "action": "request-header-set",
-                    "header": "Authorization",
-                    "value": NEW_AUTHORIZATION,
-                },
-                {
-                    "url": "/proxy-explicit$",
-                    "action": "request-header-set",
-                    "header": "Cookie",
-                    "value": NEW_COOKIE,
-                },
-            ]
-        )
-    if mitm:
-        rules.insert(
-            0,
+def addendum(*, mitm, proxy=False):
+    plain_origin = f"http://original.test:{HTTP}"
+    final_origin = f"http://final.test:{HTTP}"
+    plain = {
+        "origins": [plain_origin],
+        "rules": [
             {
-                "url": f"^https://a\\.test:{HTTPS2}/replace$",
-                "action": "replace",
-                "replacement-mode": "url",
-                "replacement": f"https://b.test:{HTTPS1}/final",
+                "match": {"path-exact": "/replace"},
+                "request": {
+                    "url": {
+                        "replace": final_origin
+                        + (PROXY_STRIPPED if proxy else "/final")
+                    }
+                },
             },
+            {"match": {"path-exact": "/reject"}, "request": {"url": {"reject": True}}},
+            {
+                "match": {"path-exact": "/redirect"},
+                "request": {
+                    "url": {
+                        "redirect": {
+                            "status": 307,
+                            "to": "https://final.test/elsewhere",
+                        }
+                    }
+                },
+            },
+        ],
+    }
+    if proxy:
+        plain["rules"].append(
+            {
+                "match": {"path-exact": "/proxy-explicit"},
+                "request": {
+                    "url": {"replace": final_origin + PROXY_EXPLICIT},
+                    "headers": [
+                        {"set": {"Authorization": NEW_AUTHORIZATION}},
+                        {"set": {"Cookie": NEW_COOKIE}},
+                    ],
+                },
+            }
         )
-        result["mitm"] = {
-            "enabled": True,
-            "domains": [
-                {"pattern": name}
-                for name in ("a.test", "b.test", "bad.test", "opaque.test")
-            ],
-            "exclude-domains": [{"pattern": "opaque.test"}],
-            "ports": [HTTPS1, HTTPS2],
-        }
-    return result
+    targets = [plain]
+    if mitm:
+        targets.append(
+            {
+                "origins": [
+                    f"https://{name}:{port}"
+                    for name in ("a.test", "b.test", "bad.test", "opaque.test")
+                    for port in (HTTPS1, HTTPS2)
+                ],
+                "rules": [
+                    {
+                        "match": {"url-regex": f"^https://a\\.test:{HTTPS2}/replace$"},
+                        "request": {
+                            "url": {"replace": f"https://b.test:{HTTPS1}/final"}
+                        },
+                    }
+                ],
+            }
+        )
+    return {"name": "HTTP processing fixture", "targets": targets}
 
 
 def origin_state(root, name):
@@ -764,7 +765,10 @@ def guest(root):
             directory = root / phase
             directory.mkdir()
             (directory / "data").mkdir()
-            save(directory / "http.json", addendum(root, mitm=mitm, proxy=proxy))
+            save(directory / "http.json", addendum(mitm=mitm, proxy=proxy))
+            mitm_args = (
+                ["-http-mitm", "-http-mitm-exclude", "opaque.test"] if mitm else []
+            )
             ca_args = []
             if mitm:
                 secret = private_ca_file(directory / "private-ca.json", root / "cert")
@@ -786,6 +790,7 @@ def guest(root):
                             str(directory / "config.json"),
                             "-http-config",
                             str(directory / "http.json"),
+                            *mitm_args,
                             "-http-ca",
                             str(directory / "intentionally-absent-private-ca.json"),
                             "-t",
@@ -806,6 +811,7 @@ def guest(root):
                             str(directory / "config.json"),
                             "-http-config",
                             str(directory / "http.json"),
+                            *mitm_args,
                             *ca_args,
                         ],
                         directory / "core.log",

@@ -183,12 +183,18 @@ def http_policy(mode, targets, flows, window_id):
     """
     if mode not in ("js", "mixed"):
         raise ValueError("full processing requires js or mixed")
-    authorities = []
+    origins = []
     for target in targets:
         scheme = "http" if target["family"] == "http-plain" else "https"
-        authorities.append(re.escape(f"{scheme}://{target['host']}:{target['port']}"))
-    prefix = "^(?:" + "|".join(authorities) + ")/v1/data/" + re.escape(window_id) + "/"
-    native, scripts = [], []
+        origins.append(f"{scheme}://{target['host']}:{target['port']}")
+    prefix = (
+        "^(?:"
+        + "|".join(map(re.escape, origins))
+        + ")/v1/data/"
+        + re.escape(window_id)
+        + "/"
+    )
+    rules = []
     for phase, direction, native_header, js_header in (
         ("request", "up", "X-Benchmark-Request-Native", "X-Benchmark-Request-JS"),
         ("response", "down", "X-Benchmark-Native", "X-Benchmark-JS"),
@@ -198,27 +204,7 @@ def http_policy(mode, targets, flows, window_id):
             for row in flows
             if row["family"] != "udp" and row["direction"] == direction
         ]
-        selector = {
-            "url": prefix + "(?:" + "|".join(identifiers) + ")/[0-9]+(?:\\?.*)?$",
-            "match": "regex",
-        }
-        if mode == "mixed":
-            native.extend(
-                [
-                    selector
-                    | {
-                        "action": phase + "-header-set",
-                        "header": native_header,
-                        "value": "native-v1",
-                    },
-                    selector
-                    | {
-                        "action": phase + "-body-replace",
-                        "search": "a",
-                        "replacement": "b",
-                    },
-                ]
-            )
+        selector = prefix + "(?:" + "|".join(identifiers) + ")/[0-9]+(?:\\?.*)?$"
         guard = ""
         if mode == "mixed":
             guard = (
@@ -246,30 +232,20 @@ def http_policy(mode, targets, flows, window_id):
             + json.dumps(witness)
             + ']}], body: {kind: "text", data: data}}; }'
         )
-        scripts.append(
-            selector
-            | {
-                "name": "owned-full-" + phase + "-transform",
-                "phase": phase,
-                "body": "text",
-                "source": source,
+        actions = {"js": {"body": "text", "source": source}}
+        if mode == "mixed":
+            actions["headers"] = [{"set": {native_header: "native-v1"}}]
+            actions["body"] = [{"replace": {"search": "a", "replacement": "b"}}]
+        rules.append(
+            {
+                "id": "owned-full-" + phase + "-transform",
+                "match": {"url-regex": selector},
+                phase: actions,
             }
         )
     return {
-        "http-ports": sorted(
-            {row["port"] for row in targets if row["family"] == "http-plain"}
-        ),
-        "rewrite": {"enabled": bool(native), "rules": native},
-        "http-scripts": {"enabled": True, "scripts": scripts},
-        "mitm": {
-            "enabled": True,
-            "domains": [
-                {"pattern": name} for name in sorted({row["host"] for row in targets})
-            ],
-            "ports": sorted(
-                {row["port"] for row in targets if row["family"] != "http-plain"}
-            ),
-        },
+        "name": "Vole Full Pressure",
+        "targets": [{"origins": origins, "rules": rules}],
     }
 
 
@@ -600,10 +576,14 @@ def prepare(
         root / "core-config.json",
         {
             "config": config,
-            "httpConfig": http_policy(mode, targets, flows, driver_window_id),
+            "httpPluginYaml": json.dumps(
+                http_policy(mode, targets, flows, driver_window_id)
+            ),
             "dataDir": str(root),
             "httpContext": {
-                "baseDir": str(root),
+                "mitmEnabled": True,
+                "rewriteEnabled": True,
+                "jsEnabled": True,
                 "ca": {
                     "certificate": _private_text(root / "tls/mitm-ca.pem"),
                     "privateKey": _private_text(root / "tls/mitm-ca.key"),

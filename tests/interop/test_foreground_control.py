@@ -78,20 +78,9 @@ class ForegroundTests(unittest.TestCase):
             foreground.http_business(tun, "192.0.2.1", "before")
         stream.connect.assert_called_once_with(("192.0.2.1", foreground.HTTP_PORT))
 
-    def test_provider_oracle_phase_is_bounded_and_cannot_select_an_arbitrary_resource(
-        self,
-    ):
-        self.assertEqual(origin.phase_value(b'{"phase":"after"}'), "after")
-        for body in (
-            b"x" * 129,
-            b"{}",
-            b'{"phase":"other"}',
-            b'{"phase":"after","extra":1}',
-        ):
-            with self.subTest(body=body), self.assertRaises(ValueError):
-                origin.phase_value(body)
+    def test_provider_oracle_cannot_select_an_arbitrary_resource(self):
         with self.assertRaises(ValueError):
-            origin.payload("/arbitrary-file", "before")
+            origin.payload("/arbitrary-file")
 
     def test_owned_stdin_is_forwarded_but_remains_owned_by_the_caller(self):
         with (

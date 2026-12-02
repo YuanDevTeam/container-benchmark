@@ -98,9 +98,14 @@ class HttpProcessingTests(unittest.TestCase):
             [f"DOMAIN,final.test,{node['name']}", "MATCH,DIRECT"],
         )
         self.assertEqual(server["hosts"], {"final.test": "192.0.2.1"})
-        rules = fixture.addendum(None, mitm=False, proxy=True)["rewrite"]["rules"]
+        rules = fixture.addendum(mitm=False, proxy=True)["targets"][0]["rules"]
         self.assertEqual(
-            {rule["header"] for rule in rules if "header" in rule},
+            {
+                name
+                for rule in rules
+                for operation in rule["request"].get("headers", [])
+                for name in operation["set"]
+            },
             {"Authorization", "Cookie"},
         )
 

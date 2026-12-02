@@ -24,11 +24,18 @@ class HttpContentTests(unittest.TestCase):
             max(len(item["response"]) for item in cases), fixture.LIMIT
         )
         policy = fixture.policy()
-        rules = policy["rewrite-providers"]["content"]["payload"]
+        self.assertEqual(set(policy), {"name", "targets"})
+        (target,) = policy["targets"]
+        rules = target["rules"]
         self.assertLessEqual(len(rules), 64)
-        self.assertEqual(len({rule["action"] for rule in rules}), 18)
-        self.assertNotIn("certificate", policy["mitm"])
-        self.assertEqual(policy["rewrite"]["rules"], [{"rule-set": "content"}])
+        self.assertEqual(len(target["origins"]), 3)
+        malformed = next(
+            rule for rule in rules if rule["match"]["url-regex"] == "/content/rollback$"
+        )
+        self.assertEqual(
+            [next(iter(operation)) for operation in malformed["response"]["body"]],
+            ["set", "json-patch"],
+        )
         self.assertEqual(gzip.decompress(fixture.compressed("gzip")), fixture.TEXT)
         self.assertEqual(zlib.decompress(fixture.compressed("deflate")), fixture.TEXT)
 

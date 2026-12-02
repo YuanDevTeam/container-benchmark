@@ -110,28 +110,35 @@ class HttpPressureTests(unittest.TestCase):
         self.assertFalse(http.body_witnesses(traffic)["valid"])
 
     def test_body_policy_preserves_url_query_and_uses_equal_length_phase_actions(self):
-        value = http.policy(Path("/unused"), "body-h2", ["cn.example"])
-        rules = value["rewrite"]["rules"]
+        value = http.policy("body-h2", ["cn.example"])
+        rewrite, headers, upload, download = value["targets"][0]["rules"]
         match = re.fullmatch(
-            rules[0]["url"], "https://cn.example:28182/before-up?size=65536"
+            rewrite["match"]["url-regex"],
+            "https://cn.example:28182/before-up?size=65536",
         )
         self.assertIsNotNone(match)
         self.assertEqual(match.groups(), ("up", "?size=65536"))
-        self.assertEqual(rules[0]["replacement"], "https://cn.example:28182/after-$1$2")
-        actions = {row["action"] for row in rules}
         self.assertEqual(
-            actions,
-            {
-                "replace",
-                "request-header-set",
-                "response-header-set",
-                "request-body-replace",
-                "response-body-replace",
-            },
+            rewrite["request"]["url"]["replace"], "https://cn.example:28182/after-$1$2"
         )
-        for row in rules:
-            if row["action"].endswith("body-replace"):
-                self.assertEqual((row["search"], row["replacement"]), ("a", "b"))
+        for phase, suffix, body_rule in (
+            ("request", "up", upload),
+            ("response", "down", download),
+        ):
+            self.assertEqual(
+                headers[phase]["headers"],
+                [{"set": {f"X-Bench-{phase.title()}": "new"}}],
+            )
+            self.assertEqual(
+                body_rule[phase]["body"],
+                [{"replace": {"search": "a", "replacement": "b"}}],
+            )
+            self.assertIsNotNone(
+                re.fullmatch(
+                    body_rule["match"]["url-regex"],
+                    f"https://cn.example:28182/after-{suffix}?size=65536",
+                )
+            )
         self.assertNotIn("private-key", json.dumps(value))
 
     def test_body_origin_requires_sealed_independent_per_flow_delivery(self):
@@ -249,7 +256,7 @@ class HttpPressureTests(unittest.TestCase):
             ("transparent-h1", "HTTP/1.1", 28181),
             ("transparent-h2", "HTTP/2.0", 28182),
         ):
-            self.assertIsNone(http.policy(root, mode, fixture["names"]))
+            self.assertIsNone(http.policy(mode, fixture["names"]))
             argv = http.http_argv(
                 root,
                 workload.fixed_args(1000, 60, "tcp"),
@@ -275,37 +282,35 @@ class HttpPressureTests(unittest.TestCase):
         self.assertIn("HTTP/UDP/DNS client children", measured["scope"])
 
     def test_rewrite_retains_authority_and_query_and_disabled_reads_no_ca(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self.assertIsNone(http.policy(root, "disabled", ["cn.example"]))
-            value = http.policy(root, "plain-rewrite", ["cn.example"])
-        rule = value["rewrite"]["rules"][0]
-        match = re.fullmatch(rule["url"], "http://cn.example:28180/before?seconds=60")
+        self.assertIsNone(http.policy("disabled", ["cn.example"]))
+        value = http.policy("plain-rewrite", ["cn.example"])
+        target = value["targets"][0]
+        self.assertEqual(target["origins"], ["http://cn.example:28180"])
+        rule = target["rules"][0]
+        match = re.fullmatch(
+            rule["match"]["url-regex"], "http://cn.example:28180/before?seconds=60"
+        )
         self.assertIsNotNone(match)
         self.assertEqual(match.group(1), "?seconds=60")
-        self.assertEqual(rule["replacement"], "http://cn.example:28180/after$1")
-        self.assertEqual(rule["replacement-mode"], "url")
+        self.assertEqual(
+            rule["request"]["url"]["replace"], "http://cn.example:28180/after$1"
+        )
         self.assertNotIn("mitm", value)
 
     def test_mitm_selects_only_the_actual_business_domains_and_protocol_port(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for mode, port in (("mitm-h1", 28181), ("mitm-h2", 28182)):
-                value = http.policy(root, mode, ["cn.example", "other.test"])
-                self.assertEqual(
-                    value["mitm"]["domains"],
-                    [
-                        {"pattern": "cn.example"},
-                        {"pattern": "other.test"},
-                    ],
-                )
-                self.assertEqual(value["mitm"]["ports"], [port])
-                self.assertTrue(value["mitm"]["enabled"])
-                self.assertNotIn("certificate", value["mitm"])
-                self.assertNotIn("private-key", value["mitm"])
-                self.assertTrue(
-                    all(f":{port}/" in row["url"] for row in value["rewrite"]["rules"])
-                )
+        for mode, port in (("mitm-h1", 28181), ("mitm-h2", 28182)):
+            value = http.policy(mode, ["cn.example", "other.test"])
+            target = value["targets"][0]
+            self.assertEqual(
+                target["origins"],
+                [f"https://cn.example:{port}", f"https://other.test:{port}"],
+            )
+            self.assertTrue(http.tls_intercepted(mode))
+            self.assertNotIn("certificate", json.dumps(value))
+            self.assertNotIn("private-key", json.dumps(value))
+            self.assertTrue(
+                all(f":{port}/" in row["match"]["url-regex"] for row in target["rules"])
+            )
 
     def test_final_witness_distinguishes_rewritten_delivery_from_prepared_only(self):
         flow = {

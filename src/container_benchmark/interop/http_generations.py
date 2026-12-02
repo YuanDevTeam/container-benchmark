@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-from ..http_inputs import ca_material
+from ..http_inputs import ca_material, plugin_payload
 from . import http_content as content
 from . import http_processing as http
 from . import http_providers as providers
@@ -24,42 +24,56 @@ from .mihomo_lab import save, sha256
 from .protocol_integration import Invoke
 
 
-def policy(root, generation):
-    value = http.addendum(root, mitm=True)
-    value["rewrite-providers"] = {
-        "generation": {"type": "file", "path": "generation.json"},
-        "advanced": {
-            "type": "inline",
-            "payload": [
-                {
-                    "name": "Preserved advanced rule " + generation,
-                    "url": "/unselected$",
-                    "enabled": False,
-                    "action": "response-body-json-patch",
-                    "patch": [{"op": "add", "path": "/enabled", "value": False}],
-                }
-            ],
-        },
+def policy(generation):
+    source = f"https://a.test:{http.HTTPS2}"
+    destination = f"https://b.test:{http.HTTPS2}/{generation}"
+    return {
+        "name": "HTTP generation fixture",
+        "targets": [
+            {
+                "origins": [source],
+                "rules": [
+                    {
+                        "match": {"path-exact": "/generation"},
+                        "request": {"url": {"replace": destination}},
+                    },
+                    {
+                        "name": "Preserved advanced rule " + generation,
+                        "match": {"path-exact": "/unselected"},
+                        "response": {
+                            "body": [
+                                {
+                                    "json-patch": [
+                                        {
+                                            "op": "add",
+                                            "path": "/enabled",
+                                            "value": False,
+                                        }
+                                    ]
+                                }
+                            ],
+                        },
+                    },
+                ],
+            }
+        ],
     }
-    value["rewrite"]["rules"].insert(0, {"rule-set": "generation"})
-    value["rewrite"]["rules"].append({"rule-set": "advanced"})
-    return value
 
 
-def generation_payload(root, generation):
-    save(
-        root / "generation.json",
+def preview(invoke, *documents, path="/generation"):
+    result = invoke.call(
+        "testHttp",
         {
-            "payload": [
-                {
-                    "url": f"https://a.test:{http.HTTPS2}/generation",
-                    "match": "exact",
-                    "action": "replace",
-                    "replacement": f"https://b.test:{http.HTTPS2}/{generation}",
-                }
-            ]
+            **plugin_payload(*documents, mitmEnabled=True),
+            "url": f"https://a.test:{http.HTTPS2}{path}",
         },
     )
+    if (
+        result.get("resourcesReady") is not True
+        or result.get("httpsReady") is not False
+    ):
+        raise ValueError("offline plugin preview differs or claims TLS readiness")
+    return result
 
 
 def rejected(invoke, method, payload, instance):
@@ -106,21 +120,19 @@ def request(root, wire, stream, *, authority="a.test", path="/generation", expec
 
 def sequence(invoke, instance, configured, tun, root, peer, record):
     config_yaml = json.dumps(configured)
-    old_policy, new_policy = policy(root, "old"), policy(root, "new")
-    for document in (old_policy, new_policy):
-        document["rewrite-providers"].update(providers.declarations(peer))
-        document["rewrite"]["rules"].insert(0, {"rule-set": "remote"})
-    generation_payload(root, "old")
+    base = http.addendum(mitm=True)
     providers.state(root, "remote-old")
-    old_context = {"baseDir": str(root), "ca": ca_material(root / "cert")}
-    new_context = {"baseDir": str(root), "ca": ca_material(root / "cert2")}
-    source_context = {"baseDir": str(root)}
+    status, old_remote, etag = providers.fetch(peer)
+    if status != 200 or old_remote is None or not etag:
+        raise ValueError("initial host plugin download failed")
+    local_settings = {"mitmEnabled": True, "excludeDomains": ["opaque.test"]}
+    old_context = dict(local_settings, ca=ca_material(root / "cert"))
+    new_context = dict(local_settings, ca=ca_material(root / "cert2"))
     invoke.call(
         "start",
         {
             "configYaml": config_yaml,
-            "httpConfigYaml": json.dumps(old_policy),
-            "httpContext": old_context,
+            **plugin_payload(policy("old"), old_remote, base, **old_context),
         },
         instance,
     )
@@ -143,96 +155,59 @@ def sequence(invoke, instance, configured, tun, root, peer, record):
             request(root, old, 5, authority="denied.test", expected=None),
             request(root, old, 7, path="/remote-generation", expected="/remote-old"),
         ]
-        # The fixture is the headless host: saving preserves complete advanced
-        # settings, and Core operations never merge the saved draft into a live
-        # session implicitly.
+        # The headless host stores and validates complete plugin documents before
+        # submitting them. The active Core keeps its original snapshots.
         settings = root / "saved-http-settings.json"
-        save(settings, new_policy)
-        if json.loads(settings.read_text()) != new_policy:
+        pending_policy = policy("pending")
+        save(settings, pending_policy)
+        pending = settings.read_text()
+        if json.loads(pending) != pending_policy:
             raise ValueError("headless host lost advanced HTTP fields")
-        generation_payload(root, "pending")
-        unprepared = invoke.call(
-            "testHttp",
-            {
-                "httpConfigYaml": json.dumps(new_policy),
-                "httpContext": source_context,
-                "url": f"https://a.test:{http.HTTPS2}/generation",
-            },
-        )
-        if (
-            unprepared.get("resourcesReady") is not False
-            or unprepared.get("outcome") != "unprepared"
-        ):
-            raise ValueError("offline test unexpectedly acquired an external file")
-        record["offline_before_explicit_refresh"] = unprepared
-        invoke.call(
-            "refreshHttpProviders",
-            {
-                "httpConfigYaml": json.dumps(new_policy),
-                "httpContext": source_context,
-            },
-        )
-        evaluated = invoke.call(
-            "testHttp",
-            {
-                "httpConfigYaml": json.dumps(new_policy),
-                "httpContext": source_context,
-                "url": f"https://a.test:{http.HTTPS2}/generation",
-            },
-        )
-        if (
-            evaluated.get("resourcesReady") is not True
-            or evaluated.get("targetUrl") != f"https://b.test:{http.HTTPS2}/pending"
-            or evaluated.get("httpsReady") is not False
-        ):
+
+        status, unchanged, unchanged_etag = providers.fetch(peer, etag=etag)
+        if (status, unchanged, unchanged_etag) != (304, None, etag):
             raise ValueError(
-                "offline prepared candidate differs or claims TLS readiness"
+                "host plugin conditional request did not retain the original bytes"
             )
+        evaluated = preview(invoke, pending, old_remote, base)
+        if evaluated.get("targetUrl") != f"https://b.test:{http.HTTPS2}/pending":
+            raise ValueError("offline candidate differs from saved plugin")
         record["offline_pending"] = evaluated
         record["saved_advanced_fields_preserved"] = True
         record["old_after_refresh"] = request(root, old, 9, expected="/old")
-        generation_payload(root, "discarded-candidate")
+
         providers.state(root, "invalid-update", invalid=True)
+        status, malformed, _ = providers.fetch(peer, etag=etag)
+        if status != 200 or malformed is None:
+            raise ValueError("invalid host plugin fixture was not delivered")
         rejected(
             invoke,
-            "refreshHttpProviders",
-            {
-                "httpConfigYaml": json.dumps(new_policy),
-                "httpContext": source_context,
-            },
-            None,
-        )
-        preserved = invoke.call(
             "testHttp",
             {
-                "httpConfigYaml": json.dumps(new_policy),
-                "httpContext": source_context,
+                **plugin_payload(pending, malformed, base, mitmEnabled=True),
                 "url": f"https://a.test:{http.HTTPS2}/generation",
-            },
-        )
-        if preserved.get("targetUrl") != f"https://b.test:{http.HTTPS2}/pending":
-            raise ValueError("failed update exposed a partial provider candidate")
-        wrong_source = copy.deepcopy(new_policy)
-        wrong_source["rewrite-providers"]["remote"]["header"]["Authorization"] = [
-            "Bearer invalid-provider",
-        ]
-        rejected(
-            invoke,
-            "refreshHttpProviders",
-            {
-                "httpConfigYaml": json.dumps(wrong_source),
-                "httpContext": source_context,
             },
             None,
         )
-        record["provider_bad_update_retained_complete_candidate"] = True
-        record["provider_auth_change_did_not_reuse_cache"] = True
+        preserved = preview(
+            invoke, pending, old_remote, base, path="/remote-generation"
+        )
+        if preserved.get("targetUrl") != f"https://b.test:{http.HTTPS2}/remote-old":
+            raise ValueError("last valid downloaded plugin no longer previews")
+        record["last_valid_download_preview"] = preserved
+        status, unauthorized, _ = providers.fetch(
+            peer, authorization="Bearer invalid-provider"
+        )
+        if status != 403 or unauthorized is not None:
+            raise ValueError("host plugin origin did not reject different credentials")
+        record["host_rejected_invalid_plugin"] = True
+        record["plugin_source_rejected_wrong_credentials"] = True
         rejected(
             invoke,
             "updateConfig",
             {
                 "configYaml": config_yaml,
-                "httpConfigYaml": json.dumps(new_policy),
+                **plugin_payload(pending, old_remote, base),
             },
             instance,
         )
@@ -245,22 +220,19 @@ def sequence(invoke, instance, configured, tun, root, peer, record):
             "reconnect",
             {
                 "configYaml": config_yaml,
-                "httpConfigYaml": json.dumps(new_policy),
-                "httpContext": invalid_context,
+                **plugin_payload(pending, old_remote, base, **invalid_context),
             },
             instance,
         )
         record["old_after_rejection"] = request(root, old, 13, expected="/old")
         record["invalid_candidate_rejected"] = True
-        generation_payload(root, "new")
         providers.state(root, "remote-new")
-        invoke.call(
-            "refreshHttpProviders",
-            {
-                "httpConfigYaml": json.dumps(new_policy),
-                "httpContext": source_context,
-            },
-        )
+        status, new_remote, _ = providers.fetch(peer, etag=etag)
+        if status != 200 or new_remote is None:
+            raise ValueError("replacement host plugin was not delivered")
+        save(settings, policy("new"))
+        new_plugin = settings.read_text()
+        preview(invoke, new_plugin, new_remote, base)
         record["old_after_remote_update"] = request(
             root,
             old,
@@ -272,8 +244,7 @@ def sequence(invoke, instance, configured, tun, root, peer, record):
             "reconnect",
             {
                 "configYaml": config_yaml,
-                "httpConfigYaml": json.dumps(new_policy),
-                "httpContext": new_context,
+                **plugin_payload(new_plugin, new_remote, base, **new_context),
             },
             instance,
         )
@@ -306,7 +277,7 @@ def sequence(invoke, instance, configured, tun, root, peer, record):
             raise ValueError("removed exclusive CA still accepted new TLS session")
         # Fail after stopping the old runtime: the new Controller address is
         # occupied by an owned management-only socket. Recovery must use actual
-        # old payload, not reread the now changed provider file.
+        # old published payload, even though the host holds another candidate.
         with socket.socket() as occupied:
             occupied.bind(("127.0.0.1", 0))
             occupied.listen(1)
@@ -314,14 +285,15 @@ def sequence(invoke, instance, configured, tun, root, peer, record):
             invalid_config["external-controller"] = (
                 f"127.0.0.1:{occupied.getsockname()[1]}"
             )
-            generation_payload(root, "not-applied")
+            save(settings, policy("not-applied"))
             rejected(
                 invoke,
                 "reconnect",
                 {
                     "configYaml": json.dumps(invalid_config),
-                    "httpConfigYaml": json.dumps(new_policy),
-                    "httpContext": new_context,
+                    **plugin_payload(
+                        settings.read_text(), new_remote, base, **new_context
+                    ),
                 },
                 instance,
             )
@@ -382,136 +354,6 @@ def sequence(invoke, instance, configured, tun, root, peer, record):
             upstream_ca_unchanged=True,
             no_origin_after_stop=True,
         )
-
-
-def periodic_policy(root, peer):
-    value = http.addendum(root, mitm=True)
-    remote = providers.declarations(peer)["remote"]
-    remote.update(path="rewrite-cache/periodic.json", interval=1)
-    value["rewrite-providers"] = {"periodic": remote}
-    value["rewrite"]["rules"] = [{"rule-set": "periodic"}]
-    return value
-
-
-def prepared_target(invoke, document, root):
-    return invoke.call(
-        "testHttp",
-        {
-            "httpConfigYaml": json.dumps(document),
-            "httpContext": {"baseDir": str(root)},
-            "url": f"https://a.test:{http.HTTPS2}/remote-generation",
-        },
-    )
-
-
-def wait_provider(root, generation, transfer):
-    deadline = time.monotonic() + 4
-    while True:
-        rows = http.origin_state(root, "http-provider-receipts.json")
-        matching = [row for row in rows if row.get("etag") == f'"{generation}"']
-        if matching and matching[-1].get("transfer") == transfer:
-            return rows
-        if matching and matching[-1].get("transfer") == "timed-out":
-            raise ValueError("paused provider timed out before Stop cancelled it")
-        if time.monotonic() >= deadline:
-            raise TimeoutError("provider transfer did not reach " + transfer)
-        time.sleep(0.02)
-
-
-def periodic_resources(invoke, instance, configured, tun, root, peer, record):
-    document = periodic_policy(root, peer)
-    startup = {
-        "configYaml": json.dumps(configured),
-        "httpConfigYaml": json.dumps(document),
-        "httpContext": {"baseDir": str(root), "ca": ca_material(root / "cert")},
-    }
-    providers.state(root, "period-old")
-    before = len(http.origin_state(root, "http-provider-receipts.json"))
-    invoke.call("start", startup, instance)
-    result = record["periodic_resources"] = {"interval_seconds": 1}
-    try:
-        with http.connect(
-            tun, (peer, http.HTTPS2), root=root, sni="a.test", alpn="h2"
-        ) as held:
-            result["initial"] = request(
-                root, held, 1, path="/remote-generation", expected="/period-old"
-            )
-            providers.state(root, "period-new")
-            deadline = time.monotonic() + 4
-            while True:
-                try:
-                    pending = prepared_target(invoke, document, root)
-                except RuntimeError as error:
-                    if str(error) != "Vole public Invoke testHttp failed":
-                        raise
-                    pending = {}
-                if (
-                    pending.get("resourcesReady") is True
-                    and pending.get("targetUrl")
-                    == f"https://b.test:{http.HTTPS2}/period-new"
-                    and pending.get("httpsReady") is False
-                ):
-                    break
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        "periodic refresh did not publish a pending candidate"
-                    )
-                time.sleep(0.02)
-            rows = http.origin_state(root, "http-provider-receipts.json")[before:]
-            if not any(
-                row.get("etag") == '"period-new"'
-                and row["status"] == 200
-                and row["authenticated"]
-                for row in rows
-            ):
-                raise ValueError(
-                    "periodic candidate lacks an independent source receipt"
-                )
-            result["pending"] = pending
-            result["held_after_periodic_refresh"] = request(
-                root, held, 3, path="/remote-generation", expected="/period-old"
-            )
-            with http.connect(
-                tun, (peer, http.HTTPS2), root=root, sni="a.test", alpn="h2"
-            ) as fresh:
-                result["fresh_after_periodic_refresh"] = request(
-                    root, fresh, 1, path="/remote-generation", expected="/period-old"
-                )
-            providers.state(root, "period-interrupted", pause=True)
-            wait_provider(root, "period-interrupted", "paused")
-            started = time.monotonic()
-            invoke.call("stop", instance=instance)
-            result["download_stop_seconds"] = time.monotonic() - started
-            if invoke.call("getState", instance=instance)["state"] != "stopped":
-                raise ValueError("download Stop did not stop the native runtime")
-            cancelled = wait_provider(root, "period-interrupted", "cancelled")
-            # Wait longer than the actual provider interval. A source timeout
-            # or a surviving maintenance task cannot pass this barrier.
-            time.sleep(1.1)
-            after_stop = http.origin_state(root, "http-provider-receipts.json")
-            if after_stop != cancelled:
-                raise ValueError(
-                    "HTTP resource source was accessed after Stop returned"
-                )
-            preserved = prepared_target(invoke, document, root)
-            if preserved.get("targetUrl") != f"https://b.test:{http.HTTPS2}/period-new":
-                raise ValueError("interrupted download replaced the complete candidate")
-            result.update(
-                source_cancelled=True,
-                no_source_access_after_stop=True,
-                pending_after_cancel=preserved,
-                source_receipts=after_stop[before:],
-            )
-        providers.state(root, "period-new")
-        invoke.call("start", startup, instance)
-        with http.connect(
-            tun, (peer, http.HTTPS2), root=root, sni="a.test", alpn="h2"
-        ) as fresh:
-            result["restart_applied_complete_candidate"] = request(
-                root, fresh, 1, path="/remote-generation", expected="/period-new"
-            )
-    finally:
-        invoke.call("stop", instance=instance)
 
 
 def pending_body_credit(wire, authority):
@@ -580,8 +422,9 @@ def pending_body_credit(wire, authority):
 def body_stop(invoke, instance, configured, tun, root, peer, record):
     startup = {
         "configYaml": json.dumps(configured),
-        "httpConfigYaml": json.dumps(content.policy()),
-        "httpContext": {"baseDir": str(root), "ca": ca_material(root / "cert")},
+        **plugin_payload(
+            content.policy(), mitmEnabled=True, ca=ca_material(root / "cert")
+        ),
     }
     before = http.origin_state(root, "http-content-receipts.json")
     invoke.call("start", startup, instance)
@@ -676,9 +519,6 @@ def guest(root):
             instance = invoke.call("createInstance")["instanceId"]
             try:
                 sequence(
-                    invoke, instance, configured, tun, root, fixture["origin"], record
-                )
-                periodic_resources(
                     invoke, instance, configured, tun, root, fixture["origin"], record
                 )
                 content.run_guest(

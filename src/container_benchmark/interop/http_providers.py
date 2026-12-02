@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import threading
+from http.client import HTTPConnection
 
 from .mihomo_lab import save
 
 AUTHORIZATION = "Bearer synthetic-provider"
 PATH = "/rewrite-provider"
+MAX_BODY = 65536
 
 
 class ProviderService:
@@ -29,7 +31,7 @@ class ProviderService:
         )
         state = json.loads((self.root / "remote-provider-state.json").read_text())
         body = state["body"].encode()
-        if len(body) > 65536:
+        if len(body) > MAX_BODY:
             raise ValueError("provider response exceeded fixture bound")
         conditional = headers.get("if-none-match") == state["etag"]
         status = 403 if not authenticated else 304 if conditional else 200
@@ -77,39 +79,46 @@ class ProviderService:
 
 def state(root, generation, *, invalid=False, pause=False):
     payload = {
-        "payload": [
+        "name": "Remote HTTP generation fixture",
+        "targets": [
             {
-                "url": "https://a.test:25882/remote-generation",
-                "match": "exact",
-                "action": "replace",
-                "replacement": "https://b.test:25882/" + generation,
+                "origins": ["https://a.test:25882"],
+                "rules": [
+                    {
+                        "match": {"path-exact": "/remote-generation"},
+                        "request": {
+                            "url": {"replace": "https://b.test:25882/" + generation}
+                        },
+                    }
+                ],
             }
-        ]
+        ],
     }
     temporary = root / "remote-provider-state.tmp"
     save(
         temporary,
         {
             "etag": '"' + generation + '"',
-            "body": "payload: invalid" if invalid else json.dumps(payload),
+            "body": "targets: invalid" if invalid else json.dumps(payload),
             "pause": pause,
         },
     )
     temporary.replace(root / "remote-provider-state.json")
 
 
-def declarations(peer):
-    return {
-        "remote": {
-            "type": "http",
-            "url": f"http://{peer}:25880{PATH}",
-            "path": "rewrite-cache/remote.json",
-            "interval": 0,
-            "header": {"Authorization": [AUTHORIZATION]},
-        },
-        "unreferenced": {
-            "type": "http",
-            "url": f"http://{peer}:25880/never-load",
-            "interval": 0,
-        },
-    }
+def fetch(peer, *, authorization=AUTHORIZATION, etag=None):
+    """Read the owned source from the host, without rewriting its document."""
+    headers = {"Authorization": authorization}
+    if etag is not None:
+        headers["If-None-Match"] = etag
+    connection = HTTPConnection(peer, 25880, timeout=4)
+    try:
+        connection.request("GET", PATH, headers=headers)
+        response = connection.getresponse()
+        body = response.read(MAX_BODY + 1)
+        if len(body) > MAX_BODY or (response.status != 200 and body):
+            raise ValueError("unexpected host plugin source response body")
+        document = body.decode() if response.status == 200 else None
+        return response.status, document, response.getheader("ETag")
+    finally:
+        connection.close()

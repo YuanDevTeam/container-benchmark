@@ -154,7 +154,7 @@ uv run --locked python -m container_benchmark.http_pressure \
 
 `http_processing`覆盖 URL／头／正文改写、跨 origin 凭据清除、选择性 TLS、H1／H2、
 原站内容与来源及 Stop；可选 library 追加 Linux 无界面 Invoke 宿主合同。
-`http_generations`通过生产 Invoke／Free 验证 CA 与活跃连接的配置代次。
+`http_generations`通过生产 Invoke／Free 验证 CA 与活跃连接的配置代次。测试宿主下载并验证完整插件原文，显式重连后才更新活跃会话。
 CA 使用独立 `0600`材料文件，不安装系统信任，私钥随临时资源删除。
 `http_experience`与`http_body_experience`使用同样的 source／binary／output 参数，
 分别验证五状态日常／少量慢连接，以及四个 H1／H2 正文有限任务；有限体验不套用定速性能门槛。
@@ -166,6 +166,7 @@ CA 使用独立 `0600`材料文件，不安装系统信任，私钥随临时资�
 
 ECH／GREASE／H3 透明旁路使用 `interop.http_transparency`，除 source／binary／output 外，
 传 `--boring-out /path/to/boring-sys-build/out`和`--boring-include /path/to/boring-sys-build/out/boringssl/include`。
+普通 H3 旁路使用仅解密目标。ECH over QUIC 与 H1／H2 的对照使用开启改写的插件。
 输入须来自同一 Linux ARM64 Core 构建；复用已构建 BoringSSL 公共 API，不修改第三方源码。
 
 ## 指标口径

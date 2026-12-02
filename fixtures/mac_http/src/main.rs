@@ -233,7 +233,10 @@ fn core_start(
     lifecycle: &mut Value,
 ) -> io::Result<String> {
     let data = absolute_file(envelope, "dataDir")?;
-    if !data.is_dir() || !envelope["config"].is_object() || !envelope["httpConfig"].is_object() {
+    let plugin = envelope["httpPluginYaml"]
+        .as_str()
+        .ok_or_else(|| fail("missing frozen HTTP plugin YAML"))?;
+    if !data.is_dir() || !envelope["config"].is_object() {
         return Err(fail("invalid frozen Core configuration envelope"));
     }
     core.invoke("initialize", None, json!({"dataDir":data}))
@@ -259,8 +262,7 @@ fn core_start(
     config["tun"]["file-descriptor"] = fd.into();
     config["tun"]["auto-route"] = false.into();
     config["tun"]["auto-detect-interface"] = false.into();
-    let mut payload = json!({"configYaml":config.to_string(),
-        "httpConfigYaml":envelope["httpConfig"].to_string()});
+    let mut payload = json!({"configYaml":config.to_string(), "httpConfigYamls":[plugin]});
     if !envelope["httpContext"].is_null() {
         // Private PKI remains only in the private input and bounded worker pipe.
         payload["httpContext"] = envelope["httpContext"].clone();

@@ -160,23 +160,15 @@ def websocket_without_token(kind, unix, certificate):
         connection.close()
 
 
-def origin_control(origin, phase=None):
+def origin_control(origin):
     connection = http.client.HTTPConnection(origin, HTTP_PORT, timeout=1)
     try:
-        body = None if phase is None else json.dumps({"phase": phase}).encode()
-        connection.request(
-            "GET" if phase is None else "PUT",
-            "/snapshot" if phase is None else "/phase",
-            body=body,
-        )
+        connection.request("GET", "/snapshot")
         response = connection.getresponse()
         raw = response.read(4097)
         if response.status != 200 or len(raw) > 4096:
             raise ValueError("foreground origin control response differs")
-        result = json.loads(raw)
-        if phase is not None and result.get("phase") != phase:
-            raise ValueError("foreground phase acknowledgement differs")
-        return result
+        return json.loads(raw)
     finally:
         connection.close()
 
@@ -222,23 +214,21 @@ def configuration():
     return config
 
 
-def http_policy(origin):
+def http_policy(origin, phase):
     return {
-        "http-ports": [HTTP_PORT],
-        "rewrite-providers": {
-            "live": {
-                "type": "http",
-                "url": f"http://{origin}:{HTTP_PORT}/http-rules.json",
-                "path": "http-pending.json",
-                "interval": 1,
-            }
-        },
-        "rewrite": {"enabled": True, "rules": [{"rule-set": "live"}]},
-        "mitm": {
-            "enabled": True,
-            "domains": [{"pattern": "loaded-ca.fixture"}],
-            "ports": [443],
-        },
+        "name": "Foreground HTTP fixture",
+        "targets": [
+            {
+                "origins": [f"http://{origin}:{HTTP_PORT}"],
+                "rules": [
+                    {
+                        "match": {"path-exact": "/request"},
+                        "response": {"headers": [{"set": {"X-Vole-Phase": phase}}]},
+                    }
+                ],
+            },
+            {"origins": ["https://loaded-ca.fixture"], "intercept-only": True},
+        ],
     }
 
 
@@ -440,7 +430,7 @@ class Foreground:
         directory = local / "hup-material"
         directory.mkdir()
         policy, private = directory / "http.json", directory / "ca.json"
-        save(policy, http_policy(self.origin))
+        save(policy, http_policy(self.origin, "before"))
         save(
             private,
             {"certificate": self.cert.read_text(), "privateKey": self.key.read_text()},
@@ -449,26 +439,25 @@ class Foreground:
         with (
             self.start(
                 "hup-active-http",
-                extra=("-http-config", str(policy), "-http-ca", str(private)),
+                extra=(
+                    "-http-config",
+                    str(policy),
+                    "-http-mitm",
+                    "-http-intercept-only",
+                    "-http-ca",
+                    str(private),
+                ),
             ) as (core, active, path, data, record),
             self.probe.tcp_connect(self.origin, tun=self.tun, timeout=3) as tcp,
             self.business.udp() as udp,
         ):
             controller.exchange(self.probe, tcp, udp, self.witness)
             record["before"] = http_business(self.tun, self.origin, "before")
-            origin_control(self.origin, "after")
-            cache = data / "data/http-pending.json"
-
-            def pending():
-                try:
-                    return (
-                        json.loads(cache.read_bytes())["payload"][0]["value"] == "after"
-                    )
-                except (FileNotFoundError, json.JSONDecodeError):
-                    return False
-
-            dns_stale.wait_for(pending, seconds=8)
-            record["provider_pending_cache_sha256"] = sha256(cache)
+            save(policy, http_policy(self.origin, "after"))
+            record["saved_plugin_sha256"] = sha256(policy)
+            record["active_after_saving_plugin"] = http_business(
+                self.tun, self.origin, "before"
+            )
             policy.write_text("invalid independent HTTP: [")
             private.write_text("invalid private CA input")
             active["rules"][0] = "DST-PORT,24500,REJECT"
@@ -480,7 +469,7 @@ class Foreground:
             )
             controller.exchange(self.probe, tcp, udp, self.witness)
             record["new_flow_origin_delta"] = self.business.rejected()
-            record["active_after_pending_and_hup"] = http_business(
+            record["active_after_plugin_change_and_hup"] = http_business(
                 self.tun, self.origin, "before"
             )
             log = data / "core.log"

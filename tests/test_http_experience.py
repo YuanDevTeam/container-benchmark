@@ -304,13 +304,20 @@ class HttpExperienceTests(unittest.TestCase):
         self,
     ):
         with patch.object(http.Path, "read_text", return_value="synthetic CA") as read:
-            self.assertIsNone(http.addendum(http.Path("/unused"), "disabled"))
+            self.assertIsNone(http.addendum("disabled"))
             read.assert_not_called()
-            unmatched = http.addendum(http.Path("/unused"), "unmatched")
-        self.assertTrue(
-            set(http.HOSTS).isdisjoint(
-                row["pattern"] for row in unmatched["mitm"]["domains"]
-            )
+            unmatched = http.addendum("unmatched")
+        self.assertEqual(
+            unmatched["targets"],
+            [
+                {
+                    "origins": [
+                        f"https://unmatched.test:{port}"
+                        for port in (stream.PORTS["h1"], stream.FINAL_PORTS["h1"])
+                    ],
+                    "intercept-only": True,
+                }
+            ],
         )
         read.assert_not_called()
         self.assertNotIn("private-key", json.dumps(unmatched))

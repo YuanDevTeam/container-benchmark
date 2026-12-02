@@ -69,69 +69,61 @@ def h2(mode):
     return mode.endswith("h2") or mode == "unmatched"
 
 
-def policy(root, mode, names):
+def policy(mode, names):
     if mode == "disabled" or mode in CONTROLS:
         return None
     scheme = "https" if mode != "plain-rewrite" else "http"
     port = PORTS[mode]
     if mode == "unmatched":
         return {
-            "http-ports": [PORTS["plain-rewrite"]],
-            "mitm": {
-                "enabled": True,
-                "domains": [{"pattern": "unmatched.test"}],
-                "ports": [port],
-            },
-            "rewrite": {
-                "enabled": True,
-                "rules": [{"url": "^https://unmatched.test/$", "action": "reject"}],
-            },
+            "targets": [
+                {
+                    "origins": [f"https://unmatched.test:{port}"],
+                    "rules": [
+                        {
+                            "match": {"path-exact": "/"},
+                            "request": {"url": {"reject": True}},
+                        }
+                    ],
+                }
+            ]
         }
     suffix = "-(up|down)" if mode == "body-h2" else ""
-    result = {
-        "http-ports": [PORTS["plain-rewrite"]],
-        "rewrite": {
-            "enabled": True,
-            "rules": [
-                {
-                    "url": f"^{scheme}://{re.escape(name)}:{port}/before{suffix}(\\?.*)?$",
-                    "action": "replace",
-                    "replacement-mode": "url",
-                    "replacement": f"{scheme}://{name}:{port}/after"
-                    + ("-$1$2" if suffix else "$1"),
-                }
-                for name in names
-            ],
-        },
-    }
+    rules = []
     for name in names:
-        selector = (
-            f"^{scheme}://{re.escape(name)}:{port}/(?:before|after){suffix}(?:\\?.*)?$"
+        prefix = f"^{scheme}://{re.escape(name)}:{port}/"
+        replacement = f"{scheme}://{name}:{port}/after" + ("-$1$2" if suffix else "$1")
+        rules.extend(
+            [
+                {
+                    "match": {"url-regex": f"{prefix}before{suffix}(\\?.*)?$"},
+                    "request": {"url": {"replace": replacement}},
+                },
+                {
+                    "match": {
+                        "url-regex": f"{prefix}(?:before|after){suffix}(?:\\?.*)?$"
+                    },
+                    "request": {"headers": [{"set": {"X-Bench-Request": "new"}}]},
+                    "response": {"headers": [{"set": {"X-Bench-Response": "new"}}]},
+                },
+            ]
         )
-        for action, header in (
-            ("request-header-set", "X-Bench-Request"),
-            ("response-header-set", "X-Bench-Response"),
-        ):
-            result["rewrite"]["rules"].append(
-                {"url": selector, "action": action, "header": header, "value": "new"}
-            )
         if mode == "body-h2":
             for direction, phase in (("up", "request"), ("down", "response")):
-                result["rewrite"]["rules"].append(
+                selector = f"{prefix}(?:before|after)-{direction}(?:\\?.*)?$"
+                rules.append(
                     {
-                        "url": f"^{scheme}://{re.escape(name)}:{port}/(?:before|after)-{direction}(?:\\?.*)?$",
-                        "action": phase + "-body-replace",
-                        "search": "a",
-                        "replacement": "b",
+                        "match": {"url-regex": selector},
+                        phase: {
+                            "body": [{"replace": {"search": "a", "replacement": "b"}}]
+                        },
                     }
                 )
-    if tls_intercepted(mode):
-        result["mitm"] = {
-            "enabled": True,
-            "domains": [{"pattern": name} for name in names],
-            "ports": [port],
-        }
-    return result
+    return {
+        "targets": [
+            {"origins": [f"{scheme}://{name}:{port}" for name in names], "rules": rules}
+        ]
+    }
 
 
 def http_argv(root, args, tun, branch, mode, fixture, ready, release):
@@ -600,16 +592,16 @@ def guest(root, name):
                 peers[-1],
                 tun.tun,
             )
-            extra = policy(root, mode, fixture["names"])
+            extra = policy(mode, fixture["names"])
             if extra is not None:
                 save(job / "http.json", extra)
                 (job / "http.json").chmod(0o600)
                 configured["argv"] += ["-http-config", str(job / "http.json")]
-                if extra.get("mitm", {}).get("enabled"):
+                if tls_intercepted(mode) or mode == "unmatched":
                     secret = private_ca_file(
                         job / "private-ca.json", root / "mitm/cert"
                     )
-                    configured["argv"] += ["-http-ca", str(secret)]
+                    configured["argv"] += ["-http-mitm", "-http-ca", str(secret)]
             if tls_intercepted(mode):
                 value = json.loads(configured["config"].read_text())
                 value["tls"] = {

@@ -162,17 +162,19 @@ class MacFullInputPreparationTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 root, _ = self.prepare(mode=mode)
                 manifest = json.loads((root / "manifest.json").read_text())
-                policy = json.loads((root / "core-config.json").read_text())[
-                    "httpConfig"
-                ]
-                self.assertTrue(policy["mitm"]["enabled"])
-                self.assertEqual(policy["mitm"]["ports"], [28202, 28203])
-                self.assertEqual(policy["http-ports"], [28201])
-                scripts = policy["http-scripts"]["scripts"]
-                self.assertEqual(len(scripts), 2)
+                envelope = json.loads((root / "core-config.json").read_text())
+                policy = json.loads(envelope["httpPluginYaml"])
+                self.assertTrue(envelope["httpContext"]["mitmEnabled"])
+                (target_policy,) = policy["targets"]
                 self.assertEqual(
-                    len(policy["rewrite"]["rules"]), 4 if mode == "mixed" else 0
+                    set(target_policy["origins"]),
+                    {
+                        f"{'http' if target['family'] == 'http-plain' else 'https'}://{target['host']}:{target['port']}"
+                        for target in manifest["targets"]
+                    },
                 )
+                rules = target_policy["rules"]
+                self.assertEqual(len(rules), 2)
                 for flow in manifest["fullFlows"]:
                     if flow["targetIndex"] is None:
                         continue
@@ -183,12 +185,20 @@ class MacFullInputPreparationTests(unittest.TestCase):
                         "request" if flow["direction"] == "up" else "response"
                     )
                     matched = [
-                        script["phase"]
-                        for script in scripts
-                        if re.fullmatch(script["url"], url)
+                        phase
+                        for rule in rules
+                        for phase in ("request", "response")
+                        if phase in rule
+                        and re.fullmatch(rule["match"]["url-regex"], url)
                     ]
                     self.assertEqual(matched, [expected_phase])
-                for script in scripts:
+                for rule in rules:
+                    actions = rule.get("request", rule.get("response"))
+                    self.assertEqual(
+                        set(actions),
+                        {"js", "headers", "body"} if mode == "mixed" else {"js"},
+                    )
+                    script = actions["js"]
                     self.assertIn("input.body.data.length !== 65536", script["source"])
                     self.assertIn(
                         "native-v1>js-v1" if mode == "mixed" else "js-v1",

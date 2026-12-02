@@ -93,14 +93,14 @@ class HttpGenerationsTests(unittest.TestCase):
             root = Path(directory)
             identity_files(root)
             configured = http.configuration("192.0.2.1", root)
-            value = generations.policy(root, "new")
+            value = generations.policy("new")
             encoded = json.dumps(value)
             self.assertNotIn("CA2", encoded)
             self.assertNotIn("KEY2", encoded)
             self.assertEqual(json.loads(encoded), value)
-            self.assertEqual(value["rewrite"]["rules"][0], {"rule-set": "generation"})
-            advanced = value["rewrite-providers"]["advanced"]["payload"][0]
-            self.assertFalse(advanced["patch"][0]["value"])
+            generation, advanced = value["targets"][0]["rules"]
+            self.assertEqual(generation["match"], {"path-exact": "/generation"})
+            self.assertFalse(advanced["response"]["body"][0]["json-patch"][0]["value"])
             self.assertEqual(configured["tls"]["custom-certifactes"], ["CA1"])
 
     def test_cli_private_input_is_created_owner_only_and_separate(self):
@@ -140,14 +140,6 @@ class HttpGenerationsTests(unittest.TestCase):
             if kind == 0:
                 data.append((flags, stream, len(payload)))
         self.assertEqual(data, [(0, 1, 16384), (0, 1, 16384)])
-
-    def test_periodic_resource_has_separate_cache_and_an_actual_interval(self):
-        with tempfile.TemporaryDirectory() as directory:
-            document = generations.periodic_policy(Path(directory), "192.0.2.1")
-        self.assertEqual(document["rewrite"]["rules"], [{"rule-set": "periodic"}])
-        provider = document["rewrite-providers"]["periodic"]
-        self.assertEqual(provider["interval"], 1)
-        self.assertEqual(provider["path"], "rewrite-cache/periodic.json")
 
 
 if __name__ == "__main__":

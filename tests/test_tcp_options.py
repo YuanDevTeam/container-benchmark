@@ -112,6 +112,44 @@ class TcpOptionsTests(unittest.TestCase):
                             self.assertFalse(record["module_loaded"])
                         self.assertEqual(actions, ["probe"])
 
+    def test_vm_brutal_module_is_observed_and_left_preloaded(self):
+        proof = {
+            "status": "PASS",
+            "kernelRelease": "7.3.0-11-generic",
+            "brutalVersion": "2.0.1",
+            "mptcpEnabled": 1,
+            "moduleSignatureEnforced": True,
+            "congestionControl": "bbr",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            guest = SimpleNamespace(
+                record={"backend": "ssh-vm", "kernelPreflight": proof},
+                root=Path(temporary),
+                execute=Mock(),
+            )
+
+            def observe(argv, output, *, timeout):
+                self.assertIn("import kernel_proof", argv[-1])
+                self.assertEqual(timeout, 15)
+                output.write_text(json.dumps(proof))
+
+            guest.execute.side_effect = observe
+            with tcp_options.module_context(guest) as record:
+                self.assertTrue(record["module_loaded"])
+                self.assertFalse(record["loaded_by_fixture"])
+                self.assertNotIn("cleanup", record)
+            self.assertEqual(record["cleanup"], "PASS")
+            self.assertEqual(guest.execute.call_count, 2)
+            self.assertTrue(record["default_congestion_control"]["unchanged"])
+
+            guest.record["kernelPreflight"] = proof | {"moduleSignatureEnforced": False}
+            with (
+                self.assertRaisesRegex(RuntimeError, "verified native VM"),
+                tcp_options.module_context(guest),
+            ):
+                self.fail("untrusted module cannot enter the VM fixture")
+            self.assertEqual(guest.execute.call_count, 2)
+
     def test_module_preflight_checks_registration_without_tcp_close_sockopts(self):
         with (
             patch.object(tcp_options, "isolated"),

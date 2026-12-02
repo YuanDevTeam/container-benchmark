@@ -25,6 +25,7 @@ from pathlib import Path
 from ..download_cache import daily as shared_daily
 from ..guest_architecture import architecture
 from ..releases import latest_release, release_asset
+from ..server_vm import watch_server_files
 from . import config_apply as apply
 from . import controller_streams as controller
 from . import deferred_control, dns_stale
@@ -269,7 +270,7 @@ class Foreground:
         self.root, self.tun, self.fixture, self.report = root, tun, fixture, report
         self.probe = reference._load_probe()
         self.origin = fixture["origin"]
-        self.witness = ipaddress.ip_address(fixture["consumer"]).packed
+        self.witness = ipaddress.ip_address(fixture["source"]).packed
         self.base = tun.configure(configuration())
         self.business = deferred_control.Witness(
             root, tun, self.base, self.probe, fixture, report
@@ -891,6 +892,7 @@ def consumer_phases():
 def run(source, binary, output):
     from ..inputs import source_identity
     from ..paths import BENCHMARK_ROOT
+    from ..server_vm_source import interop_source
     from . import deferred_network
     from .masque_interop import module_cache
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
@@ -949,21 +951,40 @@ def run(source, binary, output):
                         root / (instance.name + "-ipv6.log"),
                         timeout=5,
                     )
+                observed_ipv4 = interop_source(consumer, origin, report)
+                observed_ipv6 = interop_source(consumer, origin, report, family=6)
                 save(
                     root / "foreground-fixture.json",
-                    {"origin": origin.ipv4, "consumer": consumer.ipv4},
+                    {
+                        "origin": origin.ipv4,
+                        "consumer": consumer.ipv4,
+                        "source": observed_ipv4,
+                    },
                 )
                 # All public peer compilation completes before either consumer runs.
                 prepared = deferred_network.prepare_origin(root, origin)
                 report["peers"] = prepared["identities"]
                 fixture = json.loads((root / "network-fixture.json").read_text())
-                fixture.update(consumer=consumer.ipv4, consumer_ipv6=consumer_ipv6)
+                fixture.update(
+                    consumer=consumer.ipv4,
+                    consumer_ipv6=consumer_ipv6,
+                    source=observed_ipv4,
+                    source_ipv6=observed_ipv6,
+                )
                 save(root / "network-fixture.json", fixture)
                 launcher = (
                     "import json,subprocess,sys; "
                     "subprocess.Popen(json.loads(sys.argv[1]),stdin=subprocess.DEVNULL,"
                     "stdout=open('/work/network-origin.log','wb'),stderr=subprocess.STDOUT,"
                     "start_new_session=True)"
+                )
+                stack.enter_context(
+                    watch_server_files(
+                        origin,
+                        Path(prepared["ready_file"]).name,
+                        "network-origin-results.json",
+                        push=("network-origin-stop",),
+                    )
                 )
                 origin.execute(
                     ["python3", "-c", launcher, json.dumps(prepared["origin_command"])],

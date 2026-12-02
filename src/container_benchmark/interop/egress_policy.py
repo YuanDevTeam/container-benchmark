@@ -8,6 +8,7 @@ import importlib.util
 import ipaddress
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
@@ -19,6 +20,7 @@ import threading
 import time
 from pathlib import Path
 
+from ..server_vm import watch_server_files
 from . import mihomo_interop as reference
 from .mihomo_lab import save, sha256
 from .processes import OwnedProcess
@@ -29,6 +31,7 @@ BLOCK_MARK, PASS_MARK = 0x5601, 0x5602
 MARK_TABLE = "vole_egress_policy"
 PEER_PORT, DNS_PORT, CONTROLLER = 25851, 25853, 19090
 INNER_PEER_PORT = 25852
+DNS_SNAPSHOT_BYTES = 256
 PAYLOAD = b"egress-policy-real-tun"
 
 
@@ -254,23 +257,34 @@ def _business(probe, tun, origin, witness, expected):
     return require_delta(before, probe.origin_stats(origin), expected)
 
 
-def _dns_counts(root):
-    deadline = time.monotonic() + 1
-    while True:
-        try:
-            return json.loads((root / "egress-dns-counts.json").read_text())
-        except (FileNotFoundError, json.JSONDecodeError):
-            # Separate guest mounts can briefly miss the atomically replaced
-            # counter file. Missing evidence still fails after a fixed bound.
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.02)
+def _dns_counts(fixture):
+    # Use the zero-length frame reserved for fixture control on the DNS listener.
+    with (
+        socket.create_connection((fixture["origin"], DNS_PORT), timeout=2) as wire,
+        wire.makefile("rb") as reader,
+    ):
+        wire.sendall(b"\x00\x00" + bytes.fromhex(fixture["dns_token"]))
+        header = reader.read(2)
+        length = int.from_bytes(header, "big")
+        if len(header) != 2 or not 0 < length <= DNS_SNAPSHOT_BYTES:
+            raise ValueError("egress DNS snapshot length differs")
+        body = reader.read(length)
+        if len(body) != length:
+            raise ValueError("egress DNS snapshot was truncated")
+    counts = json.loads(body)
+    if (
+        not isinstance(counts, dict)
+        or set(counts) != {"tcp", "udp"}
+        or any(type(value) is not int or value < 0 for value in counts.values())
+    ):
+        raise ValueError("egress DNS snapshot counts differ")
+    return counts
 
 
-def _dns_business(root, tun, case, origin):
+def _dns_business(fixture, tun, case):
     from ..tun_workload import dns_answers, dns_question
 
-    before = _dns_counts(root)
+    before = _dns_counts(fixture)
     query = dns_question(case["id"] + ".test", 1, 0x5601)
     with tun.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
         dns.settimeout(3)
@@ -286,7 +300,7 @@ def _dns_business(root, tun, case, origin):
             if case["pass"]:
                 answers = dns_answers(query, response)
                 if [row["data"] for row in answers if row["type"] == 1] != [
-                    ipaddress.ip_address(origin).packed
+                    ipaddress.ip_address(fixture["origin"]).packed
                 ]:
                     raise ValueError("TUN DNS answer differs")
             elif not (
@@ -298,7 +312,7 @@ def _dns_business(root, tun, case, origin):
                 and response[12 : len(query)] == query[12:]
             ):
                 raise ValueError("denied DNS returned an unexpected response")
-    after = _dns_counts(root)
+    after = _dns_counts(fixture)
     delta = {key: after[key] - before[key] for key in before}
     if case["pass"]:
         if (
@@ -449,21 +463,21 @@ def guest(root):
                             marked_before = _marked_packets()
                             if "dns" in case:
                                 record["dns_origin_delta"] = _dns_business(
-                                    root, tun, case, fixture["origin"]
+                                    fixture, tun, case
                                 )
                                 if not case["pass"]:
                                     record["data_control"] = _business(
                                         probe,
                                         tun,
                                         fixture["origin"],
-                                        fixture["consumer"],
+                                        fixture["source"],
                                         True,
                                     )
                             else:
                                 witness = (
                                     fixture["peer"]
                                     if "node" in case or "node_mark" in case
-                                    else fixture["consumer"]
+                                    else fixture["source"]
                                 )
                                 record["origin_delta"] = _business(
                                     probe, tun, fixture["origin"], witness, case["pass"]
@@ -509,7 +523,7 @@ def guest(root):
                                     "unmarked traffic matched the drop mark"
                                 )
                             after_business = probe.origin_stats(fixture["origin"])
-                            after_dns = _dns_counts(root)
+                            after_dns = _dns_counts(fixture)
                             process.ensure_alive()
                             process.process.send_signal(signal.SIGTERM)
                             process.process.wait(timeout=5)
@@ -518,7 +532,7 @@ def guest(root):
                         time.sleep(0.1)
                         record["no_origin_after_stop"] = (
                             probe.origin_stats(fixture["origin"]) == after_business
-                            and _dns_counts(root) == after_dns
+                            and _dns_counts(fixture) == after_dns
                         )
                         if not record["no_origin_after_stop"]:
                             raise ValueError(
@@ -556,6 +570,7 @@ def dns_origin(root):
     }
     probe = reference._load_probe()
     lock, counts = threading.Lock(), {"tcp": 0, "udp": 0}
+    token = bytes.fromhex(fixture["dns_token"])
     save(root / "egress-dns-counts.json", counts)
 
     def reply(query, transport):
@@ -572,7 +587,18 @@ def dns_origin(root):
             self.request.settimeout(5)
             try:
                 size = struct.unpack("!H", probe.exact(self.request, 2))[0]
-                if not 0 < size <= 512:
+                if size == 0:
+                    if self.client_address[0] != fixture[
+                        "source"
+                    ] or not secrets.compare_digest(
+                        probe.exact(self.request, len(token)), token
+                    ):
+                        return
+                    with lock:
+                        snapshot = json.dumps(counts).encode()
+                    self.request.sendall(struct.pack("!H", len(snapshot)) + snapshot)
+                    return
+                if size > 512:
                     return
                 response = reply(probe.exact(self.request, size), "tcp")
                 self.request.sendall(struct.pack("!H", len(response)) + response)
@@ -588,8 +614,9 @@ def dns_origin(root):
                 return
 
     with contextlib.ExitStack() as stack:
+        address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
         servers = [
-            stack.enter_context(kind(("0.0.0.0", DNS_PORT), handler))
+            stack.enter_context(kind((address, DNS_PORT), handler))
             for kind, handler in (
                 (socketserver.ThreadingTCPServer, TCP),
                 (socketserver.ThreadingUDPServer, UDP),
@@ -603,6 +630,7 @@ def dns_origin(root):
 
 
 def run(source, binary, output, selected=None):
+    from ..server_vm_source import interop_source
     from .mihomo_lab import (
         Guest,
         Session,
@@ -677,6 +705,8 @@ def run(source, binary, output, selected=None):
                         "origin": origin.ipv4,
                         "peer": peer.ipv4,
                         "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, origin, report),
+                        "dns_token": secrets.token_hex(16),
                         "cases": report["requested_cases"],
                     },
                 )
@@ -753,19 +783,23 @@ def run(source, binary, output, selected=None):
                     )
                 reference._wait_tcp(origin.ipv4, 24500)
                 reference._wait_tcp(origin.ipv4, DNS_PORT)
-                deadline = time.monotonic() + 30
-                while (
-                    not (root / "peer/ready").is_file()
-                    or not (root / "egress-dns.ready").is_file()
+                with (
+                    watch_server_files(origin, "egress-dns.ready"),
+                    watch_server_files(peer, "peer/ready", "peer/status.json"),
                 ):
-                    if (
-                        time.monotonic() >= deadline
-                        or (root / "peer/status.json").exists()
+                    deadline = time.monotonic() + 30
+                    while (
+                        not (root / "peer/ready").is_file()
+                        or not (root / "egress-dns.ready").is_file()
                     ):
-                        raise RuntimeError(
-                            "egress controlled peers did not become ready"
-                        )
-                    time.sleep(0.05)
+                        if (
+                            time.monotonic() >= deadline
+                            or (root / "peer/status.json").is_file()
+                        ):
+                            raise RuntimeError(
+                                "egress controlled peers did not become ready"
+                            )
+                        time.sleep(0.05)
                 consumer.execute(
                     [
                         "env",

@@ -14,11 +14,13 @@ import tempfile
 from pathlib import Path
 
 
-def materialize_input_directory(source: Path, destination: Path) -> None:
-    """Stage frozen inputs without requiring Windows symlink privileges."""
+def materialize_input_directory(source: Path, destination: Path, *, copy=False) -> None:
+    """Stage frozen inputs where a relative workspace link may be unavailable."""
     source, destination = Path(source).resolve(strict=True), Path(destination)
     if os.name == "nt":
         shutil.copytree(source, destination, copy_function=shutil.copyfile)
+    elif copy:
+        shutil.copytree(source, destination)
     else:
         destination.symlink_to(
             Path(os.path.relpath(source, destination.parent.resolve(strict=True))),

@@ -40,6 +40,7 @@ from .http_experience_io import (
 )
 from .http_inputs import private_ca_file
 from .inputs import materialize_input_directory, save, sha256, source_identity
+from .server_vm import watch_server_files
 
 HOSTS = ("a.test", "opaque.test")
 FINALS = ("b.test", "opaque.test")
@@ -659,12 +660,11 @@ def origin(root, branch):
     (root / f"http-origin-{branch}.pid").write_text(str(os.getpid()))
     with contextlib.ExitStack() as stack:
         servers = []
+        address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
         for kind in PORTS:
             for final in (False, True):
                 server = stack.enter_context(
-                    Server(
-                        ("0.0.0.0", (FINAL_PORTS if final else PORTS)[kind]), Handler
-                    )
+                    Server((address, (FINAL_PORTS if final else PORTS)[kind]), Handler)
                 )
                 server.kind, server.final = kind, final
                 if kind != "http":
@@ -1126,6 +1126,7 @@ def run(
     from .interop.http_processing import certificates
     from .linux_builder import LinuxGuest, build_traffic, builder_inputs, install_tools
     from .paths import BENCHMARK_ROOT
+    from .server_vm_source import direct_source
     from .session import Session
 
     profile = importlib.import_module(module)
@@ -1176,10 +1177,13 @@ def run(
                 }
                 if any(contains_ip(assets, peer.ipv4) for peer in peers):
                     raise ValueError("HTTP origins must be outside CN GeoIP")
+                expected_source, source_proof = direct_source(consumer, peers)
+                if source_proof is not None:
+                    report["direct_source_proof"] = source_proof
                 save(
                     root / "http-experience.json",
                     {
-                        "source": consumer.ipv4,
+                        "source": expected_source,
                         "origins": [peer.ipv4 for peer in peers],
                         "witnesses": samples,
                         "assets": acquired["directory"],
@@ -1238,37 +1242,45 @@ def run(
                             "message": str(error)[:2048],
                         }
                     report["runs"][name] = window_result(job / "report.json", failure)
-                    for branch, peer in enumerate(peers):
-                        peer.execute(
-                            [
-                                "python3",
-                                "-c",
-                                "import os,signal,pathlib; os.kill(int(pathlib.Path("
-                                "'/run/benchmark/http-origin-"
-                                + str(branch)
-                                + ".pid').read_text()),signal.SIGUSR1)",
-                            ],
-                            job / f"origin-{branch}-snapshot.log",
-                            timeout=5,
-                        )
-                    deadline = time.monotonic() + 2
-                    while True:
-                        try:
-                            counters = [
-                                json.loads(
-                                    (root / f"http-origin-{branch}.json").read_text()
-                                )[name]
-                                for branch in range(2)
-                            ]
-                            cases = report["runs"][name].get("cases", [])
-                            if profile.origin_complete(counters, cases):
+                    with contextlib.ExitStack() as snapshots:
+                        origin_receipts = [
+                            root / f"http-origin-{branch}.json"
+                            for branch in range(len(peers))
+                        ]
+                        for branch, (peer, path) in enumerate(
+                            zip(peers, origin_receipts, strict=True)
+                        ):
+                            snapshots.enter_context(watch_server_files(peer, path.name))
+                            peer.execute(
+                                [
+                                    "python3",
+                                    "-c",
+                                    "import os,signal,pathlib; "
+                                    "os.kill(int(pathlib.Path("
+                                    "'/run/benchmark/http-origin-"
+                                    + str(branch)
+                                    + ".pid').read_text()),signal.SIGUSR1)",
+                                ],
+                                job / f"origin-{branch}-snapshot.log",
+                                timeout=5,
+                            )
+                        deadline = time.monotonic() + 2
+                        while True:
+                            try:
+                                counters = [
+                                    json.loads(path.read_text())[name]
+                                    for path in origin_receipts
+                                ]
+                            except (FileNotFoundError, KeyError):
+                                counters = []
+                            else:
+                                cases = report["runs"][name].get("cases", [])
+                                if profile.origin_complete(counters, cases):
+                                    break
+                            if time.monotonic() >= deadline:
+                                record_origin_failure(report["runs"][name], counters)
                                 break
-                        except FileNotFoundError:
-                            counters = []
-                        if time.monotonic() >= deadline:
-                            record_origin_failure(report["runs"][name], counters)
-                            break
-                        time.sleep(0.01)
+                            time.sleep(0.01)
                     report["runs"][name]["origin_summary"] = counters
                     if report["runs"][name]["status"] != "MEASURED":
                         report["runs"][name]["failure_logs"] = failure_logs(root, job)

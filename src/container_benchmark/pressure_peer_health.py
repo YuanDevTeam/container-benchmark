@@ -20,6 +20,12 @@ MAX_FD_RECORDS = 128
 MAX_FILTER_PORTS = 512
 IDENTITY_SOURCE = "owned-guest-procfs-v1"
 SHA256 = re.compile(r"[0-9a-f]{64}")
+IMAGE_BINDING_FIELDS = (
+    "preparedImageFingerprint",
+    "imageRef",
+    "imageDigest",
+    "imageIdentityKind",
+)
 
 
 def identity_digest(value):
@@ -99,8 +105,29 @@ def _terminal_command(argv):
     return argv, launchers, environment
 
 
+def observe_server_vm(expected):
+    """Read the actual VM boot, OS and role namespace inside the SSH session."""
+    uname = os.uname()
+    observed = {
+        "bootID": bounded_text("/proc/sys/kernel/random/boot_id", 128).strip(),
+        "kernelRelease": uname.release,
+        "machine": uname.machine,
+        "osReleaseSHA256": file_identity("/etc/os-release", limit=8192)["sha256"],
+        "host": uname.nodename,
+        "networkNamespace": network_namespace("self"),
+    }
+    if (
+        not re.fullmatch(
+            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", observed["bootID"]
+        )
+        or observed != expected
+    ):
+        raise ValueError("peer VM or role namespace differs from the preflight")
+    return observed
+
+
 def prelaunch_identity(root):
-    """Verify host-frozen artifacts/sources, then freeze image executables.
+    """Verify host-frozen artifacts/sources, then freeze guest executables.
 
     Called before the supervisor exists. The expected manifest is immutable
     for this peer generation; observations must never amend its expectations.
@@ -118,15 +145,22 @@ def prelaunch_identity(root):
         or identity_digest(definitions) != request.get("commandManifestSHA256")
     ):
         raise ValueError("peer commands differ from the host prelaunch manifest")
-    marker = read_json(MARKER)
-    fingerprint = marker.get("fingerprint")
-    if (
-        not SHA256.fullmatch(str(fingerprint))
-        or request.get("preparedImageFingerprint") != fingerprint
-        or request.get("imageRef") != "localhost/vole-benchmark/ubuntu:" + fingerprint
-        or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(request.get("imageDigest")))
-    ):
-        raise ValueError("peer prelaunch image binding differs")
+    if "serverVM" in request:
+        if any(key in request for key in IMAGE_BINDING_FIELDS):
+            raise ValueError("peer prelaunch mixes VM and image identity")
+        binding = {"serverVM": observe_server_vm(request["serverVM"])}
+    else:
+        marker = read_json(MARKER)
+        fingerprint = marker.get("fingerprint")
+        if (
+            not SHA256.fullmatch(str(fingerprint))
+            or request.get("preparedImageFingerprint") != fingerprint
+            or request.get("imageRef")
+            != "localhost/vole-benchmark/ubuntu:" + fingerprint
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(request.get("imageDigest")))
+        ):
+            raise ValueError("peer prelaunch image binding differs")
+        binding = {key: request[key] for key in IMAGE_BINDING_FIELDS}
     source_sha = _source_manifest(request["sourceFiles"])
     if source_sha != request.get("sourceManifestSHA256"):
         raise ValueError("peer launcher source manifest differs")
@@ -152,7 +186,11 @@ def prelaunch_identity(root):
         else:
             identity = canonical_runtime_executable(executable)
             canonical = identity["path"]
-            provenance = identity["provenance"]
+            provenance = (
+                "vm-system-canonical-prelaunch"
+                if "serverVM" in binding
+                else identity["provenance"]
+            )
         if definition.get("ss_plugin_namespace"):
             wrappers.append("ip")
         launchers = []
@@ -197,15 +235,12 @@ def prelaunch_identity(root):
             "guestID",
             "profileID",
             "commandManifestSHA256",
-            "preparedImageFingerprint",
-            "imageRef",
-            "imageDigest",
-            "imageIdentityKind",
             "sourceManifestSHA256",
             "sourceFiles",
             "serverArtifactSHA256",
         )
     }
+    expected.update(binding)
     expected["processes"] = []
     for index, definition in enumerate(definitions):
         expected["processes"].append(process(str(index), definition))
@@ -338,15 +373,17 @@ def identity_snapshot(root, scope=None):
         result.update(
             {
                 key: expected[key]
-                for key in (
-                    "guestID",
-                    "profileID",
-                    "commandManifestSHA256",
-                    "imageDigest",
-                )
+                for key in ("guestID", "profileID", "commandManifestSHA256")
             }
         )
-        result["preparedImageFingerprint"] = read_json(MARKER)["fingerprint"]
+        if "serverVM" in expected:
+            vm = observe_server_vm(expected["serverVM"])
+            if network_namespace(owner["pid"]) != vm["networkNamespace"]:
+                raise ValueError("peer supervisor left the owned VM role namespace")
+            result["serverVM"] = vm
+        else:
+            result["imageDigest"] = expected["imageDigest"]
+            result["preparedImageFingerprint"] = read_json(MARKER)["fingerprint"]
         result["sourceManifestSHA256"] = _source_manifest(expected["sourceFiles"])
         result["owner"] = process_identity(owner, expected["supervisor"])
         children = owner["processes"]
@@ -424,6 +461,7 @@ def verify_peer_identity(expected, before, after):
                 "imageDigest",
                 "preparedImageFingerprint",
                 "sourceManifestSHA256",
+                "serverVM",
             ):
                 if key in expected and observation.get(key) != expected[key]:
                     raise ValueError("peer observation differs from prelaunch binding")

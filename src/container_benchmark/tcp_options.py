@@ -226,13 +226,86 @@ def module_action(action, state_path, expected=None):
 
 
 @contextlib.contextmanager
+def _vm_module_context(guest, enabled, label):
+    expected = guest.record.get("kernelPreflight", {})
+    if (
+        expected.get("status") != "PASS"
+        or not expected.get("kernelRelease")
+        or not expected.get("brutalVersion")
+        or expected.get("mptcpEnabled") != 1
+        or expected.get("moduleSignatureEnforced") is not True
+        or expected.get("congestionControl") != "bbr"
+    ):
+        raise RuntimeError("TCP Brutal requires verified native VM kernel evidence")
+
+    def observe(phase):
+        output = Path(guest.root) / f"{label}-vm-module-{phase}.json"
+        guest.execute(
+            [
+                "env",
+                "PYTHONPATH=/src/benchmark/src",
+                "python3",
+                "-B",
+                "-c",
+                "import json; from container_benchmark.server_vm_runtime "
+                "import kernel_proof; print(json.dumps(kernel_proof()))",
+            ],
+            output,
+            timeout=15,
+        )
+        actual = json.loads(output.read_text())
+        if any(
+            actual.get(field) != expected.get(field)
+            for field in (
+                "status",
+                "kernelRelease",
+                "brutalVersion",
+                "mptcpEnabled",
+                "moduleSignatureEnforced",
+                "congestionControl",
+            )
+        ):
+            raise RuntimeError("server VM TCP Brutal evidence changed")
+        return actual
+
+    before = observe("before")
+    record = guest.record[label] = {
+        "backend": "ssh-vm",
+        "kernel": before["kernelRelease"],
+        "brutalVersion": before["brutalVersion"],
+        "moduleSignatureEnforced": True,
+        "module_loaded": True,
+        "loaded_by_fixture": False,
+        "requested": enabled,
+        "probe_scope": (
+            "preloaded module registration; parameters/version require connected "
+            "data sockets"
+        ),
+    }
+    try:
+        yield record
+    finally:
+        after = observe("after")
+        record["default_congestion_control"] = {
+            "before": before["congestionControl"],
+            "after": after["congestionControl"],
+            "unchanged": True,
+        }
+        record["cleanup"] = "PASS"
+
+
+@contextlib.contextmanager
 def module_context(guest, *, enabled=True, label="tcp-brutal"):
+    if not re.fullmatch(r"[a-z0-9-]{1,48}", label):
+        raise ValueError("unsafe TCP module ownership label")
+    if guest.record.get("backend") == "ssh-vm":
+        with _vm_module_context(guest, enabled, label) as record:
+            yield record
+        return
     if architecture() != "arm64":
         raise RuntimeError(
             "TCP option fixtures require the verified ARM64 guest kernel and module"
         )
-    if not re.fullmatch(r"[a-z0-9-]{1,48}", label):
-        raise ValueError("unsafe TCP module ownership label")
     if enabled:
         if guest.record.get("kernelPreflight", {}).get("status") != "PASS":
             raise RuntimeError("TCP Brutal requires the shared guest kernel preflight")

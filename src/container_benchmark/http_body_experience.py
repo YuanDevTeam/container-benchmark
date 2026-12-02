@@ -633,8 +633,9 @@ def origin(root, branch):
     (root / f"http-origin-{branch}.pid").write_text(str(os.getpid()))
     with contextlib.ExitStack() as stack:
         servers = []
+        address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
         for kind, port in PORTS.items():
-            server = stack.enter_context(Server(("0.0.0.0", port), Handler))
+            server = stack.enter_context(Server((address, port), Handler))
             server.kind = kind
             server.security = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             server.security.load_cert_chain(

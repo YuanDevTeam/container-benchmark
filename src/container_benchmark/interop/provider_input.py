@@ -356,9 +356,8 @@ def origin(root):
         def log_message(self, *_):
             pass
 
-    with http.server.ThreadingHTTPServer(
-        ("0.0.0.0", HTTP_PORT), Subscription
-    ) as server:
+    address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
+    with http.server.ThreadingHTTPServer((address, HTTP_PORT), Subscription) as server:
         server.daemon_threads = True
         server.serve_forever()
 

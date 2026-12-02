@@ -61,7 +61,7 @@ class SourceTests(unittest.TestCase):
             return 'ID=ubuntu\nPRETTY_NAME="Ubuntu 26.04 LTS"\nVERSION_ID=26.04\n'
         return ""
 
-    def test_kernel_baseline_failure_stops_all_guest_roles_before_launch(self):
+    def test_kernel_baseline_failure_stops_client_and_builder_before_launch(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             cache = root / "cache"
@@ -74,7 +74,7 @@ class SourceTests(unittest.TestCase):
                 patch.object(lab, "CACHE", cache),
                 patch.object(lab, "command") as operation,
             ):
-                for role in ("builder", "consumer", "peer"):
+                for role in ("builder", "consumer"):
                     with (
                         self.subTest(role=role),
                         self.assertRaisesRegex(
@@ -111,9 +111,7 @@ class SourceTests(unittest.TestCase):
                 work=root, source_dir=None, run_id="offline", guests=[]
             )
             for role, added, dropped in (
-                ("peer", (), ()),
                 ("consumer", ("NET_ADMIN", "SYS_ADMIN"), ("NET_RAW",)),
-                ("icmp-peer", ("NET_ADMIN", "NET_RAW"), ("SYS_ADMIN",)),
             ):
                 with (
                     self.subTest(role=role),
@@ -150,6 +148,43 @@ class SourceTests(unittest.TestCase):
                     )
             with self.assertRaisesRegex(ValueError, "unsupported interop"):
                 lab.Guest(session, "prepared", "peer", capabilities=("SYS_MODULE",))
+
+    def test_interop_uses_vm_for_servers_and_container_for_clients(self):
+        session = SimpleNamespace(work=Path("/owned"), run_id="offline", guests=[])
+        capabilities = ("NET_ADMIN", "NET_RAW")
+        drop_capabilities = ("SYS_ADMIN",)
+        with (
+            patch("container_benchmark.server_vm.ServerGuest") as vm,
+            patch.object(lab, "command") as command,
+        ):
+            peer = lab.Guest(
+                session,
+                "prepared",
+                "icmp-peer",
+                capabilities=capabilities,
+                drop_capabilities=drop_capabilities,
+            )
+            vm.assert_called_once_with(
+                session.work,
+                "prepared",
+                role="icmp-peer",
+                cache=None,
+                layout="interop",
+                session=session,
+                capabilities=capabilities,
+                drop_capabilities=drop_capabilities,
+            )
+            self.assertIs(peer, vm.return_value)
+            vm.reset_mock()
+            client = lab.Guest(session, "prepared", "tuic-consumer")
+            builder = lab.Guest(session, "prepared", "builder", source=True)
+            with self.assertRaisesRegex(ValueError, "unsupported interop guest role"):
+                lab.Guest(session, "prepared", "unclassified")
+            with self.assertRaisesRegex(ValueError, "source is only available"):
+                lab.Guest(session, "prepared", "origin", source=True)
+            vm.assert_not_called()
+            command.assert_not_called()
+        self.assertEqual(session.guests, [peer, client, builder])
 
     def test_external_crates_share_one_readonly_repository_mount_with_workspace_root(
         self,
@@ -358,7 +393,7 @@ class SourceTests(unittest.TestCase):
                 patch.object(lab, "CACHE", cache),
                 patch.object(lab, "command", side_effect=command) as operation,
             ):
-                for role, gib in (("tls-cover-builder", 16), ("peer", 4)):
+                for role, gib in (("transparency-builder", 16), ("consumer", 4)):
                     actual_memory = gib * 1024**3
                     operation.reset_mock()
                     guest = lab.Guest(session, "official", role)
@@ -443,10 +478,8 @@ class SourceTests(unittest.TestCase):
             ):
                 for role, capabilities, expected in (
                     ("builder", (), False),
-                    ("peer", (), False),
                     ("consumer", ("NET_ADMIN",), False),
                     ("consumer", ("NET_ADMIN", "SYS_ADMIN"), True),
-                    ("masque-peer", ("NET_ADMIN", "SYS_ADMIN"), True),
                 ):
                     with self.subTest(role=role, capabilities=capabilities):
                         prepared.clear()

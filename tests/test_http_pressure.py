@@ -469,9 +469,24 @@ class HttpPressureTests(unittest.TestCase):
                     "io_error": False,
                     "uploads": [dict(slot) for _ in range(8)] + [None] * 56,
                 }
-                (root / name / f"http-origin-{branch}-uploads.json").write_text(
-                    json.dumps(snapshot)
-                )
+
+                def receive_receipt(argv, log, *, timeout, snapshot=snapshot):
+                    self.assertEqual(
+                        argv,
+                        [
+                            "python3",
+                            "-B",
+                            "-m",
+                            "container_benchmark.http_pressure",
+                            "seal-origin",
+                            "/run/benchmark",
+                            name,
+                        ],
+                    )
+                    self.assertEqual(timeout, 8)
+                    log.write_text(json.dumps(snapshot))
+
+                peers[branch].execute.side_effect = receive_receipt
             proof = http.seal_origin_uploads(root, peers, name, fixture, row)
             self.assertEqual(proof["status"], "PASS")
             self.assertEqual(
@@ -490,6 +505,20 @@ class HttpPressureTests(unittest.TestCase):
             snapshot["uploads"][0] = None
             with self.assertRaises(ValueError):
                 http.validate_origin_uploads(snapshot, fixture, name, 1)
+
+    def test_origin_release_keeps_the_first_marker_and_rejects_invalid_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            window = Path(directory)
+            marker = window / "load/start"
+            http._write_origin_release(window)
+            first = marker.stat()
+            self.assertEqual(marker.read_bytes(), b"start\n")
+            http._write_origin_release(window)
+            self.assertEqual(marker.stat().st_ino, first.st_ino)
+            self.assertEqual(marker.stat().st_mtime_ns, first.st_mtime_ns)
+            marker.write_text("different")
+            with self.assertRaises(ValueError):
+                http._write_origin_release(window)
 
     def test_failure_evidence_retains_bounded_inner_driver_output_before_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import socket
 import socketserver
 import ssl
@@ -558,7 +559,8 @@ def start_origins(root, consumer_ip, stack):
         daemon_threads = True
 
     for port in PORTS:
-        server = Server(("0.0.0.0", port), Handler)
+        address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
+        server = Server((address, port), Handler)
         server.port = port
         server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.tls.load_cert_chain(root / "cert/leaf.pem", root / "cert/leaf.key")

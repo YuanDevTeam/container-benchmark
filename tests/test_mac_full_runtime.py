@@ -228,6 +228,7 @@ class MacFullRuntimeOwnerTests(unittest.TestCase):
             patch.object(subject, "Path") as path,
             patch.object(subject, "Origin") as origin,
             patch.object(subject, "LinuxGuest") as guest,
+            patch.object(subject, "ServerGuest") as server,
             self.assertRaisesRegex(ValueError, "exceeds 50"),
         ):
             subject.run_window(
@@ -250,6 +251,7 @@ class MacFullRuntimeOwnerTests(unittest.TestCase):
         path.return_value.mkdir.assert_not_called()
         origin.assert_not_called()
         guest.assert_not_called()
+        server.assert_not_called()
 
     def test_origin_stop_failure_still_exits_exact_guest_with_original_exception(self):
         guest = MagicMock()
@@ -258,7 +260,7 @@ class MacFullRuntimeOwnerTests(unittest.TestCase):
             joined=True
         )
         with (
-            patch.object(subject, "LinuxGuest", return_value=guest),
+            patch.object(subject, "ServerGuest", return_value=guest) as create,
             patch.object(subject.Path, "is_file", return_value=False),
         ):
             origin = subject.Origin("/owned/scratch", sentinel.image, "miss", {})
@@ -267,6 +269,9 @@ class MacFullRuntimeOwnerTests(unittest.TestCase):
             original = ValueError("original body failure")
             with self.assertRaisesRegex(RuntimeError, "owned stop failed"):
                 origin.__exit__(ValueError, original, sentinel.traceback)
+        create.assert_called_once_with(
+            Path("/owned/scratch"), sentinel.image, role="full-origin-miss"
+        )
         origin.owner.stop.assert_called_once_with()
         guest.__exit__.assert_called_once_with(ValueError, original, sentinel.traceback)
         self.assertTrue(origin.record["joined"])

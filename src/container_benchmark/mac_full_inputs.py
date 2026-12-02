@@ -62,7 +62,9 @@ def _branch_addresses(value):
     return dict.fromkeys(BRANCHES, _private_ipv4(value))
 
 
-def _realm_endpoint_roles(profile, node, feature_ports, expected_sources):
+def _realm_endpoint_roles(
+    profile, node, feature_ports, expected_sources, proxy_endpoint_ipv4
+):
     """Verify this owned Realm factory's fixed dependencies, never punch ports.
 
     Its primary server:port is deliberately unreachable. The independent
@@ -95,9 +97,9 @@ def _realm_endpoint_roles(profile, node, feature_ports, expected_sources):
     base = case.get("pressure_aux_base", 36000)
     # The complete profile preflight has already bounded this auxiliary base.
     control, stun = base + 2, base + 3
-    peer = expected_sources["hit"]
+    peer = _private_ipv4(proxy_endpoint_ipv4 or expected_sources["hit"])
     if (
-        expected_sources["miss"] != peer
+        expected_sources["miss"] != expected_sources["hit"]
         or options.get("realm-id") != case["id"]
         or options.get("server-url") != f"https://{peer}:{control}"
         or options.get("stun-servers") != [f"{peer}:{stun}"]
@@ -260,6 +262,7 @@ def prepare(
     origin_ipv4,
     expected_origin_source_ipv4,
     proxy_node=None,
+    proxy_endpoint_ipv4=None,
     dns_upstream,
     ports=None,
     guest_root=GUEST_ROOT,
@@ -300,7 +303,7 @@ def prepare(
             raise ValueError("staged proxy node requires its actual name")
         node_ports = validate_case_ports(proxy_node)
         realm_roles = _realm_endpoint_roles(
-            profile, proxy_node, node_ports, expected_sources
+            profile, proxy_node, node_ports, expected_sources, proxy_endpoint_ipv4
         )
         if realm_roles is not None:
             node_ports = (realm_roles["control"]["port"],)
@@ -583,7 +586,6 @@ def prepare(
             "httpContext": {
                 "mitmEnabled": True,
                 "rewriteEnabled": True,
-                "jsEnabled": True,
                 "ca": {
                     "certificate": _private_text(root / "tls/mitm-ca.pem"),
                     "privateKey": _private_text(root / "tls/mitm-ca.key"),

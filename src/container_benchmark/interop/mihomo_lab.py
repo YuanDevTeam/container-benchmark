@@ -45,6 +45,31 @@ PURPOSE = "container-benchmark-interop"
 TARGET = rust_target()
 PACKAGES = DEPENDENCY_PACKAGES
 BASELINE_CAPABILITIES = ("SYS_MODULE",)
+_PROTOCOL_BACKENDS = (
+    "mihomo",
+    "shadowsocks-rust",
+    "xray",
+    "hysteria2",
+    "tuic",
+    "v2ray",
+    "caddy",
+    "trusttunnel",
+    "mieru",
+    "masque",
+    "ech",
+)
+_CONSUMER_ROLES = {"consumer", *(name + "-consumer" for name in _PROTOCOL_BACKENDS)}
+_BUILDER_ROLES = {"builder", "masque-builder", "transparency-builder"}
+_SERVER_ROLES = {
+    "origin",
+    "peer",
+    "network-peer",
+    "ss-plugin-peer",
+    "icmp-peer",
+    "quic-witness-peer",
+    "retirement-origin",
+    *(name + suffix for name in _PROTOCOL_BACKENDS for suffix in ("-origin", "-peer")),
+}
 
 
 def save(path, value):
@@ -193,7 +218,77 @@ def owned_network():
         raise RuntimeError("owned Mihomo NAT network required")
 
 
-class Guest:
+def Guest(
+    session,
+    image,
+    role,
+    *,
+    cache=None,
+    source=False,
+    capabilities=(),
+    drop_capabilities=(),
+):
+    """Choose an owned compute backend without changing the interop consumer."""
+    capabilities = tuple(capabilities)
+    drop_capabilities = tuple(drop_capabilities)
+    tun_consumer = role in _CONSUMER_ROLES
+    limited_peer = role in {"icmp-peer", "quic-witness-peer"}
+    allowed_drops = (
+        {"NET_RAW"} if tun_consumer else {"SYS_ADMIN"} if limited_peer else set()
+    )
+    if (
+        set(drop_capabilities) - allowed_drops
+        or set(drop_capabilities) & set(capabilities)
+        or (limited_peer and set(capabilities) != {"NET_ADMIN", "NET_RAW"})
+        or set(capabilities) - {"NET_ADMIN", "SYS_ADMIN", "NET_RAW"}
+        or (
+            "NET_RAW" in capabilities
+            and (not (tun_consumer or limited_peer) or "NET_ADMIN" not in capabilities)
+        )
+        or (
+            "SYS_ADMIN" in capabilities
+            and (
+                not (
+                    role in {"masque-peer", "ss-plugin-peer", "network-peer"}
+                    or tun_consumer
+                )
+                or "NET_ADMIN" not in capabilities
+            )
+        )
+    ):
+        raise ValueError("unsupported interop container capability")
+    if source and role not in _BUILDER_ROLES:
+        raise ValueError("interop Vole source is only available to a builder")
+    if tun_consumer or role in _BUILDER_ROLES or role == "core":
+        return _ContainerGuest(
+            session,
+            image,
+            role,
+            cache=cache,
+            source=source,
+            capabilities=capabilities,
+            drop_capabilities=drop_capabilities,
+        )
+    if role not in _SERVER_ROLES and re.fullmatch(r"pmtu-origin-[0-9]+", role) is None:
+        raise ValueError("unsupported interop guest role")
+
+    from ..server_vm import ServerGuest
+
+    guest = ServerGuest(
+        session.work,
+        image,
+        role=role,
+        cache=cache,
+        layout="interop",
+        session=session,
+        capabilities=capabilities,
+        drop_capabilities=drop_capabilities,
+    )
+    session.guests.append(guest)
+    return guest
+
+
+class _ContainerGuest:
     def __init__(
         self,
         session,
@@ -209,58 +304,8 @@ class Guest:
         self.name = f"vole-interop-{session.run_id}-{role}"
         self.cache, self.source = cache, source
         self.resource_arguments, self.memory_bytes = allocation(role, source=source)
-        self.capabilities = tuple(capabilities)
-        self.drop_capabilities = tuple(drop_capabilities)
-        tun_consumer = role == "consumer" or role in {
-            backend + "-consumer"
-            for backend in (
-                "mihomo",
-                "shadowsocks-rust",
-                "xray",
-                "hysteria2",
-                "tuic",
-                "v2ray",
-                "caddy",
-                "trusttunnel",
-                "mieru",
-                "masque",
-                "ech",
-            )
-        }
-        allowed_drops = (
-            {"NET_RAW"}
-            if tun_consumer
-            else (
-                {"SYS_ADMIN"} if role in {"icmp-peer", "quic-witness-peer"} else set()
-            )
-        )
-        if (
-            set(self.drop_capabilities) - allowed_drops
-            or set(self.drop_capabilities) & set(self.capabilities)
-            or (
-                role in {"icmp-peer", "quic-witness-peer"}
-                and set(self.capabilities) != {"NET_ADMIN", "NET_RAW"}
-            )
-            or set(self.capabilities) - {"NET_ADMIN", "SYS_ADMIN", "NET_RAW"}
-            or (
-                "NET_RAW" in self.capabilities
-                and (
-                    not (tun_consumer or role in {"icmp-peer", "quic-witness-peer"})
-                    or "NET_ADMIN" not in self.capabilities
-                )
-            )
-            or (
-                "SYS_ADMIN" in self.capabilities
-                and (
-                    not (
-                        role in {"masque-peer", "ss-plugin-peer", "network-peer"}
-                        or tun_consumer
-                    )
-                    or "NET_ADMIN" not in self.capabilities
-                )
-            )
-        ):
-            raise ValueError("unsupported interop container capability")
+        self.capabilities = capabilities
+        self.drop_capabilities = drop_capabilities
         self.record = {
             "role": role,
             "name": self.name,
@@ -499,6 +544,11 @@ def prepare_tools(session, *, extra_packages=()):
 
 def install_tools(guest, *, rust=None):
     """Verify preinstalled tools; each guest keeps its image filesystem intact."""
+    from ..server_vm import ServerGuest
+
+    if isinstance(guest, ServerGuest):
+        guest.check_tools(toolchain=False)
+        return
     verify_prepared_guest(guest, guest.root / (guest.name + "-tools-preflight.log"))
     if rust:
         if rust.get("target") != TARGET:
@@ -547,7 +597,7 @@ class Session:
             try:
                 guest.stop()
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                failures.append("owned container cleanup failed")
+                failures.append("owned interop guest cleanup failed")
         summary = self.work / "summary.md"
         try:
             text = (

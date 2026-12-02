@@ -28,6 +28,25 @@ func TestPressureL4MapsOnlyOwnedNamesAndKeepsControlOutsideTheProxy(t *testing.T
 	}
 }
 
+func TestPressureUsesPrivateDNSAndPreservesPublicTunnelAuthority(t *testing.T) {
+	cfg := config{
+		Listen: "0.0.0.0:24550", Origin: "192.168.8.172:24500",
+		PeerIP: "192.168.8.237", PeerSourceIP: "10.210.0.5",
+		DNSOrigin:       "10.210.0.5:24553",
+		PressureTargets: map[string]string{"192.168.8.172": "192.168.8.172"},
+	}
+	if cfg.ListenAuthority() != "192.168.8.237:24550" {
+		t.Fatal("CONNECT authority did not retain the public peer endpoint")
+	}
+	targets, err := cfg.targetIPs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pressure, exists := targets[netip.MustParseAddr("10.210.0.5")]; !exists || pressure {
+		t.Fatal("private peer DNS did not receive a DNS-only permission")
+	}
+}
+
 func TestPressureIPUsesBothOwnedOriginsAndDynamicPorts(t *testing.T) {
 	client := netip.MustParseAddr("192.0.2.2")
 	first := netip.MustParseAddr("198.51.100.2")

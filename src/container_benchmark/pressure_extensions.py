@@ -110,14 +110,17 @@ def configure(profile, root, peer, pin):
     control, stun = base + 2, base + 3
     path = root / "peer/config.json"
     config = json.loads(path.read_text())
-    for value in [node, *config["listeners"]]:
+    local = getattr(peer, "source_ipv4", peer.ipv4)
+    for value in config["listeners"]:
         if value.get("type") == "hysteria2-realm":
             value["port"] = control
         if options := value.get("realm-opts"):
-            options["server-url"] = "https://" + quic_clients.address(
-                peer.ipv4, control
-            )
-            options["stun-servers"] = [quic_clients.address(peer.ipv4, stun)]
+            options["server-url"] = "https://" + quic_clients.address(local, control)
+            options["stun-servers"] = [quic_clients.address(local, stun)]
+    node["realm-opts"]["server-url"] = "https://" + quic_clients.address(
+        peer.ipv4, control
+    )
+    node["realm-opts"]["stun-servers"] = [quic_clients.address(peer.ipv4, stun)]
     save(path, config)
     path.chmod(0o600)
     # The frozen interop helper uses one fixed STUN port. A fresh auxiliary
@@ -129,9 +132,11 @@ def configure(profile, root, peer, pin):
             "-c",
             "from pathlib import Path; import sys; "
             "from container_benchmark.interop import quic_clients as q; "
-            "q.STUN_PORT=int(sys.argv[2]); q.stun(Path(sys.argv[1]))",
+            "q.STUN_PORT=int(sys.argv[2]); "
+            "q.stun(Path(sys.argv[1]), published_peer=sys.argv[3:] or None)",
             "/work",
             str(stun),
+            *([local, peer.ipv4, str(case["port"])] if local != peer.ipv4 else []),
         ],
         "udp_ports": [stun],
     }

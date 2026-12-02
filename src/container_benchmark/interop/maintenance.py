@@ -10,6 +10,7 @@ import http.server
 import ipaddress
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
@@ -19,6 +20,7 @@ import threading
 import time
 from pathlib import Path
 
+from ..server_vm import watch_server_files
 from . import config_apply as apply
 from . import controller_streams as controller
 from . import mihomo_interop as reference
@@ -29,6 +31,8 @@ from .provider_input import _atomic, _json
 HTTP_PORT = 25871
 DNS_NAME = "maintenance.fixture"
 MAX_ASSET = 16384
+MAX_CONTROL = 4096
+CONTROL_PATH = "/__benchmark-maintenance"
 INITIAL_ASSET = "Country-Test.mmdb"
 REPLACEMENT_ASSET = "Sing-Test.mmdb"
 PHASES = ("fakeip-flush", "geodata-reload", "invalid-retains", "maintenance-stop")
@@ -99,6 +103,7 @@ def origin(root):
     if os.environ.get("BENCHMARK_ISOLATED") != "1":
         raise RuntimeError("owned Linux maintenance source required")
     lock, requests = threading.Lock(), []
+    fixture = _json(root / "maintenance-fixture.json")
 
     def publish():
         _atomic(root / "maintenance-requests.json", {"requests": requests})
@@ -109,7 +114,53 @@ def origin(root):
         def log_message(self, *_):
             pass
 
+        def control_allowed(self):
+            return (
+                self.client_address[0] == fixture["source"]
+                and self.headers.get("Authorization") == fixture["control_token"]
+            )
+
+        def control_reply(self, body):
+            data = json.dumps(body).encode()
+            if len(data) > MAX_CONTROL:
+                self.send_error(413)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_PUT(self):
+            if self.path != CONTROL_PATH or not self.control_allowed():
+                self.send_error(403)
+                return
+            try:
+                length = int(self.headers["Content-Length"])
+                if not 0 < length <= MAX_CONTROL:
+                    self.send_error(413)
+                    return
+                self.connection.settimeout(2)
+                phase = json.loads(self.rfile.read(length))["phase"]
+                if phase not in ("valid", "invalid", "hold"):
+                    raise ValueError("unknown maintenance phase")
+            except (KeyError, TypeError, ValueError):
+                self.send_error(400)
+                return
+            with lock:
+                _atomic(root / "maintenance-phase.json", {"phase": phase})
+            self.control_reply({"phase": phase})
+
         def do_GET(self):
+            if self.path == CONTROL_PATH:
+                if not self.control_allowed():
+                    self.send_error(403)
+                    return
+                self.connection.settimeout(2)
+                with lock:
+                    snapshot = [row.copy() for row in requests]
+                self.control_reply({"requests": snapshot})
+                return
             phase = _json(root / "maintenance-phase.json")["phase"]
             body, etag = response(phase, root)
             row = {
@@ -159,7 +210,8 @@ def origin(root):
                     row["closed"] = True
                     publish()
 
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler)
+    address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
+    server = http.server.ThreadingHTTPServer((address, HTTP_PORT), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(root / "peer/cert.pem", root / "peer/key.pem")
     server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -201,8 +253,40 @@ def business(probe, tun, destination, witness, origin_address):
     return delta
 
 
-def requests(root, expected, consumer):
-    rows = _json(root / "maintenance-requests.json")["requests"]
+def control(root, fixture, phase=None):
+    # Trust only the standalone certificate minted for this isolated fixture.
+    context = ssl.create_default_context(cafile=root / "peer/cert.pem")
+    context.check_hostname = False
+    connection = http.client.HTTPSConnection(
+        fixture["origin"], HTTP_PORT, context=context, timeout=2
+    )
+    try:
+        payload = None if phase is None else json.dumps({"phase": phase}).encode()
+        connection.request(
+            "GET" if phase is None else "PUT",
+            CONTROL_PATH,
+            body=payload,
+            headers={"Authorization": fixture["control_token"]},
+        )
+        response = connection.getresponse()
+        raw = response.read(MAX_CONTROL + 1)
+        if response.status != 200 or len(raw) > MAX_CONTROL:
+            raise ValueError("maintenance control status or budget differs")
+        snapshot = json.loads(raw)
+        if phase is not None and snapshot.get("phase") != phase:
+            raise ValueError("maintenance phase was not applied before acknowledgement")
+        return snapshot
+    finally:
+        connection.close()
+
+
+def requests(root, expected, consumer, *, fixture=None):
+    state = (
+        _json(root / "maintenance-requests.json")
+        if fixture is None
+        else control(root, fixture)
+    )
+    rows = state["requests"]
     if (
         [row["phase"] for row in rows] != expected
         or any(row["path"] != "/country.mmdb" for row in rows)
@@ -251,7 +335,7 @@ def guest(root):
         data.mkdir()
         shutil.copyfile(root / "assets" / INITIAL_ASSET, data / "geoip.metadb")
         expected = fixture["assets"][REPLACEMENT_ASSET]["sha256"]
-        witness = ipaddress.ip_address(fixture["consumer"]).packed
+        witness = ipaddress.ip_address(fixture["source"]).packed
         with tun:
             config = tun.configure(
                 configuration(fixture["origin"], (root / "peer/cert.pem").read_text())
@@ -265,7 +349,7 @@ def guest(root):
                 pass_fds=tun.pass_fds,
             ) as core:
                 core.wait_tcp(controller.CONTROLLER, 30)
-                requests(root, [], fixture["consumer"])
+                requests(root, [], fixture["source"])
                 old = dns_address(tun)
                 business(probe, tun, old, witness, fixture["origin"])
                 if apply.management("/cache/fakeip/flush", "POST")[0] != 204:
@@ -283,22 +367,24 @@ def guest(root):
                 if apply.management("/configs/geo", "POST")[0] != 204:
                     raise ValueError("active GeoData reload did not complete")
                 require_asset(data, expected)
-                rows = requests(root, ["valid"], fixture["consumer"])
+                rows = requests(root, ["valid"], fixture["source"], fixture=fixture)
                 if rows[0]["etag"] is not None:
                     raise ValueError("initial maintenance used an unowned ETag")
                 business(probe, tun, new, witness, fixture["origin"])
                 report["phases"].append({"id": "geodata-reload", "status": "PASS"})
-                _atomic(root / "maintenance-phase.json", {"phase": "invalid"})
+                control(root, fixture, "invalid")
                 if apply.management("/configs/geo", "POST")[0] != 503:
                     raise ValueError("invalid GeoData candidate was not rejected")
                 require_asset(data, expected)
-                rows = requests(root, ["valid", "invalid"], fixture["consumer"])
+                rows = requests(
+                    root, ["valid", "invalid"], fixture["source"], fixture=fixture
+                )
                 if rows[-1]["etag"] != '"valid"':
                     raise ValueError("reload did not retain the accepted asset ETag")
                 for address in (old, new):
                     business(probe, tun, address, witness, fixture["origin"])
                 report["phases"].append({"id": "invalid-retains", "status": "PASS"})
-                _atomic(root / "maintenance-phase.json", {"phase": "hold"})
+                control(root, fixture, "hold")
                 result = {}
 
                 def update():
@@ -309,12 +395,13 @@ def guest(root):
 
                 pending = threading.Thread(target=update, daemon=True)
                 pending.start()
-                wait_for(
-                    lambda: (
-                        len(_json(root / "maintenance-requests.json")["requests"]) == 3
-                    )
+                wait_for(lambda: len(control(root, fixture)["requests"]) == 3)
+                rows = requests(
+                    root,
+                    ["valid", "invalid", "hold"],
+                    fixture["source"],
+                    fixture=fixture,
                 )
-                rows = requests(root, ["valid", "invalid", "hold"], fixture["consumer"])
                 if rows[-1]["etag"] != '"valid"':
                     raise ValueError("bad candidate overwrote the accepted ETag")
                 if apply.management("/cache/fakeip/flush", "POST")[0] != 503:
@@ -328,27 +415,23 @@ def guest(root):
                     report["stop_seconds"] = time.monotonic() - started
 
                 report["lifecycle"] = probe.lifecycle_probe(
-                    fixture["origin"], fixture["consumer"], stop, tun=tun
+                    fixture["origin"], fixture["source"], stop, tun=tun
                 )
                 pending.join(timeout=5)
                 if pending.is_alive() or result.get("status") == 204:
                     raise ValueError(
                         "active maintenance survived or published during Stop"
                     )
-                wait_for(
-                    lambda: _json(root / "maintenance-requests.json")["requests"][-1][
-                        "closed"
-                    ]
-                )
+                wait_for(lambda: control(root, fixture)["requests"][-1]["closed"])
                 require_asset(data, expected)
                 report["requests"] = requests(
-                    root, ["valid", "invalid", "hold"], fixture["consumer"]
+                    root,
+                    ["valid", "invalid", "hold"],
+                    fixture["source"],
+                    fixture=fixture,
                 )
                 time.sleep(0.1)
-                if (
-                    _json(root / "maintenance-requests.json")["requests"]
-                    != report["requests"]
-                ):
+                if control(root, fixture)["requests"] != report["requests"]:
                     raise ValueError(
                         "GeoData requests continued after synchronous Stop"
                     )
@@ -368,6 +451,7 @@ def guest(root):
 
 
 def run(source, binary, output):
+    from ..server_vm_source import interop_source
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
 
     report = {"status": "ERROR", "scope": "active maintenance, real TUN, no pressure"}
@@ -402,6 +486,8 @@ def run(source, binary, output):
                     {
                         "origin": peer.ipv4,
                         "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, peer, report),
+                        "control_token": secrets.token_urlsafe(),
                         "assets": report["assets"],
                     },
                 )
@@ -439,7 +525,8 @@ def run(source, binary, output):
                     )
                 for port in (24500, HTTP_PORT):
                     reference._wait_tcp(peer.ipv4, port)
-                wait_for(lambda: (root / "maintenance-dns.ready").is_file())
+                with watch_server_files(peer, "maintenance-dns.ready"):
+                    wait_for(lambda: (root / "maintenance-dns.ready").is_file())
                 consumer.execute(
                     [
                         "env",

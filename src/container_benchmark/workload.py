@@ -1375,16 +1375,17 @@ def fixed_args(rate, seconds=60, transport="all", dns_qps=1000):
 
 @contextlib.contextmanager
 def origins(root, witnesses, image):
-    """Two origins using the shared prepared Ubuntu image and verified kernel."""
+    """Own the two server-side origin roles and their DNS fixture."""
     from .inputs import save
-    from .linux_builder import LinuxGuest, install_tools
+    from .linux_builder import install_tools
     from .paths import FIXTURE_ROOT
+    from .server_vm import ServerGuest
 
     record = {}
     with contextlib.ExitStack() as stack:
         guests = []
         for role in ("origin-hit", "origin-miss"):
-            guest = stack.enter_context(LinuxGuest(root, image, sources={}, role=role))
+            guest = stack.enter_context(ServerGuest(root, image, role=role))
             install_tools(guest, toolchain=False)
             guests.append(guest)
         positive, negative = guests

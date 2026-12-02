@@ -6,8 +6,8 @@
 
 ## 授权与隔离
 
-实验使用自有容器、隔离网络命名空间、合成流量和测试身份。容器通过 NAT 连接，可按测试需要发布宿主端口。
-macOS 综合压力用 socketpair 模拟包 I/O，原站和协议端在自有容器中运行，DNS 经 Mac carrier 到容器。所有路径均保留宿主 VPN、路由、DNS、防火墙及无关资源。
+协议对端、原站和 DNS 在自有 Linux VM 中运行。通过 `BENCHMARK_SERVER_VM` 配置原站绑定、代理入口和出口。 [VM 服务端](docs/server-vm.md)
+客户端容器通过原有 NAT 网络运行。macOS 综合压力用 socketpair 模拟包 I/O，DNS 经 Mac carrier 到 VM。实验使用合成流量和测试身份，保留宿主 VPN、路由、DNS、防火墙及无关资源。
 正式依赖可作为输入下载，公共服务不作为负载目标。
 所有网络验收业务，包括 CLI、Invoke／FFI、DNS、生命周期、互通和性能检查，都经过真实 raw-IP TUN，
 并核验实际 TUN 流量及正常 Stop／join／清理；Controller 只作管理入口。socketpair 诊断单独记录，不代替真实 TUN、真机吞吐或内存验收。离线检查和编译不要求 TUN。
@@ -20,7 +20,7 @@ macOS 综合压力用 socketpair 模拟包 I/O，原站和协议端在自有容�
 ## 固定环境与输入
 
 - 容器在 Apple Silicon macOS 使用 `container`，在 Windows 使用 `wslc`，guest 架构匹配宿主。编译和测试复用最新 Ubuntu LTS 的依赖镜像，预装公共依赖及稳定 Rust、Go。每天核对来源，依赖变动时重建，每会话冻结镜像和工具链。详见 [依赖镜像](docs/prepared-image.md) 和 [Windows / wslc](docs/windows-wslc.md)。
-- 专用编译容器为 5 CPU／16 GiB；客户端、协议服务端、原站与负载容器为 5 CPU／4 GiB。builder 停止并清理后才启动负载。
+- 专用编译容器为 5 CPU／16 GiB，客户端和负载容器为 5 CPU／4 GiB。builder 停止并清理后才启动负载。VM 服务端各角色的 CPU、内存和实际 VM 容量随运行记录。
 - 全部自有容器使用最新维护中的 **7.3 stable** 自编译内核。启动后核验内核配置、MPTCP enabled=1、可信的匹配 TCP Brutal 模块及默认 BBR，实际 MPTCP 协商和 Brutal socket 按场景核验。 [内核环境](docs/kernel-environment.md)
 - 当前默认 1Gbps，每窗 60 秒，分别运行 TCP、UDP、mixed。2Gbps 和显式 3Gbps 专项单独选择，不加入当前默认矩阵。
 - 默认 64 条业务流，每个 UDP 源 socket 轮换 64 个目的端口；单目标例外以窗口输入为准。1Gbps 是全部流、上下行与两条 CN 分支的合计应用载荷供给。
@@ -29,7 +29,7 @@ macOS 综合压力用 socketpair 模拟包 I/O，原站和协议端在自有容�
 - 两客户端启用回环 Controller，负载前请求 `/connections`，测量期间保持空闲。同容器实例使用不同回环端口。
 - 固定同一官方 MetaCubeX/meta-rules-dat revision 的完整非 lite `geosite.dat`／`geoip.dat`，加载完整 `geosite:cn`／`geoip:cn`，保留正反见证。额外 MRS／MMDB／DB／MetaDB／ASN 也来自同一官方仓库并记录身份；仅在用户明确要求时改变分类。
 - 两客户端 TUN／eth0 的 `txqueuelen` 均为 4096，启动前与停止后读回；原站队列保持默认。qdisc、socket 缓冲、线程和其他 Core 参数使用生产默认值。
-- 协议服务端使用 2MiB UDP 默认接收缓冲，核验实际内核和新 socket 值，结束后恢复。只有 MASQUE/IP、WireGuard 的窗口关闭自有原站 eth0 TSO，并回读、恢复；其他原站设置保持默认。
+- 压力协议对端核验 VM 的 2MiB UDP 默认接收缓冲及实际新 socket 值。只有 MASQUE/IP、WireGuard 的窗口关闭本次原站命名空间 eth0 TSO，并回读、恢复。
 - 官方依赖每日检查一次最新稳定版，每会话冻结实际版本、源码、镜像、规则与二进制 SHA256；矩阵不固定旧运行版本。可执行文件从已验证缓存独立复制，数据文件可硬链接。
 
 Vole 必须显式传入 `--source vole=PATH`，不推断父／兄弟 checkout。
@@ -75,7 +75,7 @@ uv run --locked container-benchmark experience \
 `--geoip-format metadb`选择同一官方快照的完整 MetaDB，不与 Mihomo 客户端对照同时使用；默认 DAT。
 额外 domain MRS 使用 `--domain-rule-set /path/to/cn.mrs --domain-rule-witness www.qq.com`，
 同时验证 GeoSite／MRS 正见证和真实 RULE-SET 命中，防止缺少域名元数据绕过。
-`--peer-kernel /absolute/path/to/Image`显式输入仍须与本次冻结的最新 stable 内核身份一致，不能绕过全部容器的共享内核门禁。
+VM 服务端使用实际启动的系统内核，并按 [VM 前检](docs/server-vm.md#前检和记录) 验证。客户端容器继续核验其独立的最新 stable 内核。
 
 ### 精确窗口与恢复
 

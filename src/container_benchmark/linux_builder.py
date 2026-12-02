@@ -517,7 +517,11 @@ def _configure_hostname(guest):
 def install_tools(guest, *, toolchain=True):
     """Verify preinstalled dependencies and the per-guest hostname."""
     from .prepared_image import verify_prepared_guest
+    from .server_vm import ServerGuest
 
+    if isinstance(guest, ServerGuest):
+        guest.check_tools(toolchain=toolchain)
+        return
     verify_prepared_guest(guest, guest.log_dir / "prepared-image-check.log")
     _configure_hostname(guest)
     guest.execute(

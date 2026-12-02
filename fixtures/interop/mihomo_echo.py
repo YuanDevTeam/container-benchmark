@@ -219,7 +219,7 @@ def cover(client_ca=None, observations=None):
             slots.release()
 
     with socket.socket(socket.AF_INET) as listener:
-        listener.bind(("0.0.0.0", 24501))
+        listener.bind((os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0"), 24501))
         listener.listen(16)
         while True:
             raw, _ = listener.accept()
@@ -236,6 +236,10 @@ def main():
     parser.add_argument("--cover-client-ca", type=Path)
     parser.add_argument("--cover-observations", type=Path)
     arguments = parser.parse_args()
+    ipv4 = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
+    ipv6 = os.environ.get("BENCHMARK_ORIGIN_IPV6")
+    if ipv6 is None and ipv4 == "0.0.0.0":
+        ipv6 = "::"
 
     class TCP6(socketserver.ThreadingTCPServer):
         address_family = socket.AF_INET6
@@ -249,17 +253,19 @@ def main():
     with contextlib.ExitStack() as stack:
         servers = []
         for server, address, port, handler in (
-            (socketserver.ThreadingTCPServer, "0.0.0.0", PORT, TCP),
-            (socketserver.ThreadingTCPServer, "0.0.0.0", BANNER_PORT, BannerTCP),
-            (socketserver.ThreadingTCPServer, "0.0.0.0", HALF_CLOSE_PORT, HalfCloseTCP),
-            (socketserver.UDPServer, "0.0.0.0", PORT, UDP),
-            (http.server.HTTPServer, "0.0.0.0", 24503, Statistics),
-            (TCP6, "::", PORT, TCP),
-            (TCP6, "::", BANNER_PORT, BannerTCP),
-            (TCP6, "::", HALF_CLOSE_PORT, HalfCloseTCP),
-            (UDP6, "::", PORT, UDP),
-            (HTTP6, "::", 24503, Statistics),
+            (socketserver.ThreadingTCPServer, ipv4, PORT, TCP),
+            (socketserver.ThreadingTCPServer, ipv4, BANNER_PORT, BannerTCP),
+            (socketserver.ThreadingTCPServer, ipv4, HALF_CLOSE_PORT, HalfCloseTCP),
+            (socketserver.UDPServer, ipv4, PORT, UDP),
+            (http.server.HTTPServer, ipv4, 24503, Statistics),
+            (TCP6, ipv6, PORT, TCP),
+            (TCP6, ipv6, BANNER_PORT, BannerTCP),
+            (TCP6, ipv6, HALF_CLOSE_PORT, HalfCloseTCP),
+            (UDP6, ipv6, PORT, UDP),
+            (HTTP6, ipv6, 24503, Statistics),
         ):
+            if not address:
+                continue
             # Separate v6-only listeners keep existing IPv4 wire witnesses.
             instance = server((address, port), handler, bind_and_activate=False)
             stack.callback(instance.server_close)

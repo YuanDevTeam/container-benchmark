@@ -86,19 +86,21 @@ class EgressPolicyTests(unittest.TestCase):
             output.getvalue().splitlines(), [case["id"] for case in egress.cases()]
         )
 
-    def test_dns_counts_survive_a_transient_shared_mount_rename(self):
-        from pathlib import Path
-
+    def test_dns_counts_use_a_fresh_bounded_snapshot(self):
         expected = {"tcp": 1, "udp": 2}
-        with (
-            patch.object(
-                Path,
-                "read_text",
-                side_effect=[FileNotFoundError(), json.dumps(expected)],
-            ),
-            patch.object(egress.time, "sleep"),
-        ):
-            self.assertEqual(egress._dns_counts(Path("/owned")), expected)
+        fixture = {"origin": "192.0.2.1", "dns_token": "11" * 16}
+        body = json.dumps(expected).encode()
+        with patch.object(egress.socket, "create_connection") as connect:
+            wire = connect.return_value.__enter__.return_value
+            wire.makefile.return_value = io.BytesIO(len(body).to_bytes(2, "big") + body)
+            self.assertEqual(egress._dns_counts(fixture), expected)
+            connect.assert_called_once_with(
+                (fixture["origin"], egress.DNS_PORT), timeout=2
+            )
+            wire.sendall.assert_called_once_with(b"\x00\x00" + b"\x11" * 16)
+            wire.makefile.return_value = io.BytesIO(b"\x02\x00")
+            with self.assertRaises(ValueError):
+                egress._dns_counts(fixture)
 
 
 if __name__ == "__main__":

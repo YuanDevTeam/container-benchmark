@@ -71,9 +71,8 @@ def main():
         raise RuntimeError("owned Linux foreground origin required")
     root = Path(sys.argv[1])
     fixture = json.loads((root / "foreground-fixture.json").read_text())
-    with http.server.HTTPServer(
-        ("0.0.0.0", PORT), handler(fixture["consumer"])
-    ) as server:
+    address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
+    with http.server.HTTPServer((address, PORT), handler(fixture["source"])) as server:
         (root / "foreground-origin-ready").write_text("ready")
         server.serve_forever(poll_interval=0.05)
 

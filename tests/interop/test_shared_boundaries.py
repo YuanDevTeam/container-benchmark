@@ -195,17 +195,23 @@ class SharedBoundaryTests(unittest.TestCase):
                     if observer_failed
                     else None,
                     return_value={"udp_associations": 1},
-                ),
+                ) as carrier,
                 self.assertRaisesRegex(TimeoutError, "primary payload failure"),
                 shared.carrier_observation(
                     probe,
-                    {"origin": "origin", "peer": "peer", "consumer": "consumer"},
+                    {
+                        "origin": "origin",
+                        "peer": "peer",
+                        "consumer": "consumer",
+                        "source": "client-source",
+                    },
                     {},
                     record,
                 ),
             ):
                 probe.udp_response(b"response", b"witness", bytes(64))
                 raise TimeoutError("primary payload failure")
+            carrier.assert_called_once_with("peer", "client-source")
             self.assertIs(probe.udp_response, response)
             progress = record["carrier_progress"]
             self.assertEqual(progress["successful_udp_payload_sizes"], [64])

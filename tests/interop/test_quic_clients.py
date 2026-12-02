@@ -152,3 +152,18 @@ class QuicClientsTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 quic.stun_response(malformed, ("192.0.2.7", 12345))
+
+    def test_only_the_published_realm_listener_uses_the_front_address(self):
+        request = b"\x00\x01\x00\x00" + quic.COOKIE + bytes(range(12))
+        private = ipaddress.IPv4Address("10.210.0.5")
+        front = ipaddress.IPv4Address("192.168.8.237")
+        mapping = (private, 26925, front)
+        self.assertEqual(
+            quic.stun_response(request, (str(private), 26925), published_peer=mapping),
+            quic.stun_response(request, (str(front), 26925)),
+        )
+        for sender in ((str(private), 26926), ("192.168.8.100", 26925)):
+            self.assertEqual(
+                quic.stun_response(request, sender, published_peer=mapping),
+                quic.stun_response(request, sender),
+            )

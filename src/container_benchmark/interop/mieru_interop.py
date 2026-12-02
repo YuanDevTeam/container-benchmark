@@ -472,6 +472,8 @@ def collect_pattern_witness(peer, selected, *, instance=None):
 @contextlib.contextmanager
 def finite_loss(peer, selected, consumer):
     """Drop carrier packets only at each receiver, without sendto errors."""
+    from ..server_vm_source import interop_source
+
     run = peer.session.run_id
     if (
         re.fullmatch(r"[a-f0-9]{12}", run) is None
@@ -500,9 +502,10 @@ def finite_loss(peer, selected, consumer):
         "cleanup": False,
         "direction_cleanup": {},
     }
+    observed_source = interop_source(consumer, peer, fixture)
     targets = []
     for direction, guest, match in (
-        ("in", peer, f"ip saddr {consumer_ip} ip daddr {peer_ip} udp dport"),
+        ("in", peer, f"ip saddr {observed_source} ip daddr {peer_ip} udp dport"),
         ("out", consumer, f"ip saddr {peer_ip} ip daddr {consumer_ip} udp sport"),
     ):
         table = fixture["tables"][direction]

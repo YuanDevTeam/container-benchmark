@@ -16,6 +16,7 @@ from pathlib import Path
 
 from ..http_inputs import private_ca_file
 from ..paths import BENCHMARK_ROOT, FIXTURE_ROOT
+from ..server_vm import watch_server_files
 from . import controller_streams as controller
 from . import http_processing as http
 from . import masque_interop as go_tools
@@ -136,19 +137,26 @@ def shared_json(path, *, ready=lambda _: True):
 def origin(root):
     _isolated()
     result = {"status": "ERROR"}
+    address = os.environ.get("BENCHMARK_ORIGIN_IPV4")
+    server_config = root / "server.json"
+    if address:
+        config = json.loads(server_config.read_text())
+        config["listen"] = f"{address}:{PORT}"
+        server_config = root / "server-local.json"
+        save(server_config, config)
     try:
         with OwnedProcess(
             [
                 str(root / "artifacts/http-transparency"),
                 "server",
-                str(root / "server.json"),
+                str(server_config),
             ],
             root / "transparency-origin.log",
             result,
             limit=SERVER_LOG_LIMIT,
             truncate_on_overflow=True,
         ) as owner:
-            owner.wait_tcp(PORT)
+            owner.wait_tcp(PORT, host=address or "127.0.0.1")
             shared_json(root / "material.json")
             (root / "origin-ready").touch()
             deadline = time.monotonic() + 300
@@ -291,7 +299,7 @@ def guest(root):
                                     ),
                                 ),
                                 client,
-                                peer=fixture["consumer"],
+                                peer=fixture["source"],
                                 case=case,
                                 protocol=protocol,
                                 ech=ech,
@@ -411,6 +419,8 @@ def build_fixture(session, image, root, boring_out, boring_include):
 
 
 def run(source, binary, output, boring_out, boring_include):
+    from ..server_vm_source import interop_source
+
     report = {
         "status": "ERROR",
         "scope": (
@@ -451,7 +461,11 @@ def run(source, binary, output, boring_out, boring_include):
                     install_tools(instance)
                 save(
                     root / "fixture.json",
-                    {"origin": peer.ipv4, "consumer": consumer.ipv4},
+                    {
+                        "origin": peer.ipv4,
+                        "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, peer, report),
+                    },
                 )
                 save(
                     root / "server.json",
@@ -463,6 +477,16 @@ def run(source, binary, output, boring_out, boring_include):
                         "receipts": "/work/receipts.json",
                         "public_name": "public.test",
                     },
+                )
+                stack.enter_context(
+                    watch_server_files(
+                        peer,
+                        "origin-ready",
+                        "origin-owner.json",
+                        "material.json",
+                        "receipts.json",
+                        push=("origin-stop",),
+                    )
                 )
                 try:
                     peer.execute(
@@ -483,10 +507,8 @@ def run(source, binary, output, boring_out, boring_include):
                         ).exists() or time.monotonic() >= deadline:
                             raise TimeoutError("transparency origin not ready")
                         time.sleep(0.05)
-                    if (
-                        json.loads((root / "material.json").read_text())["leaf_sha256"]
-                        != certificates
-                    ):
+                    material = shared_json(root / "material.json")
+                    if material["leaf_sha256"] != certificates:
                         raise ValueError("origin material leaf identity differs")
                     consumer.execute(
                         [

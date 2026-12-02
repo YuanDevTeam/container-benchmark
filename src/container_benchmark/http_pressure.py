@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hmac
+import http.client
+import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
+import signal
 import subprocess
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from . import core_comparison as comparison
 from . import core_vole_adapter, workload
@@ -25,6 +34,10 @@ from .pressure_acceptance import annotate_pressure_case
 MODES = ("disabled", "plain-rewrite", "mitm-h1", "mitm-h2")
 CONTROLS = ("transparent-h1", "transparent-h2")
 EXTRA_MODES = ("unmatched", "body-h2")
+HTTP_PRESSURE_MODULE = "container_benchmark.http_pressure"
+ORIGIN_WORKSPACE = "http-stream-origin"
+ORIGIN_CONTROL_PORT = 28183
+ORIGIN_RECEIPT_LIMIT = 65536
 PORTS = dict(
     zip(
         MODES + CONTROLS + EXTRA_MODES,
@@ -380,6 +393,188 @@ def body_witnesses(traffic):
     }
 
 
+def _origin_control(address, action, name, token, *, timeout):
+    connection = http.client.HTTPConnection(
+        str(ipaddress.IPv4Address(address)), ORIGIN_CONTROL_PORT, timeout=timeout
+    )
+    try:
+        connection.request(
+            "POST",
+            f"/{action}?{urlencode({'window': name})}",
+            body=b"",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        response = connection.getresponse()
+        if action == "start" and response.status == 204:
+            return None
+        if action != "seal" or response.status not in (200, 202):
+            raise RuntimeError(f"HTTP origin {action} returned {response.status}")
+        data = response.read(ORIGIN_RECEIPT_LIMIT + 1)
+        if len(data) > ORIGIN_RECEIPT_LIMIT:
+            raise ValueError("origin upload snapshot exceeded bound")
+        snapshot = json.loads(data)
+        if not isinstance(snapshot, dict) or snapshot.get("sealed") is not (
+            response.status == 200
+        ):
+            raise ValueError("origin upload snapshot disagrees with control response")
+        return snapshot
+    finally:
+        connection.close()
+
+
+def _release_origins(fixture, name, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HTTP pressure preparation exceeded 15 seconds")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = [
+            workers.submit(
+                _origin_control,
+                origin,
+                "start",
+                name,
+                fixture["control_token"],
+                timeout=min(3, remaining),
+            )
+            for origin in fixture["origins"]
+        ]
+        for result in results:
+            result.result()
+
+
+def _write_origin_release(window_directory):
+    directory = window_directory / "load"
+    directory.mkdir(exist_ok=True)
+    marker = directory / "start"
+    with tempfile.NamedTemporaryFile(dir=directory) as staged:
+        staged.write(b"start\n")
+        staged.flush()
+        try:
+            os.link(staged.name, marker)
+        except FileExistsError:
+            with marker.open("rb") as stream:
+                if stream.read(7) != b"start\n":
+                    raise ValueError("invalid existing origin release marker") from None
+
+
+def _serve_origin_control(root, branch):
+    """Translate one lab control request into origin-local coordination."""
+    if os.environ.get("BENCHMARK_ISOLATED") != "1" or branch not in (0, 1):
+        raise RuntimeError("origin control requires the owned guest")
+    fixture = json.loads((root / "http-pressure.json").read_text())
+    workspace = root / f"{ORIGIN_WORKSPACE}-{branch}"
+    source = str(ipaddress.IPv4Address(fixture["source"]))
+    origin_address = os.environ.get("BENCHMARK_ORIGIN_IPV4")
+    local_source = origin_address or "127.0.0.1"
+    token = fixture["control_token"]
+    selected = fixture["windows"]
+    known = {
+        "--".join(map(str, window))
+        for window in windows(MODES + CONTROLS + EXTRA_MODES, (1000, 2000, 3000))
+        + h12_windows((1000, 2000, 3000))
+    }
+    if (
+        re.fullmatch(r"[0-9a-f]{32}", token) is None
+        or not 1 <= len(selected) <= 64
+        or len(set(selected)) != len(selected)
+        or not set(selected) <= known
+    ):
+        raise ValueError("invalid owned origin control fixture")
+    for name in selected:
+        (workspace / name).mkdir(mode=0o700, exist_ok=True)
+    authorized = f"Bearer {token}".encode()
+    sealing = set()
+
+    class OriginControl(BaseHTTPRequestHandler):
+        timeout = 3
+
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            try:
+                target = urlsplit(self.path)
+                query = parse_qs(target.query, max_num_fields=1, strict_parsing=True)
+                (name,) = query.get("window", ())
+            except ValueError:
+                self.send_error(400)
+                return
+            peer = self.client_address[0]
+            allowed = (target.path == "/start" and peer == source) or (
+                target.path == "/seal" and peer == local_source
+            )
+            if not allowed or not hmac.compare_digest(
+                self.headers.get("Authorization", "").encode(), authorized
+            ):
+                self.send_error(403)
+                return
+            if (
+                name not in selected
+                or self.headers.get("Content-Length", "0") != "0"
+                or self.headers.get("Transfer-Encoding")
+            ):
+                self.send_error(400)
+                return
+            window_directory = workspace / name
+            try:
+                if target.path == "/start":
+                    _write_origin_release(window_directory)
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                with (window_directory / "load/start").open("rb") as stream:
+                    if stream.read(7) != b"start\n":
+                        raise ValueError("origin window was not released")
+                if name not in sealing:
+                    pid = int((workspace / f"http-origin-{branch}.pid").read_text())
+                    executable = root / "artifacts/http-pressure-linux"
+                    if pid <= 1 or not Path(f"/proc/{pid}/exe").samefile(executable):
+                        raise ValueError("unexpected owned origin process")
+                    os.kill(pid, signal.SIGUSR1)
+                    sealing.add(name)
+                receipt = window_directory / f"http-origin-{branch}-uploads.json"
+                with receipt.open("rb") as stream:
+                    data = stream.read(ORIGIN_RECEIPT_LIMIT + 1)
+                if len(data) > ORIGIN_RECEIPT_LIMIT:
+                    raise ValueError("origin upload snapshot exceeded bound")
+                snapshot = json.loads(data)
+                if (
+                    not isinstance(snapshot, dict)
+                    or snapshot.get("window") != name
+                    or snapshot.get("branch") != branch
+                    or not isinstance(snapshot.get("sealed"), bool)
+                ):
+                    raise ValueError("origin upload snapshot identity mismatch")
+            except (OSError, TypeError, ValueError):
+                self.send_error(500)
+                return
+            self.send_response(200 if snapshot["sealed"] is True else 202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with HTTPServer(
+        (origin_address or "0.0.0.0", ORIGIN_CONTROL_PORT), OriginControl
+    ) as server:
+        server.serve_forever()
+
+
+def _seal_origin_guest(root, name):
+    if os.environ.get("BENCHMARK_ISOLATED") != "1":
+        raise RuntimeError("origin control requires the owned guest")
+    token = json.loads((root / "http-pressure.json").read_text())["control_token"]
+    address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "127.0.0.1")
+    deadline = time.monotonic() + 3
+    while (remaining := deadline - time.monotonic()) > 0:
+        snapshot = _origin_control(address, "seal", name, token, timeout=remaining)
+        if snapshot["sealed"]:
+            print(json.dumps(snapshot))
+            return
+        time.sleep(0.01)
+    raise TimeoutError("origin uploads did not finish and seal")
+
+
 def seal_origin_uploads(root, peers, name, fixture, row):
     """Seal only after the Core and clients have stopped; never sign unknown uploads."""
     result = {"status": "FAIL", "branches": []}
@@ -394,39 +589,28 @@ def seal_origin_uploads(root, peers, name, fixture, row):
                 "origin sealing requires completed Core/TUN cleanup and release"
             )
         for branch, peer in enumerate(peers):
+            receipt = root / name / f"http-origin-{branch}-receipt.json"
             peer.execute(
                 [
                     "python3",
-                    "-c",
-                    "import os,pathlib,signal; os.kill(int(pathlib.Path("
-                    f"'/run/benchmark/http-origin-{branch}.pid').read_text()),signal.SIGUSR1)",
+                    "-B",
+                    "-m",
+                    HTTP_PRESSURE_MODULE,
+                    "seal-origin",
+                    "/run/benchmark",
+                    name,
                 ],
-                root / name / f"seal-origin-{branch}.log",
-                timeout=5,
+                receipt,
+                timeout=8,
             )
-        deadline = time.monotonic() + 3
-        pending = set(range(2))
-        while pending:
-            for branch in tuple(pending):
-                path = root / name / f"http-origin-{branch}-uploads.json"
-                if path.is_file():
-                    with path.open("rb") as stream:
-                        data = stream.read(65537)
-                    if len(data) > 65536:
-                        raise ValueError("origin upload snapshot exceeded bound")
-                    snapshot = json.loads(data)
-                    if not isinstance(snapshot, dict):
-                        raise ValueError("origin upload snapshot must be an object")
-                    snapshots[branch] = snapshot
-                    if snapshot.get("sealed") is True:
-                        snapshots[branch] = validate_origin_uploads(
-                            snapshot, fixture, name, branch
-                        )
-                        pending.remove(branch)
-            if pending:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("origin uploads did not finish and seal")
-                time.sleep(0.01)
+            with receipt.open("rb") as stream:
+                data = stream.read(ORIGIN_RECEIPT_LIMIT + 1)
+            if len(data) > ORIGIN_RECEIPT_LIMIT:
+                raise ValueError("origin upload snapshot exceeded bound")
+            snapshots[branch] = json.loads(data)
+            snapshots[branch] = validate_origin_uploads(
+                snapshots[branch], fixture, name, branch
+            )
         result["status"] = "PASS"
     except (
         OSError,
@@ -441,7 +625,7 @@ def seal_origin_uploads(root, peers, name, fixture, row):
 
 
 def run_load(root, job, tun, args, fixture, mode):
-    """One barrier; keep the existing UDP/DNS pacing and stream body TCP."""
+    """Release the origins, then start the local drivers through one barrier."""
     from .processes import OwnedProcess
 
     peers = [SimpleNamespace(ipv4=value) for value in fixture["origins"]]
@@ -517,6 +701,7 @@ def run_load(root, job, tun, args, fixture, mode):
             for _, _, _, child, _, _, _ in children:
                 child.ensure_alive()
             time.sleep(0.01)
+        _release_origins(fixture, job.name, preparation_end)
         start = time.monotonic()
         release.write_text("start\n")
         while any(row[3].process.poll() is None for row in children):
@@ -725,6 +910,7 @@ def run(source, binary, output, selected):
         run_logged,
     )
     from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
+    from .server_vm_source import direct_source
     from .session import Session
 
     with Session(["http-pressure", *selected], sources={"vole": source}) as session:
@@ -739,8 +925,8 @@ def run(source, binary, output, selected):
                 "real TUN HTTP streaming pressure; Linux RSS, not device acceptance"
             ),
             "http_window_clock": {
-                "release": "one owned shared file",
-                "clock": "per-process local monotonic marker observation",
+                "release": "origin control acknowledgments, then local driver barrier",
+                "clock": "each process observes its release with a monotonic clock",
                 "origin_prepared_before_release": True,
                 "poll_seconds": 0.001,
                 "preparation_deadline_seconds": 15,
@@ -805,36 +991,59 @@ def run(source, binary, output, selected):
                 }
                 if any(contains_ip(assets, peer.ipv4) for peer in peers):
                     raise ValueError("HTTP origins must be outside selected CN GeoIP")
+                expected_source, source_proof = direct_source(consumer, peers)
+                if source_proof is not None:
+                    report["direct_source_proof"] = source_proof
                 save(
                     root / "http-pressure.json",
                     {
-                        "source": consumer.ipv4,
+                        "source": expected_source,
                         "origins": [peer.ipv4 for peer in peers],
                         "names": names,
                         "witnesses": samples,
                         "assets": acquired["directory"],
                         "origin_leaf_sha256": leaf,
                         "windows": selected,
+                        "control_token": secrets.token_hex(16),
                     },
                 )
+                (root / "http-pressure.json").chmod(0o600)
                 for branch, peer in enumerate(peers):
                     peer.execute(
                         [
                             "/bin/sh",
                             "-ec",
+                            f'origin=/run/benchmark/{ORIGIN_WORKSPACE}-"$1"\n'
+                            'mkdir -m 700 "$origin"\n'
+                            'ln -s ../http-pressure.json "$origin/http-pressure.json"\n'
+                            'ln -s ../cert "$origin/cert"\n'
                             "nohup /run/benchmark/artifacts/http-pressure-linux "
-                            "-mode origin -root /run/benchmark -branch "
-                            + str(branch)
-                            + " -expect-source "
-                            + consumer.ipv4
-                            + " >/run/benchmark/http-origin-"
-                            + str(branch)
-                            + ".log 2>&1 </dev/null &",
+                            '-mode origin -root "$origin" -branch "$1" '
+                            '-expect-source "$2" '
+                            '>"$origin/driver.log" 2>&1 </dev/null &',
+                            "sh",
+                            str(branch),
+                            expected_source,
                         ],
                         root / f"http-origin-{branch}-launch.log",
                         timeout=15,
                     )
-                    for port in (28180, 28181, 28182):
+                    peer.execute(
+                        [
+                            "/bin/sh",
+                            "-ec",
+                            "PYTHONPATH=/src/benchmark/src "
+                            f"nohup python3 -B -m {HTTP_PRESSURE_MODULE} "
+                            'origin-control /run/benchmark "$1" '
+                            '>/run/benchmark/http-origin-control-"$1".log '
+                            "2>&1 </dev/null &",
+                            "sh",
+                            str(branch),
+                        ],
+                        root / f"http-origin-control-{branch}-launch.log",
+                        timeout=15,
+                    )
+                    for port in (28180, 28181, 28182, ORIGIN_CONTROL_PORT):
                         peer.peer.wait_tcp(port)
                 for name in selected:
                     if (
@@ -856,7 +1065,7 @@ def run(source, binary, output, selected):
                             "/run/benchmark",
                             job / "driver.log",
                             name,
-                            module="container_benchmark.http_pressure",
+                            module=HTTP_PRESSURE_MODULE,
                             timeout=240,
                         )
                     except Exception as error:
@@ -871,7 +1080,7 @@ def run(source, binary, output, selected):
                             peers,
                             name,
                             {
-                                "source": consumer.ipv4,
+                                "source": expected_source,
                                 "names": names,
                             },
                             row,
@@ -928,6 +1137,12 @@ def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "guest":
         return guest(Path(args[1]), args[2])
+    if args and args[0] == "seal-origin":
+        _seal_origin_guest(Path(args[1]), args[2])
+        return 0
+    if args and args[0] == "origin-control":
+        _serve_origin_control(Path(args[1]), int(args[2]))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source")
     parser.add_argument("--binary", type=Path)

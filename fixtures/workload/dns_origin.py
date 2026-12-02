@@ -58,7 +58,7 @@ def main():
     names = config["names"]
     pressure_address = config.get("pressure_address")
     with socket.socket(type=socket.SOCK_DGRAM) as dns:
-        dns.bind(("0.0.0.0", 24004))
+        dns.bind((os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0"), 24004))
         if config.get("ready_file"):
             Path(config["ready_file"]).touch()
         while True:

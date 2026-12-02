@@ -131,7 +131,7 @@ class MasqueInteropTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "peer").mkdir()
-            owned_peer = Mock(ipv4="192.0.2.1")
+            owned_peer = Mock(ipv4="192.0.2.1", source_ipv4="192.0.2.1")
             commands = interop._configure_peer(
                 "masque",
                 selected,

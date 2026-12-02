@@ -17,6 +17,7 @@ import sys
 import time
 from pathlib import Path
 
+from ..server_vm import watch_server_files
 from . import config_apply as apply
 from . import controller_streams as controller
 from . import mihomo_interop as reference
@@ -201,7 +202,7 @@ def guest(root):
                 pass_fds=tun.pass_fds,
             ) as core:
                 core.wait_tcp(controller.CONTROLLER, 30)
-                witness = ipaddress.ip_address(fixture["consumer"]).packed
+                witness = ipaddress.ip_address(fixture["source"]).packed
 
                 def business():
                     with (
@@ -409,6 +410,7 @@ def guest(root):
 
 
 def run(source, binary, output):
+    from ..server_vm_source import interop_source
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
 
     report = {
@@ -446,7 +448,11 @@ def run(source, binary, output):
                     install_tools(instance)
                 save(
                     root / "stale-fixture.json",
-                    {"origin": origin.ipv4, "consumer": consumer.ipv4},
+                    {
+                        "origin": origin.ipv4,
+                        "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, origin, report),
+                    },
                 )
                 origin.execute(
                     [
@@ -463,7 +469,8 @@ def run(source, binary, output):
                     timeout=15,
                 )
                 reference._wait_tcp(origin.ipv4, 24500)
-                wait_for(lambda: (root / "stale-origin-ready").is_file())
+                with watch_server_files(origin, "stale-origin-ready"):
+                    wait_for(lambda: (root / "stale-origin-ready").is_file())
                 consumer.execute(
                     [
                         "env",

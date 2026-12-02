@@ -34,6 +34,8 @@ from .mac_full_plan import digest, uses_actual_sends
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 from .port_budget import validate_profile_ports
 from .pressure_peers import PeerLab
+from .server_vm import ServerGuest
+from .server_vm_source import direct_source
 
 RESOURCE_SCRIPT = """import json, pathlib, time
 p=pathlib.Path('/sys/fs/cgroup')
@@ -286,7 +288,7 @@ class Origin:
 
     def __init__(self, root, image, branch, build):
         self.root, self.branch, self.build = Path(root), branch, build
-        self.guest = LinuxGuest(self.root, image, role="full-origin-" + branch)
+        self.guest = ServerGuest(self.root, image, role="full-origin-" + branch)
         self.record = {
             "branch": branch,
             "container": self.guest.record,
@@ -301,10 +303,6 @@ class Origin:
             self.guest.__enter__()
             private_ipv4(self.guest.ipv4)
             install_tools(self.guest, toolchain=False)
-            self.guest.execute(
-                ["ln", "-s", "/src/benchmark", "/benchmark"],
-                self.root / f"origin-{self.branch}-module-link.log",
-            )
             return self
         except BaseException:
             self.guest.__exit__(None, None, None)
@@ -713,7 +711,9 @@ def _reference_context(bound, prepared, reference_prepared, build, report):
     return context
 
 
-def _run_failure_reference(root, image, manifest, prepared, record, peer, build, bound):
+def _run_failure_reference(
+    root, image, manifest, prepared, record, peer, build, bound, *, origins=()
+):
     """Join the reference guest before converting its measured report for policy."""
     entry = {
         "attempted": False,
@@ -735,7 +735,7 @@ def _run_failure_reference(root, image, manifest, prepared, record, peer, build,
         with guest:
             entry["attempted"] = True
             install_tools(guest, toolchain=False)
-            source = peer["source"] if peer else guest.ipv4
+            source = peer["source"] if peer else direct_source(guest, origins)
             reference_prepared = mac_full_linux_reference.prepare_reference(
                 reference_root,
                 manifest,
@@ -966,7 +966,9 @@ def _reference_attempt_public(entry, index, *, selected, stop_reason):
     }
 
 
-def _run_reference_series(root, image, manifest, prepared, record, peer, build, bound):
+def _run_reference_series(
+    root, image, manifest, prepared, record, peer, build, bound, *, origins=()
+):
     """Record the single raw comparison, including invalid measurements."""
     from .mac_full_acceptance import assess_protocol_reference
 
@@ -984,7 +986,7 @@ def _run_reference_series(root, image, manifest, prepared, record, peer, build, 
         record.pop(key, None)
     try:
         _run_failure_reference(
-            root, image, manifest, prepared, record, peer, build, bound
+            root, image, manifest, prepared, record, peer, build, bound, origins=origins
         )
     except BaseException as error:
         entry = record.setdefault("referenceExecution", {})
@@ -1008,7 +1010,7 @@ def _run_reference_series(root, image, manifest, prepared, record, peer, build, 
 
 
 def _maybe_reference(
-    root, image, manifest, prepared, record, peer, build, binary_sha256
+    root, image, manifest, prepared, record, peer, build, binary_sha256, *, origins=()
 ):
     from .mac_full_acceptance import assess_window
     from .mac_full_collect import bind_window, collect
@@ -1032,7 +1034,7 @@ def _maybe_reference(
             record["referenceStatus"] = "NOT_RUN_" + reason
             return
         _run_reference_series(
-            root, image, manifest, prepared, record, peer, build, bound
+            root, image, manifest, prepared, record, peer, build, bound, origins=origins
         )
     except (
         OSError,
@@ -1293,6 +1295,7 @@ def run_window(
                 origin_ipv4=addresses,
                 expected_origin_source_ipv4=sources,
                 proxy_node=None if peer is None else peer["node"],
+                proxy_endpoint_ipv4=None if peer is None else peer.get("endpoint"),
                 dns_upstream=relay.address,
                 preflight_only=preflight_only,
             )
@@ -1369,6 +1372,7 @@ def run_window(
                         peer,
                         reference_build,
                         binary_sha256,
+                        origins=[origin.guest for origin in origins],
                     )
         mac_driver.verify_inputs(root / "inputs", prepared)
         record["inputVerification"]["after"] = True

@@ -7,6 +7,7 @@ import contextlib
 import copy
 import json
 import os
+import secrets
 import shutil
 import socket
 import ssl
@@ -118,10 +119,17 @@ def request(root, wire, stream, *, authority="a.test", path="/generation", expec
     return {"stream": stream, "receipt": receipt}
 
 
+def set_provider_state(root, generation, *, invalid=False):
+    providers.state(root, generation, invalid=invalid)
+    http.origin_state(
+        root, http.PROVIDER_STATE, body=(root / http.PROVIDER_STATE).read_bytes()
+    )
+
+
 def sequence(invoke, instance, configured, tun, root, peer, record):
     config_yaml = json.dumps(configured)
     base = http.addendum(mitm=True)
-    providers.state(root, "remote-old")
+    set_provider_state(root, "remote-old")
     status, old_remote, etag = providers.fetch(peer)
     if status != 200 or old_remote is None or not etag:
         raise ValueError("initial host plugin download failed")
@@ -176,7 +184,7 @@ def sequence(invoke, instance, configured, tun, root, peer, record):
         record["saved_advanced_fields_preserved"] = True
         record["old_after_refresh"] = request(root, old, 9, expected="/old")
 
-        providers.state(root, "invalid-update", invalid=True)
+        set_provider_state(root, "invalid-update", invalid=True)
         status, malformed, _ = providers.fetch(peer, etag=etag)
         if status != 200 or malformed is None:
             raise ValueError("invalid host plugin fixture was not delivered")
@@ -226,7 +234,7 @@ def sequence(invoke, instance, configured, tun, root, peer, record):
         )
         record["old_after_rejection"] = request(root, old, 13, expected="/old")
         record["invalid_candidate_rejected"] = True
-        providers.state(root, "remote-new")
+        set_provider_state(root, "remote-new")
         status, new_remote, _ = providers.fetch(peer, etag=etag)
         if status != 200 or new_remote is None:
             raise ValueError("replacement host plugin was not delivered")
@@ -541,6 +549,7 @@ def guest(root):
 
 
 def run(source, library, output):
+    from ..server_vm_source import interop_source
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
 
     report = {
@@ -580,6 +589,8 @@ def run(source, library, output):
                     {
                         "origin": origin.ipv4,
                         "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, origin, report),
+                        "control_token": secrets.token_urlsafe(),
                         "leaf_sha256": leaf,
                         "cases": ["reload-generation"],
                     },

@@ -269,7 +269,7 @@ def guest(root):
                 udp = streams.enter_context(
                     probe.udp_connect(fixture["origin"], tun=tun, timeout=3)
                 )
-                witness = ipaddress.ip_address(fixture["consumer"]).packed
+                witness = ipaddress.ip_address(fixture["source"]).packed
                 before = probe.origin_stats(fixture["origin"])
                 exchange(probe, tcp, udp, witness)
                 connections = WebSocket("/connections?interval=100")
@@ -341,6 +341,7 @@ def guest(root):
 
 
 def run(source, binary, output):
+    from ..server_vm_source import interop_source
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
 
     report = {
@@ -375,7 +376,11 @@ def run(source, binary, output):
                     install_tools(instance)
                 save(
                     root / "controller-fixture.json",
-                    {"origin": origin.ipv4, "consumer": consumer.ipv4},
+                    {
+                        "origin": origin.ipv4,
+                        "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, origin, report),
+                    },
                 )
                 origin.execute(
                     [

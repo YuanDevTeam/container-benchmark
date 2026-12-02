@@ -9,6 +9,7 @@ import shutil
 import time
 from pathlib import Path
 
+from ..server_vm import watch_server_files
 from . import masque_interop as masque
 from . import mihomo_interop as reference
 from .mihomo_lab import save, sha256
@@ -176,11 +177,14 @@ def active_pmtu(session, image, selected, pin, report, *, quic_budget=False):
             root / "pmtu-peer-launch.log",
             timeout=15,
         )
-        deadline = time.monotonic() + 30
-        while not (root / "peer/ready").is_file():
-            if time.monotonic() >= deadline:
-                raise TimeoutError("active MASQUE PMTU peer did not start")
-            time.sleep(0.05)
+        with watch_server_files(peer, "peer/ready", "peer/status.json"):
+            deadline = time.monotonic() + 30
+            while not (root / "peer/ready").is_file():
+                if (
+                    root / "peer/status.json"
+                ).is_file() or time.monotonic() >= deadline:
+                    raise TimeoutError("active MASQUE PMTU peer did not start")
+                time.sleep(0.05)
         for case, base, origin in zip(active, selected, origins, strict=True):
             result = root / "results" / (case["id"] + "-pmtu.json")
             save(

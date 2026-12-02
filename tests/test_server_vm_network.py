@@ -45,46 +45,28 @@ def _link(name, address, *, index):
 
 
 class ServerVmNetworkTests(unittest.TestCase):
-    def test_shared_interface_uses_one_lease_and_the_remote_machine(self):
-        config = {
-            key: value for key, value in _SPLIT_CONFIG.items() if key != "management"
-        }
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "vm.json"
-            path.write_text(json.dumps(config))
-            links = [_link("lan0", "192.168.8.225", index=2)]
-            with patch("container_benchmark.server_vm.subprocess.run") as ssh:
-                self.assertTrue(configuration(path)["sharedInterface"])
-                ssh.assert_not_called()
-                ssh.return_value = SimpleNamespace(
-                    returncode=0, stdout=b"x86_64\n" + json.dumps(links).encode()
-                )
-                resolved = resolve_configuration(path)
-                ssh.assert_called_once()
-                self.assertIn("uname -m && ip -j -4 address", ssh.call_args.args[0][-1])
-        lease = {"interface": "lan0", "ipv4": "192.168.8.225", "prefixlen": 24}
-        self.assertEqual(resolved["serverMachine"], "x86_64")
-        self.assertIs(resolved["sharedInterface"], True)
-        self.assertEqual(resolved["management"], lease)
-        self.assertEqual(resolved["data"], lease)
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.config_path = Path(directory) / "vm.json"
+
+    def write_config(self, config):
+        self.config_path.write_text(json.dumps(config))
+        return self.config_path
+
+    def assert_owned_business_addresses(self, resolved, links):
         self.assertEqual(resolved["proxy"]["interfaces"], ["lan0"])
-        require_topology_leases(links, resolved)
-        with self.assertRaisesRegex(ValueError, "one DHCP lease"):
-            require_topology_leases(
-                links,
-                resolved | {"management": lease | {"ipv4": "192.168.8.224"}},
-            )
         for role, address in (("hit", "192.168.8.31"), ("miss", "192.168.8.32")):
-            self.assertEqual(
-                role_addresses(
-                    resolved["direct"],
-                    f"full-origin-{role}",
-                    links,
-                    [],
-                    owned_alias=True,
-                ),
-                ("lan0", f"{address}/32", "", address),
-            )
+            with self.subTest(role=role):
+                self.assertEqual(
+                    role_addresses(
+                        resolved["direct"],
+                        f"full-origin-{role}",
+                        links,
+                        [],
+                        owned_alias=True,
+                    ),
+                    ("lan0", f"{address}/32", "", address),
+                )
         with patch(
             "container_benchmark.server_vm_runtime.command",
             return_value=SimpleNamespace(stdout='[{"dst":"192.168.8.0/24"}]'),
@@ -95,6 +77,34 @@ class ServerVmNetworkTests(unittest.TestCase):
                 ),
                 ("lan0", "10.254.252.2/30", "", "192.168.8.33"),
             )
+
+    def test_shared_interface_uses_one_lease_and_the_remote_machine(self):
+        config = {
+            key: value for key, value in _SPLIT_CONFIG.items() if key != "management"
+        }
+        path = self.write_config(config)
+        links = [_link("lan0", "192.168.8.225", index=2)]
+        with patch("container_benchmark.server_vm.subprocess.run") as ssh:
+            self.assertTrue(configuration(path)["sharedInterface"])
+            ssh.assert_not_called()
+            ssh.return_value = SimpleNamespace(
+                returncode=0, stdout=b"x86_64\n" + json.dumps(links).encode()
+            )
+            resolved = resolve_configuration(path)
+            ssh.assert_called_once()
+            self.assertIn("uname -m && ip -j -4 address", ssh.call_args.args[0][-1])
+        lease = {"interface": "lan0", "ipv4": "192.168.8.225", "prefixlen": 24}
+        self.assertEqual(resolved["serverMachine"], "x86_64")
+        self.assertIs(resolved["sharedInterface"], True)
+        self.assertEqual(resolved["management"], lease)
+        self.assertEqual(resolved["data"], lease)
+        self.assert_owned_business_addresses(resolved, links)
+        require_topology_leases(links, resolved)
+        with self.assertRaisesRegex(ValueError, "one DHCP lease"):
+            require_topology_leases(
+                links,
+                resolved | {"management": lease | {"ipv4": "192.168.8.224"}},
+            )
         links[0]["addr_info"][0]["local"] = "192.168.8.224"
         with self.assertRaisesRegex(ValueError, "data DHCP lease changed"):
             require_topology_leases(links, resolved)
@@ -103,22 +113,20 @@ class ServerVmNetworkTests(unittest.TestCase):
         config = {
             key: value for key, value in _SPLIT_CONFIG.items() if key != "management"
         }
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "vm.json"
-            path.write_text(json.dumps(config))
-            with patch("container_benchmark.server_vm.subprocess.run") as ssh:
-                for machine, address, message in (
-                    ("riscv64", "192.168.8.225", "report aarch64 or x86_64"),
-                    ("aarch64", "192.168.8.31", "in the data DHCP subnet"),
-                ):
-                    with self.subTest(machine=machine, address=address):
-                        links = [_link("lan0", address, index=2)]
-                        ssh.return_value = SimpleNamespace(
-                            returncode=0,
-                            stdout=f"{machine}\n{json.dumps(links)}".encode(),
-                        )
-                        with self.assertRaisesRegex(ValueError, message):
-                            resolve_configuration(path)
+        path = self.write_config(config)
+        with patch("container_benchmark.server_vm.subprocess.run") as ssh:
+            for machine, address, message in (
+                ("riscv64", "192.168.8.225", "report aarch64 or x86_64"),
+                ("aarch64", "192.168.8.31", "in the data DHCP subnet"),
+            ):
+                with self.subTest(machine=machine, address=address):
+                    links = [_link("lan0", address, index=2)]
+                    ssh.return_value = SimpleNamespace(
+                        returncode=0,
+                        stdout=f"{machine}\n{json.dumps(links)}".encode(),
+                    )
+                    with self.assertRaisesRegex(ValueError, message):
+                        resolve_configuration(path)
 
     def test_runtime_checks_the_discovered_machine_before_starting_a_role(self):
         with (
@@ -133,68 +141,40 @@ class ServerVmNetworkTests(unittest.TestCase):
             kernel_proof.assert_not_called()
 
     def test_separated_network_uses_one_data_interface_and_lease_snapshot(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "vm.json"
-            path.write_text(json.dumps(_SPLIT_CONFIG))
-            with patch("container_benchmark.server_vm.subprocess.run") as ssh:
-                config = configuration(path)
-                ssh.assert_not_called()
-                self.assertEqual(config["management"], {"interface": "mgmt0"})
-                links = [
-                    _link("lan0", "192.168.8.225", index=2),
-                    _link("mgmt0", "192.168.65.2", index=3),
-                ]
-                ssh.return_value = SimpleNamespace(
-                    returncode=0, stdout=json.dumps(links)
-                )
-                resolved = resolve_configuration(path)
-                ssh.assert_called_once()
-                self.assertEqual(
-                    resolved["management"],
-                    {"interface": "mgmt0", "ipv4": "192.168.65.2", "prefixlen": 24},
-                )
-                self.assertEqual(
-                    resolved["data"],
-                    {"interface": "lan0", "ipv4": "192.168.8.225", "prefixlen": 24},
-                )
-                for role, address in (
-                    ("hit", "192.168.8.31"),
-                    ("miss", "192.168.8.32"),
-                ):
-                    self.assertEqual(
-                        role_addresses(
-                            resolved["direct"],
-                            "full-origin-" + role,
-                            links,
-                            [],
-                            owned_alias=True,
-                        ),
-                        ("lan0", address + "/32", "", address),
+        path = self.write_config(_SPLIT_CONFIG)
+        links = [
+            _link("lan0", "192.168.8.225", index=2),
+            _link("mgmt0", "192.168.65.2", index=3),
+        ]
+        with patch("container_benchmark.server_vm.subprocess.run") as ssh:
+            config = configuration(path)
+            ssh.assert_not_called()
+            self.assertEqual(config["management"], {"interface": "mgmt0"})
+            ssh.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(links))
+            resolved = resolve_configuration(path)
+            ssh.assert_called_once()
+            self.assertEqual(
+                resolved["management"],
+                {"interface": "mgmt0", "ipv4": "192.168.65.2", "prefixlen": 24},
+            )
+            self.assertEqual(
+                resolved["data"],
+                {"interface": "lan0", "ipv4": "192.168.8.225", "prefixlen": 24},
+            )
+            self.assert_owned_business_addresses(resolved, links)
+            for index, address, message in (
+                (1, "192.168.8.224", "networks must be disjoint"),
+                (0, "192.168.7.225", "in the data DHCP subnet"),
+            ):
+                with self.subTest(address=address):
+                    changed = list(links)
+                    link = links[index]
+                    changed[index] = _link(
+                        link["ifname"], address, index=link["ifindex"]
                     )
-                with patch(
-                    "container_benchmark.server_vm_runtime.command",
-                    return_value=SimpleNamespace(stdout='[{"dst":"192.168.8.0/24"}]'),
-                ):
-                    self.assertEqual(
-                        role_addresses(
-                            resolved["proxy"],
-                            "protocol-peer",
-                            links,
-                            [],
-                            owned_alias=True,
-                        ),
-                        ("lan0", "10.254.252.2/30", "", "192.168.8.33"),
-                    )
-                self.assertEqual(resolved["proxy"]["interfaces"], ["lan0"])
-                links[1]["addr_info"][0]["local"] = "192.168.8.224"
-                ssh.return_value.stdout = json.dumps(links)
-                with self.assertRaisesRegex(ValueError, "networks must be disjoint"):
-                    resolve_configuration(path)
-                links[1]["addr_info"][0]["local"] = "192.168.65.2"
-                links[0]["addr_info"][0]["local"] = "192.168.7.225"
-                ssh.return_value.stdout = json.dumps(links)
-                with self.assertRaisesRegex(ValueError, "in the data DHCP subnet"):
-                    resolve_configuration(path)
+                    ssh.return_value.stdout = json.dumps(changed)
+                    with self.assertRaisesRegex(ValueError, message):
+                        resolve_configuration(path)
 
     def test_owned_alias_cleanup_requires_the_exact_link_and_label(self):
         links = [
@@ -283,53 +263,46 @@ class ServerVmNetworkTests(unittest.TestCase):
                 ],
             }
 
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "vm.json"
-            path.write_text(json.dumps(config))
-            with patch("container_benchmark.server_vm.subprocess.run") as ssh:
-                self.assertNotIn("ingress4", configuration(path)["proxy"])
-                ssh.assert_not_called()
-                for suffix in ("224", "226"):
-                    ingress = f"192.168.8.{suffix}"
-                    links = [link("lan1", ingress), link("lan0", "192.168.8.225")]
-                    ssh.return_value = SimpleNamespace(
-                        returncode=0, stdout=json.dumps(links)
-                    )
-                    resolved = resolve_configuration(path)
-                    self.assertEqual(
-                        [origin["ipv4"] for origin in resolved["direct"]["bind"]],
-                        ["192.168.8.225", ingress],
-                    )
-                    self.assertEqual(resolved["proxy"]["ingress4"], ingress)
-                self.assertEqual(ssh.call_count, 2)
+        path = self.write_config(config)
+        with patch("container_benchmark.server_vm.subprocess.run") as ssh:
+            self.assertNotIn("ingress4", configuration(path)["proxy"])
+            ssh.assert_not_called()
+            for ingress in ("192.168.8.224", "192.168.8.226"):
+                links = [link("lan1", ingress), link("lan0", "192.168.8.225")]
+                ssh.return_value = SimpleNamespace(
+                    returncode=0, stdout=json.dumps(links)
+                )
+                resolved = resolve_configuration(path)
+                self.assertEqual(
+                    [origin["ipv4"] for origin in resolved["direct"]["bind"]],
+                    ["192.168.8.225", ingress],
+                )
+                self.assertEqual(resolved["proxy"]["ingress4"], ingress)
+            self.assertEqual(ssh.call_count, 2)
 
-                links[0]["addr_info"][1].pop("dynamic")
-                ssh.return_value.stdout = json.dumps(links)
-                with self.assertRaisesRegex(ValueError, "lan1 needs one active DHCP"):
-                    resolve_configuration(path)
+            links[0]["addr_info"][1].pop("dynamic")
+            ssh.return_value.stdout = json.dumps(links)
+            with self.assertRaisesRegex(ValueError, "lan1 needs one active DHCP"):
+                resolve_configuration(path)
 
     def test_bound_origins_keep_branch_address_independent_of_start_order(self):
         origins = [
             {"interface": "lan0", "ipv4": "192.168.8.172"},
             {"interface": "lan1", "ipv4": "192.168.8.237"},
         ]
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "vm.json"
-            path.write_text(
-                json.dumps(
-                    {
-                        "ssh": "lab",
-                        "direct": {"bind": origins},
-                        "proxy": {
-                            "interface": "lan1",
-                            "ingress4": "192.168.8.237",
-                            "private4": "10.254.252.0/30",
-                            "clients4": ["192.168.8.243"],
-                        },
-                    }
-                )
-            )
-            networks = configuration(path)
+        path = self.write_config(
+            {
+                "ssh": "lab",
+                "direct": {"bind": origins},
+                "proxy": {
+                    "interface": "lan1",
+                    "ingress4": "192.168.8.237",
+                    "private4": "10.254.252.0/30",
+                    "clients4": ["192.168.8.243"],
+                },
+            }
+        )
+        networks = configuration(path)
         links = [
             {
                 "ifname": spec["interface"],
@@ -373,22 +346,19 @@ class ServerVmNetworkTests(unittest.TestCase):
                 "clients4": ["192.168.8.243"],
             },
         }
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "vm.json"
-            path.write_text(json.dumps(config))
-            with patch("container_benchmark.server_vm.subprocess.run") as ssh:
-                proxy = resolve_configuration(path)["proxy"]
-                ssh.assert_not_called()
-            for patch_value in (
-                {"interface": "foreign"},
-                {"ingress4": "192.168.8.31"},
-                {"ingress4": "192.168.8.243"},
-                {"ingress4": "10.254.252.2"},
-                {"ingress4": "8.8.8.8"},
-            ):
-                path.write_text(
-                    json.dumps(config | {"proxy": config["proxy"] | patch_value})
-                )
+        path = self.write_config(config)
+        with patch("container_benchmark.server_vm.subprocess.run") as ssh:
+            proxy = resolve_configuration(path)["proxy"]
+            ssh.assert_not_called()
+        for patch_value in (
+            {"interface": "foreign"},
+            {"ingress4": "192.168.8.31"},
+            {"ingress4": "192.168.8.243"},
+            {"ingress4": "10.254.252.2"},
+            {"ingress4": "8.8.8.8"},
+        ):
+            with self.subTest(proxy=patch_value):
+                self.write_config(config | {"proxy": config["proxy"] | patch_value})
                 with self.assertRaisesRegex(ValueError, "proxy ingress"):
                     configuration(path)
 

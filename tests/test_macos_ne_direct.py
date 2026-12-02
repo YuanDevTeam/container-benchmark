@@ -1,8 +1,9 @@
 import json
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import Mock, call, patch
 
 from container_benchmark import macos_ne_direct as direct
 from container_benchmark import macos_ne_proxy as proxy
@@ -241,83 +242,61 @@ class NativeProxyQueueTests(unittest.TestCase):
         identity["processes"].pop()
         self.assertFalse(proxy.verify_frozen_peer(identity, frozen))
 
-    def test_staging_cannot_replace_a_frozen_peer_executable(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            source = root / "official"
-            source.mkdir()
-            binary = source / "mihomo"
-            binary.write_text("original synthetic artifact")
-            inventory = proxy.artifact_inventory(source)
-            binary.write_text("changed synthetic artifact")
-            with self.assertRaisesRegex(ValueError, "changed while staging"):
-                direct.mac_full_runtime.stage_peer_artifacts(
-                    source, root / "staged", expected_inventory=inventory
-                )
 
-    def test_staging_only_materializes_explicit_inputs(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            source = root / "official"
-            source.mkdir()
-            names = {"caddy", "mihomo", "xray", "peer-build.json", "tuic-server"}
-            for name in names:
-                (source / name).write_text(name)
-            inventory = proxy.artifact_inventory(source)
-            staged = root / "staged"
-            selected_names = names - {"tuic-server"}
-            direct.mac_full_runtime.stage_peer_artifacts(
-                source,
-                staged,
-                expected_inventory=inventory,
-                selected_names=selected_names,
-            )
-            self.assertEqual(
-                proxy.artifact_inventory(staged),
-                {name: inventory[name] for name in selected_names},
-            )
+class PeerArtifactStagingTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.source = self.root / "official"
+        self.source.mkdir()
+        for name in ("caddy", "mihomo", "xray", "peer-build.json", "tuic-server"):
+            (self.source / name).write_text(name)
+        self.inventory = proxy.artifact_inventory(self.source)
 
-            full = root / "full"
-            direct.mac_full_runtime.stage_peer_artifacts(
-                source, full, expected_inventory=inventory
-            )
-            self.assertEqual(proxy.artifact_inventory(full), inventory)
+    def stage(self, name, selected=None):
+        destination = self.root / name
+        direct.mac_full_runtime.stage_peer_artifacts(
+            self.source,
+            destination,
+            expected_inventory=self.inventory,
+            selected_names=selected,
+        )
+        return proxy.artifact_inventory(destination)
 
-    def test_staging_still_checks_unselected_artifacts(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            root = Path(scratch)
-            source = root / "official"
-            source.mkdir()
-            (source / "mihomo").write_text("selected")
-            unused = source / "tuic-server"
-            unused.write_text("unselected")
-            inventory = proxy.artifact_inventory(source)
+    def test_staging_materializes_only_selected_artifacts_or_the_full_inventory(self):
+        selected = self.inventory.keys() - {"tuic-server"}
+        self.assertEqual(
+            self.stage("selected", selected),
+            {name: self.inventory[name] for name in selected},
+        )
+        self.assertEqual(self.stage("full"), self.inventory)
 
-            def stage(destination):
-                direct.mac_full_runtime.stage_peer_artifacts(
-                    source,
-                    destination,
-                    expected_inventory=inventory,
-                    selected_names={"mihomo"},
-                )
+    def test_staging_rejects_digest_changes_even_for_unselected_artifacts(self):
+        for artifact in ("mihomo", "tuic-server"):
+            with self.subTest(artifact=artifact):
+                source = self.source / artifact
+                source.write_text("changed digest")
+                try:
+                    with self.assertRaisesRegex(ValueError, "changed while staging"):
+                        self.stage(artifact, {"mihomo"})
+                finally:
+                    source.write_text(artifact)
 
-            (source / "additional").write_text("unexpected")
-            with self.assertRaisesRegex(ValueError, "inventory changed"):
-                stage(root / "extra")
-            (source / "additional").unlink()
+    def test_staging_checks_inventory_and_unselected_file_shape_and_size(self):
+        additional = self.source / "additional"
+        additional.write_text("unexpected")
+        with self.assertRaisesRegex(ValueError, "inventory changed"):
+            self.stage("extra", {"mihomo"})
+        additional.unlink()
 
-            unused.unlink()
-            unused.mkdir()
-            with self.assertRaisesRegex(ValueError, "regular input files"):
-                stage(root / "shape")
-            unused.rmdir()
-            unused.touch()
-            with self.assertRaisesRegex(ValueError, "bounded executable input size"):
-                stage(root / "size")
-
-            unused.write_text("changed digest")
-            with self.assertRaisesRegex(ValueError, "changed while staging"):
-                stage(root / "digest")
+        unused = self.source / "tuic-server"
+        unused.unlink()
+        unused.mkdir()
+        with self.assertRaisesRegex(ValueError, "regular input files"):
+            self.stage("shape", {"mihomo"})
+        unused.rmdir()
+        unused.touch()
+        with self.assertRaisesRegex(ValueError, "bounded executable input size"):
+            self.stage("size", {"mihomo"})
 
 
 class NativeHttpRetryTests(unittest.TestCase):
@@ -489,20 +468,19 @@ class OriginClockForwardTests(unittest.TestCase):
             "management": {"ipv4": "198.51.100.20"},
             "ssh": "test-vm",
         }
-        self.reservations = [MagicMock(), MagicMock()]
+        self.reservations = [Mock(), Mock()]
         self.connections = [Mock(), Mock()]
         for reservation, port, connection in zip(
             self.reservations, (41001, 41002), self.connections, strict=True
         ):
-            reservation.__enter__.return_value.getsockname.return_value = (
-                "127.0.0.1",
-                port,
-            )
+            reservation.getsockname.return_value = ("127.0.0.1", port)
             response = connection.getresponse.return_value
             response.status = 200
             response.read.return_value = b'{"run_id":"clock-forward-test"}'
         self.enterContext(
-            patch.object(direct.socket, "socket", side_effect=self.reservations)
+            patch.object(
+                direct.socket, "socket", side_effect=map(closing, self.reservations)
+            )
         )
         self.http = self.enterContext(
             patch.object(
@@ -542,10 +520,8 @@ class OriginClockForwardTests(unittest.TestCase):
             for branch, reservation, connection in zip(
                 ("hit", "miss"), self.reservations, self.connections, strict=True
             ):
-                reservation.__enter__.return_value.bind.assert_called_once_with(
-                    ("127.0.0.1", 0)
-                )
-                reservation.__exit__.assert_called_once_with(None, None, None)
+                reservation.bind.assert_called_once_with(("127.0.0.1", 0))
+                reservation.close.assert_called_once_with()
                 connection.request.assert_called_once_with(
                     "GET",
                     "/v1/clock",

@@ -757,6 +757,17 @@ class PeerLab:
             node = reference.node(
                 case, self.guest.ipv4, self.pin, root=self.root / "cases/profile"
             )
+            if (
+                profile.name == "ss-rust-eih-aes128"
+                and profile.backend == "shadowsocks-rust"
+                and sys.platform == "darwin"
+                and self.guest.guest.record.get("network_mode") == "nat"
+            ):
+                # One worker avoids the shared UDP receive fan-in on this peer.
+                (server,) = commands
+                if server["argv"][0] != "/work/artifacts/ssserver":
+                    raise ValueError("expected the official SS2022 EIH server")
+                server["argv"].extend(("--worker-threads", "1"))
         # ShadowTLS and supplementary Xray fixtures refer to the peer's own
         # isolated TLS cover at this established interop port.
         commands.insert(

@@ -56,6 +56,21 @@ def required_executables(profile, inventory):
     return {"/work/artifacts/" + name: inventory[name] for name in names}
 
 
+def verify_frozen_peer(identity, expected):
+    """Bind the VM's attested running process identities to frozen inputs."""
+    processes = [
+        row
+        for row in identity["processes"]
+        if row["executableProvenance"] == "host-frozen-peer-artifact"
+    ]
+    return any(
+        row["executableSHA256"] == identity["serverArtifactSHA256"] for row in processes
+    ) and all(
+        expected.get(row["executablePath"]) == row["executableSHA256"]
+        for row in processes
+    )
+
+
 def _scope(vm_config):
     direct, proxy = vm_config["direct"], vm_config["proxy"]
     if direct.get("kind") != "bind" or proxy.get("kind") != "forward":
@@ -117,10 +132,7 @@ def serving(
         core_files_root=core_files_root,
         record=record,
     ) as selected:
-        actual = selected["identityExpected"]["artifactSHA256"]
-        if any(
-            actual.get(path) != checksum for path, checksum in peer_executables.items()
-        ):
+        if not verify_frozen_peer(selected["identityExpected"], peer_executables):
             raise ValueError(
                 f"{profile.name}: live peer differs from frozen executable inputs"
             )

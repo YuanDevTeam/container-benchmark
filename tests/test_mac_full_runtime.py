@@ -295,6 +295,30 @@ class MacFullAttachedObservationsTests(unittest.TestCase):
         self.assertFalse(record["dnsRouteObservation"]["directSelected"])
 
 
+class ReferenceGuestCleanupTests(unittest.TestCase):
+    def test_only_an_attempted_manager_launch_requires_guest_cleanup(self):
+        for launched in (False, True):
+            with self.subTest(launched=launched), tempfile.TemporaryDirectory() as root:
+                guest = MagicMock(record={"launchAttempted": launched, "joined": False})
+                guest.__enter__.side_effect = ValueError("preflight rejected")
+                record = {"build": {"record": {}}}
+                manifest = {
+                    "origins": [{"cnBranch": "hit", "ipv4": "192.0.2.1"}],
+                    "compound": {"dnsServerPort": 24004},
+                }
+                with (
+                    patch.object(subject, "_reference_build", return_value={}),
+                    patch.object(subject, "LinuxGuest", return_value=guest),
+                ):
+                    subject._run_failure_reference(
+                        root, "prepared", manifest, {}, record, None, {}, {}
+                    )
+                reference = record["referenceExecution"]
+                self.assertEqual(reference["guestOwnerAttempted"], launched)
+                self.assertEqual(reference["public"]["cleanupRequired"], launched)
+                self.assertEqual(record["referenceStatus"], "REF_UNAVAILABLE")
+
+
 class PrivateCleanupTests(unittest.TestCase):
     def test_conclusion_failure_or_live_vm_preserves_private_material(self):
         for condition in (

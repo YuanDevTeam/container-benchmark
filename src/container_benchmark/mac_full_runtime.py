@@ -751,7 +751,6 @@ def _run_failure_reference(
     try:
         build = _reference_build(build, record["build"]["record"])
         guest = LinuxGuest(root, image, role="full-reference")
-        entry["guestOwnerAttempted"] = True
         with guest:
             entry["attempted"] = True
             install_tools(guest, toolchain=False)
@@ -801,6 +800,9 @@ def _run_failure_reference(
                 report = mac_driver._json(output, limit=8 * 1024 * 1024)
     finally:
         entry["guest"] = deepcopy(guest.record) if guest is not None else {}
+        entry["guestOwnerAttempted"] = entry["guest"].get(
+            "launchAttempted", guest is not None
+        )
         entry["guestJoined"] = entry["guest"].get("joined") is True
         entry["cleanupRequired"] = (
             entry["guestOwnerAttempted"] and not entry["guestJoined"]

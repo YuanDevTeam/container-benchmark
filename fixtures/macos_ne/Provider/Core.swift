@@ -87,13 +87,13 @@ final class BenchmarkCore {
             "ipv6", "proxy-groups", "dns", "hosts", "sniffer", "tun", "tls", "rules", "proxies",
         ]
         let tunFields: Set<String> = ["enable", "mtu", "auto-route", "auto-detect-interface", "dns-hijack"]
-        // The first round uses ordinary VLESS transports with an owned primary peer.
-        // Their alternate XHTTP download leg inherits every endpoint option.
+        // VLESS transport and security flags from the owned catalogue factories.
         let vlessFields: Set<String> = [
             "type", "name", "server", "port", "uuid", "udp", "tls", "network", "packet-encoding",
             "servername", "alpn", "reality-opts", "jls-opts", "ech-opts", "xhttp-opts",
             "ws-opts", "grpc-opts", "http-opts", "h2-opts", "skip-cert-verify", "fingerprint",
             "client-fingerprint", "name-cert-verify", "smux", "certificate", "private-key",
+            "flow", "encryption", "mptcp", "shadow-tls-opts",
         ]
         guard Set(config.keys).isSubset(of: coreFields), Set(tunConfig.keys).isSubset(of: tunFields),
               let nodes = config["proxies"] as? [[String: Any]], nodes.count == 1,
@@ -112,21 +112,7 @@ final class BenchmarkCore {
               Set(rules[3..<5]) == Set(hosts.values.map { "IP-CIDR,\($0)/32,OTHER,no-resolve" }) else {
             throw TestFailure("PROXY requires the exact owned VLESS peer and CN/OTHER split")
         }
-        if let rawXhttp = node["xhttp-opts"] {
-            guard let xhttp = rawXhttp as? [String: Any],
-                  Set(xhttp.keys).isSubset(of: ["path", "mode", "download-settings"]),
-                  xhttp["download-settings"] == nil
-                    || (xhttp["download-settings"] as? [String: Any])?.isEmpty == true else {
-                throw TestFailure("PROXY XHTTP download settings must inherit the owned peer")
-            }
-        }
-        if let rawEch = node["ech-opts"] {
-            guard let ech = rawEch as? [String: Any],
-                  Set(ech.keys) == ["enable", "config"], ech["enable"] as? Bool == true,
-                  let inline = ech["config"] as? String, !inline.isEmpty else {
-                throw TestFailure("PROXY ECH must use the owned static config")
-            }
-        }
+        try OwnedProxyNode.requireTransportOptions(node)
         if node["certificate"] != nil || node["private-key"] != nil {
             guard let cert = node["certificate"] as? String, cert.hasPrefix("-----BEGIN CERTIFICATE-----"),
                   let key = node["private-key"] as? String,
@@ -164,5 +150,45 @@ final class BenchmarkCore {
         let destroyed = (try? invoke("destroyInstance", instance: id)) != nil
         if destroyed { self.id = nil }
         return (stopped, destroyed)
+    }
+}
+
+enum OwnedProxyNode {
+    static func requireTransportOptions(_ node: [String: Any]) throws {
+        let optionFields: [String: Set<String>] = [
+            "ws-opts": ["path", "headers", "max-early-data", "early-data-header-name",
+                        "v2ray-http-upgrade", "v2ray-http-upgrade-fast-open"],
+            "grpc-opts": ["grpc-service-name"],
+            "http-opts": ["method", "path", "headers"],
+            "h2-opts": ["host", "path"],
+            "reality-opts": ["public-key", "short-id"],
+            "jls-opts": ["username", "password"],
+            "shadow-tls-opts": ["version", "password"],
+            "smux": ["enabled", "protocol", "max-connections", "padding", "only-tcp", "brutal-opts"],
+            "xhttp-opts": ["path", "mode", "download-settings"],
+            "ech-opts": ["enable", "config"],
+        ]
+        for (name, fields) in optionFields {
+            guard let raw = node[name] else { continue }
+            guard let options = raw as? [String: Any], Set(options.keys).isSubset(of: fields) else {
+                throw TestFailure("Unsupported owned PROXY transport options")
+            }
+            if name == "xhttp-opts", let download = options["download-settings"],
+               (download as? [String: Any])?.isEmpty != true {
+                throw TestFailure("PROXY XHTTP download settings must inherit the owned peer")
+            }
+            if name == "ech-opts" {
+                guard Set(options.keys) == fields, options["enable"] as? Bool == true,
+                      let inline = options["config"] as? String, !inline.isEmpty else {
+                    throw TestFailure("PROXY ECH must use the owned static config")
+                }
+            }
+            if name == "smux", let rawBrutal = options["brutal-opts"] {
+                guard let brutal = rawBrutal as? [String: Any],
+                      Set(brutal.keys) == ["enabled", "up", "down"] else {
+                    throw TestFailure("Unsupported owned TCP Brutal options")
+                }
+            }
+        }
     }
 }

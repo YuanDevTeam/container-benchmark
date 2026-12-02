@@ -146,6 +146,31 @@ class NativeProxyQueueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "VM peer adapter"):
             proxy.required_executables(profiles["wireguard"], inventory)
 
+    def test_vm_peer_attests_the_selected_binary_under_its_frozen_path(self):
+        mihomo = "/work/artifacts/mihomo"
+        xray = "/work/artifacts/xray"
+        frozen = {mihomo: "a" * 64, xray: "b" * 64}
+        identity = {
+            "serverArtifactSHA256": frozen[xray],
+            "processes": [
+                {
+                    "executablePath": "/usr/bin/openssl",
+                    "executableSHA256": "c" * 64,
+                    "executableProvenance": "vm-system-canonical-prelaunch",
+                },
+                {
+                    "executablePath": xray,
+                    "executableSHA256": frozen[xray],
+                    "executableProvenance": "host-frozen-peer-artifact",
+                },
+            ],
+        }
+        self.assertTrue(proxy.verify_frozen_peer(identity, frozen))
+        identity["processes"][1]["executablePath"] = mihomo
+        self.assertFalse(proxy.verify_frozen_peer(identity, frozen))
+        identity["processes"].pop()
+        self.assertFalse(proxy.verify_frozen_peer(identity, frozen))
+
     def test_staging_cannot_replace_a_frozen_peer_executable(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

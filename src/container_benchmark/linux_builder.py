@@ -217,6 +217,7 @@ class LinuxGuest:
         self.peer = ContainerPeer(self.lab, self.root, role)
         self.record = self.peer.record
         self.record["published_ports"] = list(self.publish_ports)
+        self.record["launchAttempted"] = False
         self.log_dir = self.root / "containers" / self.peer.name
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -275,6 +276,7 @@ class LinuxGuest:
                     "--mount",
                     f"type=bind,source={native_cache},target={NATIVE_CACHE_PATH}",
                 ]
+            self.record["launchAttempted"] = True
             command(
                 "run",
                 "--detach",

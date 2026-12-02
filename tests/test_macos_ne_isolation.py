@@ -228,6 +228,17 @@ class NetworkIsolationTests(TestCase):
                 with self.assertRaisesRegex(isolation.IsolationError, diagnostic):
                     self.guard.check_active(baseline, UTUN)
 
+    def test_route_drift_reports_shape_without_addresses_or_gateway(self):
+        drift = route("203.0.113.81/32", "203.0.113.82", "en7", flags="UHS")
+        active = replace(self.active, routes=self.active.routes | {drift})
+        with patch.object(self.guard, "_snapshot", side_effect=[self.before, active]):
+            baseline = self.guard.preflight()
+            with self.assertRaisesRegex(
+                isolation.IsolationError, "IPv4/32 physical UHS"
+            ) as caught:
+                self.guard.check_active(baseline, UTUN)
+        self.assertNotIn("203.0.113.", str(caught.exception))
+
     def test_stop_needs_the_original_paths_and_removal_of_owned_utun(self):
         lingering = replace(self.before, interfaces=self.before.interfaces | {UTUN})
         with patch.object(

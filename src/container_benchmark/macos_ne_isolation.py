@@ -12,6 +12,7 @@ import ipaddress
 import os
 import re
 import subprocess
+from collections import Counter
 from dataclasses import dataclass
 
 _ROUTE = "/sbin/route"
@@ -453,6 +454,33 @@ class NetworkIsolation:
             and address in self.local
         )
 
+    def _route_delta_receipt(self, added, removed, utun):
+        def route_class(row):
+            if row.interface == utun:
+                link = "owned-utun"
+            elif _TUNNEL.fullmatch(row.interface):
+                link = "other-tunnel"
+            elif row.interface == self.interface:
+                link = "physical"
+            elif row.interface == "lo0":
+                link = "loopback"
+            else:
+                link = "other-link"
+            flags = (
+                row.flags if re.fullmatch(r"[A-Za-z]{1,16}", row.flags) else "unknown"
+            )
+            return f"IPv{row.family}/{row.destination.prefixlen} {link} {flags}"
+
+        entries = []
+        for kind, rows in (("added", added), ("removed", removed)):
+            counts = Counter(map(route_class, rows))
+            entries.extend(
+                f"{kind} {count} {shape}" for shape, count in sorted(counts.items())[:8]
+            )
+            if len(counts) > 8:
+                entries.append(f"{kind} {len(counts) - 8} more route kinds")
+        return " (" + ", ".join(entries) + ")" if entries else ""
+
     def check_active(self, baseline, utun):
         if not isinstance(utun, str) or not re.fullmatch(r"utun[0-9]+", utun):
             raise IsolationError("the Provider did not identify a real utun interface")
@@ -467,11 +495,17 @@ class NetworkIsolation:
             raise IsolationError(
                 "a required test destination does not select the owned utun"
             )
-        changes = current.routes - before.routes
-        if before.routes - current.routes or any(
-            not self._is_owned_route(row, utun) for row in changes
-        ):
-            raise IsolationError("a route outside the exact owned capture set changed")
+        added = {
+            row
+            for row in current.routes - before.routes
+            if not self._is_owned_route(row, utun)
+        }
+        removed = before.routes - current.routes
+        if added or removed:
+            raise IsolationError(
+                "a route outside the exact owned capture set changed"
+                + self._route_delta_receipt(added, removed, utun)
+            )
         return self._receipt("active", utun=utun)
 
     def check_restored(self, baseline, utun=None):
@@ -493,6 +527,11 @@ class NetworkIsolation:
         ):
             raise IsolationError(
                 "owned VPN or routes have not returned to the baseline"
+                + self._route_delta_receipt(
+                    current.routes - baseline._snapshot.routes,
+                    baseline._snapshot.routes - current.routes,
+                    utun,
+                )
             )
         return self._receipt("restored")
 

@@ -1,6 +1,6 @@
 # Mac 全负载压力
 
-Mac 客户端用 socketpair 模拟 TUN。原站、DNS 后端和协议服务端运行在自有 Linux VM。本入口覆盖 HTTP、HTTPS H1/H2、UDP、MITM 和 JS。 [VM 服务端](server-vm.md)
+macOS 综合压力使用独立的包隧道 Network Extension（NE）和真实 utun。原站、DNS 后端与协议服务端运行在自有 Linux VM。当前代码提供离线计划、输入、验收和 Linux 对照组件，NE 执行宿主待接入。 [VM 服务端](server-vm.md)
 
 ## 负载与指标
 
@@ -16,7 +16,7 @@ Mac 客户端用 socketpair 模拟 TUN。原站、DNS 后端和协议服务端�
 - HTTP 请求完整提交正文后才算准入。活动边界未准入且没有原站收据的规定情形单列，其余准入前失败和已准入后的错误继续验收。GET 的请求正文为零，响应正文仍须完整改写。
 - `js` 将原正文 `a` 改写为 `c`。`mixed` 先由内置规则改为 `b`，脚本验证该阶段后改写为 `c`。按原始 URL 匹配，独立原站收据和接收端验证实际正文。
 - UDP 丢包率以实际发送为分母，接收端校验来源、内容和唯一交付。未发送单列。固定排空期内完成的在途发送按实际计数，活动期后的接收不计吞吐。
-- 默认有效吞吐 ≥800 Mbps，计活动期内完成验证的 HTTP 改写和唯一有效 UDP 字节。适用的加权 UDP 丢包 ≤1%。Mac 独立 Core worker 的 `phys_footprint` 峰值 ≤45 MiB。
+- 默认有效吞吐 ≥800 Mbps，计活动期内完成验证的 HTTP 改写和唯一有效 UDP 字节。适用的加权 UDP 丢包 ≤1%。整个 macOS NE 进程的 `phys_footprint` 峰值 ≤45 MiB。
 - 正文完整性、TLS／ALPN、实际发送的 DNS 交付、分流、原站封账、对端身份与健康以及 Stop／destroy／join 分开验收。原生 HY2 跳跃使用官方对端，已有 nft 端口包计数只作诊断，缺少同一实际连接的跨端口业务证据时判定为 UNKNOWN。
 
 ## Linux Mihomo 协议容量参考
@@ -27,26 +27,14 @@ Mac 客户端用 socketpair 模拟 TUN。原站、DNS 后端和协议服务端�
 
 参考须具备实际收发计数、窗口、分流、真实 TUN、官方程序及正常封账和清理证据。匹配参考的初期门槛为 `min(800, Mihomo Mbps)` 和 `max(1%, Mihomo UDP 丢包率)`。精确窗口满足严格阶段结束条件后，才使用 40% 相对比例，门槛分别为 `min(800, 0.6 × Mihomo Mbps)` 和 `max(1%, min(100%, 1.4 × Mihomo UDP 丢包率))`。Vole 的完整性、改写、DNS、内存和生命周期规则继续独立生效。
 
-## 运行与断点
-
-`--list` 离线列出当前目录和轮次。按协议分组，每组最多 10 个组合，每轮最多 5 组串行。正式测量前需要当前构建在 DIRECT 的两个模式通过有限 P0。
+## 计划与断点
 
 ```sh
 uv run --locked python -m container_benchmark.mac_full_campaign --list
-uv run --locked python -m container_benchmark.mac_full_campaign --run \
-  --root "$OWNED_CAMPAIGN_ROOT" --source "$CORE_SOURCE" \
-  --assets "$FULL_GEODATA_DIRECTORY" --revision "$GEODATA_REVISION_40HEX" \
-  --image "$PREPARED_IMAGE" --binary "$MAC_DRIVER" \
-  --binary-sha256 "$MAC_DRIVER_SHA256" --build-record "$MAC_BUILD_RECORD" \
-  --origin-build "$ORIGIN_BUILD_RECORD" --peer-artifacts "$PEER_ARTIFACTS" \
-  --output "$PUBLIC_OUTPUT" --preflight-only
 ```
 
-使用 `python -m container_benchmark.mac_http_build --root "$OWNED_BUILD_ROOT" --source "vole=$CORE_SOURCE"` 构建 Mac driver。冻结 Core 与 benchmark 源码、driver 及其构建记录、Go 原站构建、peer artifacts、GeoData 和依赖镜像。为每次运行创建独立目录。Linux 参考须提前构建，再同时传入 `--reference-on-failure` 和 `--reference-build`。
+按客户端代理协议分组，每组最多 10 个组合，每轮最多 5 组串行。正式测量前登记当前构建的 DIRECT 两窗 P0。轮末保存与当前源码、NE 构建、真实 utun 路径、发生器、对端和输入绑定的断点；公共层改动明确登记受影响的已通过窗口。历史模拟结果保留当时的运行身份。
 
-- `--preflight-only` 只做有限诊断。正式窗口省略该选项。
-- `--profiles` 选择组合并自动补入 DIRECT。`--window-ids` 选择当前轮的精确待测或待回归窗口。
-- `--checkpoint` 恢复已保存的输入、报告关联、历史通过与候选义务。`--advance-round` 在本轮允许推进时进入下一轮。明确登记受影响的已通过窗口后执行回归。
-- `--candidate-record` 登记新的 Core 生产候选。`--checkpoint-action` 支持关闭严格阶段、关闭保护回归或清理义务、结束候选和准备最终回归。记录格式以 [campaign 校验器](../src/container_benchmark/mac_full_campaign.py) 为准。
+## 主机隔离
 
-保存断点时一同保留输出目录里的逐窗报告。恢复检查报告与冻结输入的摘要。一次性迁移生成的旧断点由对应历史版本读取，当前入口明确拒绝这类迁移数据。发生器或负载变化需重新冻结并完成当前构建 P0，旧结果继续按其实际构建记录。
+NE 的 IPv4 捕获仅包含本轮专用的合成业务地址及显式测试 DNS 地址。上游和控制连接走原出口。保持宿主默认路由、系统 DNS、代理、既有 VPN 和其他应用网络策略；测试域名和 CA 由测试发生器私有使用。确认设置前后默认网络路径一致，发现冲突或清理未完成时停止推进。ChatGPT 等应用的连接与正文不进入测试采集范围。

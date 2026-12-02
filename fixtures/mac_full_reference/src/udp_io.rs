@@ -1,6 +1,5 @@
-//! Native namespace UDP I/O for the shared workload; no packet emulation.
-//! The module name satisfies the common API. All endpoint fields are actual
-//! getsockname/recv_from values, including fixtureClientIPv4, never loopback aliases.
+//! Native namespace UDP I/O for the shared workload.
+//! Endpoint receipts use the actual getsockname and recv_from tuples.
 
 use serde_json::{Value, json};
 use std::{

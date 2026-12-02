@@ -2,6 +2,7 @@ import unittest
 from copy import deepcopy
 
 from container_benchmark.mac_full_plan import (
+    PACKET_PATH,
     WORKLOAD_VERSION,
     build_plan,
     validate_manifest,
@@ -38,6 +39,7 @@ class MacFullPlanTests(unittest.TestCase):
         identifiers = [row["windowID"] for row in plan["windows"]]
         self.assertEqual(len(set(identifiers)), 358)
         self.assertEqual(identifiers[:2], ["direct::js", "direct::mixed"])
+        self.assertEqual({row["packetPath"] for row in plan["windows"]}, {PACKET_PATH})
 
     def test_modified_quota_or_processing_cannot_keep_workload_version(self):
         manifest = build_plan([catalogue()["direct"]])["windows"][0]
@@ -55,3 +57,9 @@ class MacFullPlanTests(unittest.TestCase):
         changed["processing"]["js"] = False
         with self.assertRaises(ValueError):
             validate_manifest(changed)
+        for historical in (
+            {"workloadVersion": "mac-compound-http-https-udp-1000-mitm-js-native-v2"},
+            {"packetPath": "darwin-socketpair-simulated-tun"},
+        ):
+            with self.subTest(historical=historical), self.assertRaises(ValueError):
+                validate_manifest(manifest | historical)

@@ -16,19 +16,18 @@ from .mac_full_plan import (
     BUILD_IDENTITY_FIELDS,
     HTTP_FAMILIES,
     MEMORY_LIMIT_BYTES,
+    PACKET_PATH,
     UDP_PAYLOAD_BYTES,
     WORKLOAD_VERSION,
     digest,
     is_sha256,
     planned_udp_packets,
     scope_digest,
-    uses_actual_sends,
-    uses_current_acceptance,
     valid_comparison_context,
     validate_manifest,
 )
+from .mac_memory import MEMORY_COVERAGE, PROCESS_SCOPE
 
-REFERENCE_TYPE = "darwin-socketpair-protocol-path-v1"
 LINUX_REFERENCE_TYPE = "linux-real-tun-protocol-path-v1"
 RAW_DELIVERY_POLICY = "mihomo-raw-delivery-v1"
 ACTUAL_IO_QUALIFICATION = "mihomo-actual-io-v1"
@@ -36,20 +35,11 @@ RELATIVE_REFERENCE_TOLERANCE = 0.40
 REFERENCE_PLATFORM_FIELDS = (
     "hostIdentity",
     "architecture",
-    "socketpairFormat",
+    "tunKind",
     "queueIdentity",
     "environmentIdentity",
 )
 SUCCESS_STATUSES = ("PASS_DEFAULT", "PASS_STRICT", "PASS_RELATIVE")
-MEMORY_COVERAGE = (
-    "initialization",
-    "active",
-    "drain",
-    "core-stop",
-    "core-destroy",
-    "observer-join",
-    "final-kernel-read",
-)
 
 
 def _count(value):
@@ -108,7 +98,6 @@ def _cells(rows, expected):
 
 
 def _http(manifest, evidence):
-    current = uses_current_acceptance(manifest)
     expected = [
         (family, direction, branch)
         for family in HTTP_FAMILIES
@@ -155,10 +144,11 @@ def _http(manifest, evidence):
             True if row.get("available") is True else None
         )
         integrity[prefix + ":counters"] = valid_counts if row else None
-        receipt = (
-            "originClientSequenceReceiptsMatch" if current else "completeByDeadline"
-        )
-        for field in ("payloadValid", "sourceValid", receipt):
+        for field in (
+            "payloadValid",
+            "sourceValid",
+            "originClientSequenceReceiptsMatch",
+        ):
             integrity[prefix + ":" + field] = _flag(row, field)
         integrity[prefix + ":completeSentPrefix"] = (
             counts[0] == counts[1] if valid_counts else None
@@ -166,10 +156,6 @@ def _http(manifest, evidence):
         fields = ("jsSucceeded", "finalDigestVerified", "originalURLSelectionVerified")
         mixed = manifest["processingMode"] == "mixed"
         fields += ("nativeBeforeJS",) if mixed else ("nativeRulesInactive",)
-        if not current:
-            fields += ("rewriteVerified", "finalLengthPreserved")
-            if mixed:
-                fields += ("nativeSucceeded", "jsObservedNativeResult")
         row_processing = {field: _flag(row, field) for field in fields}
         row_processing["actualVerifiedFinalBytes"] = (
             counts[3] > 0 if valid_counts else None
@@ -277,19 +263,10 @@ def _udp(manifest, evidence):
 
 def _input(manifest, evidence):
     row = evidence.get("input", {})
-    actual = uses_actual_sends(manifest)
-    current = uses_current_acceptance(manifest)
     planned = manifest["workload"]["pacing"]["httpPlannedAttempts"]
-    booleans = ("clockMappingValid", "ownerReceiptsValid")
-    if actual:
-        booleans += ("pacingWindowValid",)
-        if current:
-            if manifest["workload"]["udpApplicable"]:
-                booleans += ("udpSenderReceiptsValid",)
-        else:
-            booleans += ("sentWithinActiveWindow",)
-    else:
-        booleans += ("quotasValid",)
+    booleans = ("clockMappingValid", "ownerReceiptsValid", "pacingWindowValid")
+    if manifest["workload"]["udpApplicable"]:
+        booleans += ("udpSenderReceiptsValid",)
     result = _observed(
         row,
         booleans,
@@ -304,63 +281,27 @@ def _input(manifest, evidence):
             "dnsUniqueQueries": 60000,
             "pacingSubdivisions": 16,
         },
-        counters={"plannedHttpAttempts": planned}
-        if actual
-        else {
-            "plannedHttpAttempts": planned,
-            "attemptedHttpSlots": planned,
-            **dict.fromkeys(
-                (
-                    "lateSlots",
-                    "boundarySlots",
-                    "cancelledSlots",
-                    "terminalSlots",
-                    "channelErrors",
-                    "earlySends",
-                    "activeBoundaryViolations",
-                    "unattemptedReleasedSlots",
-                ),
-                0,
-            ),
-        },
+        counters={"plannedHttpAttempts": planned},
     )
     counts = [
         row.get(key)
         for key in ("attemptedHttpSlots", "admittedHttpSlots", "busyHttpSlots")
     ]
     result["checks"]["admissionConserved"] = (
-        (
-            counts[1] + counts[2] <= counts[0] <= planned
-            if actual
-            else counts[0] == counts[1] + counts[2]
-        )
+        counts[1] + counts[2] <= counts[0] <= planned
         if all(_count(value) for value in counts)
         else None
     )
-    if not actual and manifest["workload"]["udpApplicable"]:
-        result["checks"]["udpSupplyValid"] = _flag(row, "udpSupplyValid")
     return _axis(result["checks"])
 
 
-def _dns(manifest, evidence):
+def _dns(evidence):
     row = evidence.get("dns", {})
     if not isinstance(row, dict):
         row = {}
-    route = ("directRouteVerified", "fixedDeadlineObserved")
-    if not uses_actual_sends(manifest):
-        return _observed(
-            row,
-            route,
-            counters={
-                "planned": 60000,
-                "unique": 60000,
-                "completed": 60000,
-                "errors": 0,
-            },
-        )
     result = _observed(
         row,
-        (*route, "actualSentAccounting"),
+        ("directRouteVerified", "fixedDeadlineObserved", "actualSentAccounting"),
         counters={"planned": 60000, "errors": 0},
     )
     sent, completed = row.get("unique"), row.get("completed")
@@ -386,26 +327,12 @@ def _ports(manifest, evidence):
         if valid
         else None,
     }
-    current = uses_current_acceptance(manifest)
-    if not current:
-        checks["preflightBeforeResources"] = _flag(row, "preflightBeforeResources")
     hopping = row.get("hopping")
     checks["explicitHoppingStatus"] = (
         type(hopping) is bool if hopping is not None else None
     )
     if hopping is True:
         checks["atLeastTwoCandidates"] = len(candidates) >= 2 if valid else None
-        if not current:
-            actual = row.get("actualTrafficPorts")
-            actual_valid = isinstance(actual, list) and all(
-                type(port) is int for port in actual
-            )
-            checks["actualHopTraffic"] = (
-                len(set(actual)) >= 2 and set(actual) <= set(candidates)
-                if actual_valid and valid
-                else None
-            )
-            checks["selectionFrozen"] = _flag(row, "selectionFrozen")
         checks["businessAcrossHops"] = _flag(row, "businessAcrossHops")
     return _axis(checks)
 
@@ -414,7 +341,7 @@ def _memory(evidence, *, input_qualified):
     row = evidence.get("memory", {})
     peak = row.get("peakBytes")
     checks = {
-        "available": True if row.get("available") is True else None,
+        "available": _flag(row, "available"),
         "metric": row.get("metric") in ("phys_footprint", "physical_footprint")
         if "metric" in row
         else None,
@@ -424,13 +351,15 @@ def _memory(evidence, *, input_qualified):
         "machKernelSource": row.get("source") == "mach-kernel"
         if "source" in row
         else None,
-        "coreWorkerOnly": _flag(row, "coreWorkerOnly"),
-        "workerPIDMatches": (
-            type(row.get("workerPID")) is int
-            and row["workerPID"] > 0
-            and row["workerPID"] == evidence.get("identity", {}).get("workerPID")
+        "networkExtensionScope": row.get("scope") == PROCESS_SCOPE
+        if "scope" in row
+        else None,
+        "extensionPIDMatches": (
+            type(row.get("extensionPID")) is int
+            and row["extensionPID"] > 0
+            and row["extensionPID"] == evidence.get("identity", {}).get("extensionPID")
         )
-        if "workerPID" in row
+        if "extensionPID" in row
         else None,
         "coverage": set(MEMORY_COVERAGE) <= set(row.get("coverage", []))
         if isinstance(row.get("coverage"), list)
@@ -445,7 +374,7 @@ def _memory(evidence, *, input_qualified):
         headroomBytes=MEMORY_LIMIT_BYTES - peak if _count(peak) else None,
         observationStatus=observation["status"],
         qualified=input_qualified,
-        uncoveredTail="reply-serialization-and-process-exit",
+        uncoveredTail="after-final-kernel-read",
         rssReferenceBytes=row.get("rssReferenceBytes"),
     )
     if input_qualified is not True and observation["status"] == "PASS":
@@ -463,13 +392,10 @@ def assess_protocol_reference(manifest: dict, reference: dict | None) -> dict:
     row = reference or {}
     context = manifest.get("comparisonContext")
     reference_type = row.get("referenceType")
-    linux = reference_type == LINUX_REFERENCE_TYPE
-    raw_delivery = row.get("metricPolicy") == RAW_DELIVERY_POLICY
-    qualification = row.get("referenceQualificationPolicy")
-    actual_io_only = raw_delivery and qualification == ACTUAL_IO_QUALIFICATION
     reference_context = row.get("comparisonContext")
     differences = row.get("platformDifferences", {})
-    if linux and isinstance(context, dict) and isinstance(reference_context, dict):
+    shared_context_matches = sides_disclosed = False
+    if isinstance(context, dict) and isinstance(reference_context, dict):
         shared_context_matches = {
             key: value
             for key, value in context.items()
@@ -487,70 +413,56 @@ def assess_protocol_reference(manifest: dict, reference: dict | None) -> dict:
             and reference_context.get(field) != ""
             for field in REFERENCE_PLATFORM_FIELDS
         )
-    else:
-        shared_context_matches = reference_context == context
-        sides_disclosed = not linux
     allowed = row.get("allowedDifferences")
     raw_bytes = row.get("rawActiveBytes")
     observations = row.get("observations", {})
-    permitted_differences = {"http-processing", "trust-anchors"}
-    required_differences = {"http-processing"}
-    if linux:
-        platform_differences = {
-            "client-platform",
-            "client-tun-stack",
-            "client-scheduler",
-        }
-        permitted_differences |= platform_differences
-        required_differences |= platform_differences
+    required_differences = {
+        "http-processing",
+        "client-platform",
+        "client-tun-stack",
+        "client-scheduler",
+    }
     checks = {
-        "referenceType": reference_type in (REFERENCE_TYPE, LINUX_REFERENCE_TYPE),
+        "referenceType": reference_type == LINUX_REFERENCE_TYPE,
+        "metricPolicy": row.get("metricPolicy") == RAW_DELIVERY_POLICY,
+        "referenceQualificationPolicy": row.get("referenceQualificationPolicy")
+        == ACTUAL_IO_QUALIFICATION,
         "profileAndMode": row.get("windowID") == manifest["windowID"],
         "workloadVersion": row.get("workloadVersion") == WORKLOAD_VERSION,
         "contextComplete": valid_comparison_context(context),
         "contextMatches": shared_context_matches,
         "platformDifferencesDisclosed": sides_disclosed,
+        "linuxTunKind": isinstance(reference_context, dict)
+        and reference_context.get("tunKind") == "linux-real-tun",
         "processingDifferencesExplicit": (
             isinstance(allowed, list)
             and all(isinstance(value, str) for value in allowed)
-            and required_differences <= set(allowed) <= permitted_differences
+            and required_differences
+            <= set(allowed)
+            <= required_differences | {"trust-anchors"}
         ),
-        "officialPlatformClient": row.get("clientPlatform")
-        == ("Linux" if linux else "Darwin")
+        "officialPlatformClient": row.get("clientPlatform") == "Linux"
         and row.get("officialBinary") is True,
-        "rawCapacityObserved" if raw_delivery else "positiveCapacity": _count(raw_bytes)
-        and (raw_delivery or raw_bytes > 0),
     }
-    if "metricPolicy" in row:
-        checks["metricPolicy"] = raw_delivery and linux
-    if "referenceQualificationPolicy" in row:
-        checks["referenceQualificationPolicy"] = actual_io_only and linux
-    if raw_delivery:
-        actual_sent, actual_received = (
-            row.get("actualSentBytes"),
-            row.get("actualReceivedBytes"),
-        )
-        ratio = row.get("deliveryRatio")
-        byte_counts_valid = (
-            _count(actual_sent) and actual_sent > 0 and _count(actual_received)
-        )
-        try:
-            ratio_valid = (
-                byte_counts_valid
-                and type(ratio) in (int, float)
-                and math.isfinite(ratio)
-                and ratio == actual_received / actual_sent
-                and _count(raw_bytes)
-                and math.isfinite(raw_bytes * 8 / 60_000_000)
-            )
-        except OverflowError:
-            ratio_valid = False
+    actual_sent, actual_received = (
+        row.get("actualSentBytes"),
+        row.get("actualReceivedBytes"),
+    )
+    ratio = row.get("deliveryRatio")
+    try:
         checks["actualByteDelivery"] = (
-            byte_counts_valid
-            and ratio_valid
+            _count(actual_sent)
+            and actual_sent > 0
+            and _count(actual_received)
+            and type(ratio) in (int, float)
+            and math.isfinite(ratio)
+            and ratio == actual_received / actual_sent
             and _count(raw_bytes)
             and raw_bytes <= actual_received
+            and math.isfinite(raw_bytes * 8 / 60_000_000)
         )
+    except OverflowError:
+        checks["actualByteDelivery"] = False
     for field in (
         "fullWindow",
         "actualIO",
@@ -559,32 +471,20 @@ def assess_protocol_reference(manifest: dict, reference: dict | None) -> dict:
         "fixedDeadlineObserved",
     ):
         checks[field] = observations.get(field) is True
-    if not actual_io_only:
-        checks["dnsValid"] = observations.get("dnsValid") is True
     checks["packetPathVerified"] = (
         observations.get("realTUN") is True
         and observations.get("tunTrafficVerified") is True
-        if linux
-        else observations.get("frameCompatible") is True
     )
     checks["activeSeconds"] = row.get("activeSeconds") == ACTIVE_SECONDS
     udp = manifest["workload"]["udpApplicable"]
     sent = row.get("udpSentPackets")
-    received = row.get(
-        "udpReceivedPackets" if raw_delivery else "udpUniqueValidReceivedPackets"
-    )
-    counts_valid = (
-        _count(sent)
-        and _count(received)
-        and (sent > 0 if raw_delivery else 0 < received <= sent)
-    )
+    received = row.get("udpReceivedPackets")
+    counts_valid = _count(sent) and sent > 0 and _count(received)
     if udp:
-        checks["actualUDPIO" if raw_delivery else "positiveValidUDPIO"] = counts_valid
+        checks["actualUDPIO"] = counts_valid
     usable = all(value is True for value in checks.values())
     mbps = raw_bytes * 8 / 60_000_000 if usable else None
-    lost = sent - received if counts_valid else None
-    if raw_delivery and lost is not None:
-        lost = max(0, lost)
+    lost = max(0, sent - received) if counts_valid else None
     loss = lost / sent if usable and udp else None
     relative_loss = None
     if usable and udp:
@@ -595,9 +495,7 @@ def assess_protocol_reference(manifest: dict, reference: dict | None) -> dict:
         )
     result = {
         "schemaVersion": 1,
-        "referenceType": reference_type
-        if reference_type in (REFERENCE_TYPE, LINUX_REFERENCE_TYPE)
-        else REFERENCE_TYPE,
+        "referenceType": reference_type,
         "status": "MATCHED_MEASURABLE" if usable else "REF_UNAVAILABLE",
         "usable": usable,
         "windowID": manifest["windowID"],
@@ -615,24 +513,23 @@ def assess_protocol_reference(manifest: dict, reference: dict | None) -> dict:
         "compatibilityErrors": deepcopy(row.get("compatibilityErrors", [])),
         "memoryObservation": deepcopy(row.get("memoryObservation")),
         "memoryPolicy": "informational-reference-only",
-        "platformDifferences": deepcopy(differences) if linux else {},
+        "platformDifferences": deepcopy(differences),
     }
-    if "metricPolicy" in row:
-        result["metricPolicy"] = deepcopy(row["metricPolicy"])
-    if "referenceQualificationPolicy" in row:
-        result["referenceQualificationPolicy"] = deepcopy(qualification)
-    if raw_delivery:
-        result.update(
-            actualSentBytes=deepcopy(actual_sent),
-            actualReceivedBytes=deepcopy(actual_received),
-            deliveryRatio=deepcopy(ratio),
-            rawActiveBytes=deepcopy(raw_bytes),
-            udpSentPackets=deepcopy(sent),
-            udpReceivedPackets=deepcopy(received),
-        )
-    if actual_io_only:
-        for field in ("udpPlannedPackets", "udpUnsentPackets", "dnsSupply"):
-            result[field] = deepcopy(row.get(field))
+    for field in (
+        "metricPolicy",
+        "referenceQualificationPolicy",
+        "actualSentBytes",
+        "actualReceivedBytes",
+        "deliveryRatio",
+        "rawActiveBytes",
+        "udpSentPackets",
+        "udpReceivedPackets",
+        "udpPlannedPackets",
+        "udpUnsentPackets",
+        "dnsSupply",
+    ):
+        if field in row:
+            result[field] = deepcopy(row[field])
     return result
 
 
@@ -732,16 +629,14 @@ def assess_window(
     validate_manifest(manifest)
     if not isinstance(evidence, dict):
         raise ValueError("window evidence must be an object")
-    current = uses_current_acceptance(manifest)
     http_integrity, processing, http_metrics = _http(manifest, evidence)
     udp_integrity, udp_metrics = _udp(manifest, evidence)
     metrics = http_metrics | udp_metrics
-    if uses_actual_sends(manifest):
-        planned = planned_udp_packets(manifest["workload"])
-        sent = metrics["udpSentPackets"]
-        metrics["udpPlannedPackets"] = planned
-        metrics["udpUnsentPackets"] = max(0, planned - sent) if _count(sent) else None
-        metrics["dnsUnsentQueries"] = evidence.get("dns", {}).get("unsent")
+    planned = planned_udp_packets(manifest["workload"])
+    sent = metrics["udpSentPackets"]
+    metrics["udpPlannedPackets"] = planned
+    metrics["udpUnsentPackets"] = max(0, planned - sent) if _count(sent) else None
+    metrics["dnsUnsentQueries"] = evidence.get("dns", {}).get("unsent")
     metrics["available"] = http_metrics["available"] and udp_metrics["available"]
     metrics["effectiveGoodputMbps"] = (
         (metrics["verifiedFinalHTTPActiveBytes"] + metrics["uniqueValidUDPActiveBytes"])
@@ -772,33 +667,18 @@ def assess_window(
             tls, "visionCarriedUpstreamBusinessTLS13"
         )
         gates["tls"] = _axis(gates["tls"]["checks"])
-    gates["dns"] = _dns(manifest, evidence)
+    gates["dns"] = _dns(evidence)
     gates["originAccounting"] = _observed(
         evidence.get("originAccounting"),
-        (
-            "sealed",
-            "receiptsValid",
-            "countersConserved",
-        )
-        + (() if current else ("clockMappingValid", "independentlyObserved")),
+        ("sealed", "receiptsValid", "countersConserved"),
     )
     gates["cnRouting"] = _observed(
         evidence.get("cnRouting"),
-        (
-            "fullNonLite",
-            "actualRouting",
-            "frozenSnapshot",
-        )
-        + (() if current else ("bothBranchWitnesses",)),
+        ("fullNonLite", "actualRouting", "frozenSnapshot"),
     )
     gates["peerHealth"] = _observed(
         evidence.get("peerHealth"),
-        (
-            "healthy",
-            "ownedTarget",
-            "identityVerified",
-        )
-        + (() if current else ("ready",)),
+        ("healthy", "ownedTarget", "identityVerified"),
     )
     gates["ports"] = _ports(manifest, evidence)
     identity = evidence.get("identity", {})
@@ -813,9 +693,10 @@ def assess_window(
         "platform": identity.get("platform") == "Darwin"
         if "platform" in identity
         else None,
-        "packetPath": identity.get("packetPath") == manifest["packetPath"]
+        "packetPath": identity.get("packetPath") == PACKET_PATH
         if "packetPath" in identity
         else None,
+        "nativeTunVerified": _flag(identity, "nativeTunVerified"),
         "windowID": identity.get("windowID") == manifest["windowID"]
         if "windowID" in identity
         else None,
@@ -826,7 +707,7 @@ def assess_window(
         == manifest["comparisonContext"]
         if "comparisonContext" in identity
         else None,
-        "freshWorker": _flag(identity, "freshWorker"),
+        "freshExtension": _flag(identity, "freshExtension"),
         "productionBuild": production_build,
     }
     for field in BUILD_IDENTITY_FIELDS:
@@ -844,8 +725,7 @@ def assess_window(
             "allOwnersJoined",
             "noForcedKill",
             "noAbnormalExit",
-        )
-        + (() if current else ("observerJoined",)),
+        ),
     )
     gates["cleanup"] = _observed(
         evidence.get("cleanup"),
@@ -853,8 +733,7 @@ def assess_window(
             "conclusionPersisted",
             "exactResourcesClosed",
             "privateMaterialsRemoved",
-        )
-        + (() if current else ("unrelatedResourcesPreserved",)),
+        ),
     )
     default = _performance(metrics, manifest, 800, 0.01)
     ref = assess_protocol_reference(manifest, reference)
@@ -911,5 +790,5 @@ def assess_window(
         "performance": {"default": default, "strict": strict, "relative": relative},
         "reference": ref,
         "stage": deepcopy(stage),
-        "scope": "Mac socketpair simulation only",
+        "scope": manifest["acceptanceScope"],
     }

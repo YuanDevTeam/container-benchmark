@@ -1,6 +1,6 @@
 //! One bounded business pacing owner, separate from the DNS runtime.
 use crate::{
-    critical_timer::{Backend, BlockingTimer, ThreadScheduleOwner, TimerRole, TimerScheduling},
+    critical_timer::{Backend, BlockingTimer, qos_scheduling_receipt},
     generator_policy_observation::{FreshOwnedThreadRole, ThreadPolicy, owned_thread_start},
 };
 use serde_json::{Value, json};
@@ -690,7 +690,6 @@ impl Pacer {
         udp: bool,
         start: Instant,
         backend: Backend,
-        scheduling: TimerScheduling,
         policy: ThreadPolicy,
     ) -> io::Result<Parts> {
         for family in ["http-plain", "https-h1", "https-h2"] {
@@ -747,9 +746,7 @@ impl Pacer {
                 },
                 Backend::Ordinary => None,
             };
-            let owner = ThreadScheduleOwner::new(scheduling, TimerRole::Business { period_ns: PERIOD_NS });
             let mut errors = Vec::<String>::new();
-            if !owner.healthy() { errors.push("business thread scheduling unavailable".into()); }
             if Instant::now() >= start { errors.push("business owner started after active boundary".into()); }
             let readiness = if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) };
             if ready_sender.send(readiness).is_err() {
@@ -811,7 +808,6 @@ impl Pacer {
             let udp_slot = cursor.udp_slot;
             let udp_total = cursor.udp_total;
             let interrupted = thread_stop.load(Ordering::Acquire);
-            let schedule = owner.finish();
             let timer = timer.map(BlockingTimer::finish).unwrap_or_else(|| json!({
                 "backend":"ordinary","nativeTimerCreated":false,"healthy":true}));
             drop(senders);
@@ -819,7 +815,7 @@ impl Pacer {
             let healthy = errors.is_empty() && teardown_phase.healthy && http_attempted == http_attempts(udp)
                 && udp_slot == udp_total && late.iter().sum::<u64>() == 0
                 && terminal.iter().sum::<u64>() == 0 && channel_errors == 0 && boundary_errors == 0
-                && schedule["healthy"] == true && timer["healthy"] == true;
+                && timer["healthy"] == true;
             json!({"joined":true,"healthy":healthy,"errors":errors,"plannedHttpAttempts":http_attempts(udp),
                 "attemptedHttpSlots":http_attempted,"plannedUpUDPPackets":udp_total,
                 "cancelledHttpSlots":if interrupted {http_attempts(udp).saturating_sub(http_slot)}else{0},
@@ -841,7 +837,7 @@ impl Pacer {
                 "slotQueueContents":"Slot sequence and scheduled_ns integers only; no payload buffers",
                 "publicationObservationBasis":"pacer-local elapsed since active start; observations bracket successful try_send; not exact enqueue or network delivery",
                 "producerTeardownPhase":teardown_phase.value(),
-                "threadScheduling":schedule,"pacingTimer":timer,"flows":flows.iter().map(|row|json!({
+                "threadScheduling":qos_scheduling_receipt("business"),"pacingTimer":timer,"flows":flows.iter().map(|row|json!({
                     "flow":row.flow,"attempted":attempted[row.flow],"released":released[row.flow],
                     "busy":busy[row.flow],"late":late[row.flow],"terminal":terminal[row.flow],
                     "slotQueueCapacity":slot_queue_capacity(row),"queueFull":queue_full[row.flow],

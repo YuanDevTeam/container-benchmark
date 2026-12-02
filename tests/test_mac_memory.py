@@ -1,13 +1,12 @@
 """Footprint acceptance must not depend on RSS or diagnostic samples."""
 
-import copy
 import unittest
 
 from container_benchmark import mac_memory
 from container_benchmark.memory_policy import MEMORY_LIMIT_BYTES
 
 
-def worker_memory(peak=MEMORY_LIMIT_BYTES, pid=4242):
+def footprint_receipt(peak=MEMORY_LIMIT_BYTES, pid=4242):
     return {
         "schemaVersion": 1,
         "metric": "physical_footprint",
@@ -22,59 +21,61 @@ def worker_memory(peak=MEMORY_LIMIT_BYTES, pid=4242):
         "returnedWords": 84,
         "finalObservation": True,
         "observationPoint": mac_memory.FINAL_OBSERVATION_POINT,
-        "fullExecToReapObserved": False,
+        "scope": mac_memory.PROCESS_SCOPE,
+        "coverage": list(mac_memory.MEMORY_COVERAGE),
     }
 
 
-def core_memory(peak=MEMORY_LIMIT_BYTES, rss=80 * 1024**2):
-    memory = worker_memory(peak)
+def extension_memory(peak=MEMORY_LIMIT_BYTES, rss=80 * 1024**2):
     return {
         "pid": 4242,
-        "memory": memory,
-        "shutdown": {"processMemory": copy.deepcopy(memory)},
+        "memory": footprint_receipt(peak),
         "usage": {"maxRSSBytes": rss},
     }
 
 
 class MacMemoryTests(unittest.TestCase):
     def test_footprint_boundary_is_inclusive_and_rss_is_only_diagnostic(self):
-        passed = mac_memory.evaluate(core_memory(), qualified=True)
+        passed = mac_memory.evaluate(extension_memory(), qualified=True)
         self.assertEqual(passed["status"], "PASS")
         self.assertEqual(passed["peakBytes"], MEMORY_LIMIT_BYTES)
         self.assertEqual(passed["resident"]["peakBytes"], 80 * 1024**2)
         failed = mac_memory.evaluate(
-            core_memory(MEMORY_LIMIT_BYTES + 1, rss=1024), qualified=True
+            extension_memory(MEMORY_LIMIT_BYTES + 1, rss=1024), qualified=True
         )
         self.assertEqual(failed["status"], "FAIL")
         self.assertTrue(failed["qualified"])
 
     def test_missing_footprint_cannot_use_rss_or_phase_peak(self):
         for replacement in ({}, {"metric": "rss", "lifetimePeakBytes": 1024}):
-            core = core_memory()
-            core["memory"] = replacement
-            core["shutdown"]["memoryObserver"] = {
+            extension = extension_memory()
+            extension["memory"] = replacement
+            extension["memoryObserver"] = {
                 "snapshots": [{"taskVM": {"physicalFootprintPeakBytes": 1024}}]
             }
-            result = mac_memory.evaluate(core, qualified=True)
+            result = mac_memory.evaluate(extension, qualified=True)
             self.assertEqual(result["observedStatus"], "UNKNOWN")
             self.assertEqual(result["status"], "NOT_QUALIFIED")
             self.assertIsNone(result["peakBytes"])
 
-    def test_reaped_pid_and_original_shutdown_copy_must_match(self):
+    def test_extension_pid_scope_and_final_observation_must_match(self):
         for mutate in (
-            lambda core: core.update(pid=4243),
-            lambda core: core.pop("pid"),
-            lambda core: core["shutdown"].clear(),
-            lambda core: core["shutdown"]["processMemory"].update(currentBytes=1),
+            lambda owner: owner.update(pid=4243),
+            lambda owner: owner.pop("pid"),
+            lambda owner: owner["memory"].pop("scope"),
+            lambda owner: owner["memory"].update(coverage=["active"]),
+            lambda owner: owner["memory"].update(finalObservation=False),
         ):
-            core = core_memory()
-            mutate(core)
-            self.assertFalse(mac_memory.evaluate(core, qualified=True)["qualified"])
+            extension = extension_memory()
+            mutate(extension)
+            self.assertFalse(
+                mac_memory.evaluate(extension, qualified=True)["qualified"]
+            )
 
     def test_diagnostic_or_incomplete_load_keeps_observation_without_qualification(
         self,
     ):
-        result = mac_memory.evaluate(core_memory(), qualified=False)
+        result = mac_memory.evaluate(extension_memory(), qualified=False)
         self.assertEqual(result["observedStatus"], "PASS")
         self.assertEqual(result["status"], "NOT_QUALIFIED")
         self.assertEqual(result["peakBytes"], MEMORY_LIMIT_BYTES)

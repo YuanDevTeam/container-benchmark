@@ -1,6 +1,7 @@
-//! Bounded DNS workload over the exact owned socketpair packet path.
-use crate::critical_timer::{AsyncTimer, Backend, ThreadScheduleOwner, TimerRole, TimerScheduling};
-use crate::socketpair::{UdpIo, UdpSender};
+//! Bounded DNS workload through the host-provided native UDP path.
+use crate::critical_timer::{AsyncTimer, Backend, qos_scheduling_receipt};
+use crate::full_client::{WORKLOAD_VERSION, fixture_client_ipv4};
+use crate::udp_io::{UdpIo, UdpSender};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, future::Future, net::Ipv4Addr, time::Duration};
@@ -314,85 +315,15 @@ async fn wait_for_slot(slot: Instant, active_end: Instant) {
     }
 }
 
-// Ordinary dispatch retains the existing slot future, including its closing
-// precision interval. Only the explicit critical backend owns a native timer.
-#[derive(Default)]
-struct Precision {
-    enabled: bool,
-    requested_waits: u64,
-    native_wait_completed: u64,
-    original_slot_completed: u64,
-    cooperative_yields: u64,
-}
-impl Precision {
-    fn new(backend: Backend, runtime: DnsRuntime, scheduling: TimerScheduling) -> Self {
-        Self {
-            enabled: backend == Backend::DarwinCritical
-                && runtime == DnsRuntime::Dedicated
-                && scheduling == TimerScheduling::Qos,
-            ..Self::default()
-        }
-    }
-    fn native_deadline(&self, slot: Instant) -> std::io::Result<Instant> {
-        if self.enabled {
-            slot.checked_sub(CLOSING_SLOT_PRECISION)
-                .ok_or_else(|| std::io::Error::other("DNS coarse deadline underflow"))
-        } else {
-            Ok(slot)
-        }
-    }
-    fn value(self) -> Value {
-        json!({"schemaVersion":1,"kind":if self.enabled {"cooperative-original-slot"}else{"none"},
-            "intervalMicros":if self.enabled {1000}else{0},
-            "requestedWaits":self.requested_waits,"nativeWaitCompleted":self.native_wait_completed,
-            "originalSlotCompleted":self.original_slot_completed,"cooperativeYields":self.cooperative_yields})
-    }
-}
-
-// The borrowing future may be cancelled/rebuilt by the original outer select.
-// Counters live in the timer owner, retaining a prefix rather than inventing
-// completion for a cancelled native wait or a partially yielded interval.
-async fn complete_original_slot(
-    slot: Instant,
-    native_wait: impl Future<Output = std::io::Result<()>>,
-    precision: &mut Precision,
-) -> std::io::Result<()> {
-    precision.requested_waits = precision.requested_waits.saturating_add(1);
-    native_wait.await?;
-    precision.native_wait_completed = precision.native_wait_completed.saturating_add(1);
-    if precision.enabled {
-        while Instant::now() < slot {
-            precision.cooperative_yields = precision.cooperative_yields.saturating_add(1);
-            tokio::task::yield_now().await;
-        }
-    } else if Instant::now() < slot {
-        // The unchanged native API already rejects early completion. Keep
-        // this helper honest as well; no shared-mode cooperative fallback.
-        return Err(std::io::Error::other("DNS native wait completed early"));
-    }
-    precision.original_slot_completed = precision.original_slot_completed.saturating_add(1);
-    Ok(())
-}
-
 enum DnsPacingTimer {
     Ordinary,
-    DarwinCritical {
-        timer: AsyncTimer,
-        precision: Precision,
-    },
+    DarwinCritical(AsyncTimer),
 }
 impl DnsPacingTimer {
-    fn new(
-        backend: Backend,
-        runtime: DnsRuntime,
-        scheduling: TimerScheduling,
-    ) -> std::io::Result<Self> {
+    fn new(backend: Backend) -> std::io::Result<Self> {
         match backend {
             Backend::Ordinary => Ok(Self::Ordinary),
-            Backend::DarwinCritical => AsyncTimer::new().map(|timer| Self::DarwinCritical {
-                timer,
-                precision: Precision::new(backend, runtime, scheduling),
-            }),
+            Backend::DarwinCritical => AsyncTimer::new().map(Self::DarwinCritical),
         }
     }
     async fn wait_for_slot(&mut self, slot: Instant, active_end: Instant) -> std::io::Result<()> {
@@ -401,21 +332,17 @@ impl DnsPacingTimer {
                 wait_for_slot(slot, active_end).await;
                 Ok(())
             }
-            Self::DarwinCritical { timer, precision } => {
-                let coarse = precision.native_deadline(slot)?;
-                complete_original_slot(slot, timer.wait_until(coarse), precision).await
-            }
+            Self::DarwinCritical(timer) => timer.wait_until(slot).await,
         }
     }
     fn finish(self) -> Value {
         match self {
             Self::Ordinary => json!({"backend":Backend::Ordinary.name(),"nativeTimerCreated":false,
                 "healthy":true,"closed":null}),
-            Self::DarwinCritical { timer, precision } => {
+            Self::DarwinCritical(timer) => {
                 let mut receipt = timer.finish();
                 receipt["backend"] = json!(Backend::DarwinCritical.name());
                 receipt["nativeTimerCreated"] = json!(true);
-                receipt["precision"] = precision.value();
                 receipt
             }
         }
@@ -484,24 +411,9 @@ fn name(packet: &[u8], start: usize) -> Option<(String, usize)> {
     None
 }
 fn expected_address(manifest: &Value) -> Option<Ipv4Addr> {
-    // Full-workload DNS answers have a separate synthetic address. Reusing a
-    // business origin here would overwrite its observed CN domain hint with
-    // each unique pressure name. No application traffic targets this address.
-    if manifest["simulationProfile"] == "mac-compound-http-https-udp-1000-mitm-js-native-v2" {
-        return (manifest["compound"]["dnsExpectedIPv4"] == "192.0.2.254")
-            .then_some(Ipv4Addr::new(192, 0, 2, 254));
-    }
-    let address: Ipv4Addr = manifest
-        .get("originIPv4")
-        .and_then(Value::as_str)
-        .unwrap_or("127.0.0.1")
-        .parse()
-        .ok()?;
-    if manifest["serverBackend"] == "container" {
-        address.is_private().then_some(address)
-    } else {
-        (address == Ipv4Addr::LOCALHOST).then_some(address)
-    }
+    (manifest["workloadVersion"] == WORKLOAD_VERSION
+        && manifest["compound"]["dnsExpectedIPv4"] == "192.0.2.254")
+        .then_some(Ipv4Addr::new(192, 0, 2, 254))
 }
 
 fn response(packet: &[u8], nonce: &str, expected: Option<Ipv4Addr>) -> Option<(usize, u16)> {
@@ -594,14 +506,9 @@ impl ReplyRCodes {
 }
 
 fn client_endpoint(manifest: &Value) -> Option<std::net::SocketAddr> {
-    let configured = manifest["fixtureClientIPv4"]
-        .as_str()
-        .unwrap_or("127.0.0.1");
-    let allowed = configured == "127.0.0.1"
-        || (configured == "198.18.0.2" && manifest["referenceClient"] == "mihomo");
-    allowed
-        .then(|| format!("{configured}:53000").parse().ok())
-        .flatten()
+    fixture_client_ipv4(manifest)
+        .ok()
+        .map(|client| std::net::SocketAddr::from((client, 53000)))
 }
 
 pub async fn prepare(manifest: &Value, io: &mut UdpIo, stop: &CancellationToken) -> bool {
@@ -687,24 +594,11 @@ pub async fn run(
         }
     };
     let native_timer = backend == Backend::DarwinCritical;
-    let runtime = match DnsRuntime::from_manifest(manifest) {
-        Ok(runtime) => runtime,
-        Err(_) => {
-            return json!({"joined":true,"timerJoined":false,"error":"pacing-timer-invalid-runtime"});
-        }
-    };
-    let scheduling = match crate::timer_scheduling_for_manifest(manifest, backend, runtime) {
-        Ok(scheduling) => scheduling,
-        Err(_) => {
-            return json!({"joined":true,"timerJoined":false,
-                "error":"pacing-timer-invalid-thread-scheduling"});
-        }
-    };
     let dns_sender = match pressure_dns_sender(&io, client) {
         Ok(sender) => sender,
         Err(_) => return failed_owner("dns-transmit-owner-failed"),
     };
-    let mut pacing_timer = match DnsPacingTimer::new(backend, runtime, scheduling) {
+    let mut pacing_timer = match DnsPacingTimer::new(backend) {
         Ok(timer) => timer,
         Err(error) => {
             return json!({"joined":true,"timerJoined":false,"error":"pacing-timer-new-failed",
@@ -739,26 +633,6 @@ pub async fn run(
     let mut next_expiry = start;
     let mut channel_closed = false;
     let mut timer_error = None;
-    // The dedicated current-thread runtime polls this future on its fresh
-    // owned thread. Allocate the endpoint/timer/report state before TTC, and
-    // keep the guard across the unchanged select/Stop/send lifecycle.
-    let thread_scheduling = ThreadScheduleOwner::new(scheduling, TimerRole::Dns);
-    let scheduling_start_late =
-        scheduling == TimerScheduling::TimeConstraint && Instant::now() >= start;
-    if !thread_scheduling.healthy() || scheduling_start_late {
-        let scheduling_receipt = thread_scheduling.finish();
-        // No formatting or native timer JSON before the policy reset attempt.
-        stop.cancel();
-        drop(io);
-        let mut pacing_timer = pacing_timer.finish();
-        pacing_timer["healthy"] = json!(false);
-        pacing_timer["failureStage"] = json!("thread-scheduling");
-        pacing_timer["threadScheduling"] = scheduling_receipt;
-        return json!({"joined":true,"timerJoined":false,"preparationSucceeded":false,
-            "fullWindowObserved":false,"fixedDrainObserved":false,"udpEndpointDropped":true,
-            "error":if scheduling_start_late {"pacing-thread-scheduling-start-boundary"}else{"pacing-thread-scheduling-failed"},
-            "pacingTimer":pacing_timer});
-    }
     'run: loop {
         let now = Instant::now();
         if now >= drain_end || stop.is_cancelled() {
@@ -854,18 +728,12 @@ pub async fn run(
     let observed_end = Instant::now();
     // Reset/get/deallocate before dropping I/O, closing the native timer or
     // building any result. Guard Drop is the cancellation/unwind fallback.
-    let scheduling_receipt = thread_scheduling.finish();
-    let scheduling_healthy = scheduling_receipt["healthy"] == true;
     // Retire the DNS-only transmit registration before its runtime can drop.
     // The original socket/receive registration keeps its independent stop owner.
     drop(dns_sender);
     drop(io);
     let mut pacing_timer = pacing_timer.finish();
-    pacing_timer["threadScheduling"] = scheduling_receipt;
-    if !scheduling_healthy {
-        pacing_timer["healthy"] = json!(false);
-        pacing_timer["failureStage"] = json!("thread-scheduling");
-    }
+    pacing_timer["threadScheduling"] = qos_scheduling_receipt("dns");
     if let Some(error_kind) = &timer_error {
         pacing_timer["healthy"] = json!(false);
         pacing_timer["failureStage"] = json!("wait");
@@ -885,14 +753,14 @@ pub async fn run(
         "duplicates":duplicates,"late_responses":late,"skipped":skipped + (count-scheduled) as u64,
         "joined":true,"fullWindowObserved":!stop.is_cancelled() && observed_end >= active_end,
         "fixedDrainObserved":!stop.is_cancelled() && observed_end >= drain_end,"timerJoined":timer_joined,"udpEndpointDropped":true,
-        "transportLifecycleScope":"logical DNS endpoint dropped; shared socketpair stop/join is owned by PacketFixture",
-        "runID":manifest["runID"],"windowID":manifest["windowID"],"error":if timer_error.is_some() {json!("pacing-timer-wait-failed")} else if channel_closed {json!("udp-channel-closed")} else if !scheduling_healthy {json!("pacing-thread-scheduling-failed")} else if !timer_joined {json!("pacing-timer-close-failed")} else {Value::Null},
+        "transportLifecycleScope":"logical DNS endpoint dropped; native UDP owner stops and joins its transport",
+        "runID":manifest["runID"],"windowID":manifest["windowID"],"error":if timer_error.is_some() {json!("pacing-timer-wait-failed")} else if channel_closed {json!("udp-channel-closed")} else if !timer_joined {json!("pacing-timer-close-failed")} else {Value::Null},
         "firstSendRelativeNanoseconds":first,"lastSendRelativeNanoseconds":last,"preparationSucceeded":true,
 
         "pacingTimer":pacing_timer,
         "activeElapsedSeconds":observed_end.saturating_duration_since(start).as_secs_f64().min(active_end.duration_since(start).as_secs_f64()),
         "elapsed_seconds":observed_end.saturating_duration_since(start).as_secs_f64(),"sequenceSum":sequence_sum,"sequenceXOR":sequence_xor,"seenSHA256":digest,
-        "resolverPath":"socketpair-tun-dns-hijack","queueLimit":LIMIT,"queryTimeoutSeconds":2,"pacingCredit":PACING_CREDIT})
+        "resolverPath":manifest["path"],"resolverKind":"tun-dns-hijack","queueLimit":LIMIT,"queryTimeoutSeconds":2,"pacingCredit":PACING_CREDIT})
 }
 
 #[cfg(test)]
@@ -1114,266 +982,6 @@ mod runtime_owner_tests {
 }
 
 #[cfg(test)]
-mod cooperative_precision_tests {
-    use super::*;
-
-    #[tokio::test(flavor = "current_thread")]
-    #[ignore = "root-owned native DNS precision smoke; creates no additional task/thread"]
-    async fn native_dedicated_precision_preserves_original_slot_and_closes_owner() {
-        let slot = Instant::now() + Duration::from_millis(20);
-        let mut timer = DnsPacingTimer::new(
-            Backend::DarwinCritical,
-            DnsRuntime::Dedicated,
-            TimerScheduling::Qos,
-        )
-        .expect("owned native timer");
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            timer.wait_for_slot(slot, slot + Duration::from_secs(1)),
-        )
-        .await
-        .expect("bounded native wait")
-        .expect("healthy native wait");
-        assert!(Instant::now() >= slot);
-        let receipt = timer.finish();
-        assert_eq!(receipt["healthy"], true);
-        assert_eq!(receipt["closed"], true);
-        assert_eq!(receipt["closeRc"], 0);
-        assert_eq!(receipt["precision"]["intervalMicros"], 1000);
-        assert_eq!(receipt["precision"]["requestedWaits"], 1);
-        assert_eq!(receipt["precision"]["nativeWaitCompleted"], 1);
-        assert_eq!(receipt["precision"]["originalSlotCompleted"], 1);
-    }
-
-    fn once<F: Future>(future: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        future.poll(&mut context)
-    }
-
-    #[test]
-    fn precision_is_only_enabled_for_dedicated_critical() {
-        let slot = Instant::now() + Duration::from_secs(1);
-        for backend in [Backend::Ordinary, Backend::DarwinCritical] {
-            for runtime in [DnsRuntime::Shared, DnsRuntime::Dedicated] {
-                let precision = Precision::new(backend, runtime, TimerScheduling::Qos);
-                let enabled =
-                    backend == Backend::DarwinCritical && runtime == DnsRuntime::Dedicated;
-                assert_eq!(precision.enabled, enabled);
-                assert_eq!(
-                    precision.native_deadline(slot).unwrap(),
-                    if enabled {
-                        slot - Duration::from_millis(1)
-                    } else {
-                        slot
-                    }
-                );
-                assert_eq!(
-                    precision.value(),
-                    json!({"schemaVersion":1,"kind":if enabled {"cooperative-original-slot"}else{"none"},
-                    "intervalMicros":if enabled {1000}else{0},"requestedWaits":0,"nativeWaitCompleted":0,
-                    "originalSlotCompleted":0,"cooperativeYields":0})
-                );
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn ttc_uses_original_native_slot_without_yield_or_early_completion() {
-        let slot = Instant::now() + Duration::from_millis(1);
-        let mut precision = Precision::new(
-            Backend::DarwinCritical,
-            DnsRuntime::Dedicated,
-            TimerScheduling::TimeConstraint,
-        );
-        assert!(!precision.enabled);
-        assert_eq!(precision.native_deadline(slot).unwrap(), slot);
-        let mut early = Box::pin(complete_original_slot(
-            slot,
-            std::future::ready(Ok(())),
-            &mut precision,
-        ));
-        assert!(matches!(
-            once(early.as_mut()),
-            std::task::Poll::Ready(Err(_))
-        ));
-        drop(early);
-        assert_eq!(precision.original_slot_completed, 0);
-        assert_eq!(precision.cooperative_yields, 0);
-        tokio::time::advance(Duration::from_millis(1)).await;
-        let mut exact = Box::pin(complete_original_slot(
-            slot,
-            std::future::ready(Ok(())),
-            &mut precision,
-        ));
-        assert!(matches!(
-            once(exact.as_mut()),
-            std::task::Poll::Ready(Ok(()))
-        ));
-        drop(exact);
-        assert_eq!(precision.requested_waits, 2);
-        assert_eq!(precision.native_wait_completed, 2);
-        assert_eq!(precision.original_slot_completed, 1);
-        assert_eq!(precision.cooperative_yields, 0);
-        assert_eq!(precision.value()["kind"], "none");
-    }
-
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn coarse_native_completion_never_completes_before_original_fractional_slot() {
-        let base = Instant::now();
-        let slot = base + Duration::from_millis(1) + Duration::from_nanos(1);
-        let mut precision = Precision::new(
-            Backend::DarwinCritical,
-            DnsRuntime::Dedicated,
-            TimerScheduling::Qos,
-        );
-        tokio::time::advance(Duration::from_nanos(1)).await;
-        assert_eq!(Instant::now(), precision.native_deadline(slot).unwrap());
-        // Pure-memory native seam: it completes exactly at the coarse target.
-        // No real kqueue, native timer or spawned precision task is involved.
-        let mut wait = Box::pin(complete_original_slot(
-            slot,
-            std::future::ready(Ok(())),
-            &mut precision,
-        ));
-        assert!(once(wait.as_mut()).is_pending());
-        tokio::time::advance(Duration::from_nanos(999_999)).await;
-        assert_eq!(Instant::now(), slot - Duration::from_nanos(1));
-        assert!(once(wait.as_mut()).is_pending());
-        tokio::time::advance(Duration::from_nanos(1)).await;
-        assert_eq!(Instant::now(), slot);
-        assert!(matches!(
-            once(wait.as_mut()),
-            std::task::Poll::Ready(Ok(()))
-        ));
-        drop(wait);
-        assert_eq!(
-            (
-                precision.requested_waits,
-                precision.native_wait_completed,
-                precision.original_slot_completed
-            ),
-            (1, 1, 1)
-        );
-        assert!(precision.cooperative_yields > 0);
-    }
-
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn cancellation_and_rebuild_retain_only_actual_completion_prefixes() {
-        let slot = Instant::now() + Duration::from_millis(1);
-        let mut precision = Precision::new(
-            Backend::DarwinCritical,
-            DnsRuntime::Dedicated,
-            TimerScheduling::Qos,
-        );
-        let mut waiting_native = Box::pin(complete_original_slot(
-            slot,
-            std::future::pending::<std::io::Result<()>>(),
-            &mut precision,
-        ));
-        assert!(once(waiting_native.as_mut()).is_pending());
-        drop(waiting_native);
-        assert_eq!(
-            (
-                precision.requested_waits,
-                precision.native_wait_completed,
-                precision.original_slot_completed,
-                precision.cooperative_yields
-            ),
-            (1, 0, 0, 0)
-        );
-        let mut yielding = Box::pin(complete_original_slot(
-            slot,
-            std::future::ready(Ok(())),
-            &mut precision,
-        ));
-        assert!(once(yielding.as_mut()).is_pending());
-        drop(yielding);
-        assert_eq!(
-            (
-                precision.requested_waits,
-                precision.native_wait_completed,
-                precision.original_slot_completed
-            ),
-            (2, 1, 0)
-        );
-        tokio::time::advance(Duration::from_millis(1)).await;
-        let mut rebuilt = Box::pin(complete_original_slot(
-            slot,
-            std::future::ready(Ok(())),
-            &mut precision,
-        ));
-        assert!(matches!(
-            once(rebuilt.as_mut()),
-            std::task::Poll::Ready(Ok(()))
-        ));
-        drop(rebuilt);
-        assert_eq!(
-            (
-                precision.requested_waits,
-                precision.native_wait_completed,
-                precision.original_slot_completed
-            ),
-            (3, 2, 1)
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn already_due_and_failed_wait_do_not_create_yields_or_false_native_completion() {
-        let now = Instant::now();
-        let mut precision = Precision::new(
-            Backend::DarwinCritical,
-            DnsRuntime::Dedicated,
-            TimerScheduling::Qos,
-        );
-        let mut due = Box::pin(complete_original_slot(
-            now - Duration::from_nanos(1),
-            std::future::ready(Ok(())),
-            &mut precision,
-        ));
-        assert!(matches!(once(due.as_mut()), std::task::Poll::Ready(Ok(()))));
-        drop(due);
-        assert_eq!(precision.cooperative_yields, 0);
-        let mut failed = Box::pin(complete_original_slot(
-            now,
-            std::future::ready(Err(std::io::Error::other("synthetic native failure"))),
-            &mut precision,
-        ));
-        assert!(matches!(
-            once(failed.as_mut()),
-            std::task::Poll::Ready(Err(_))
-        ));
-        drop(failed);
-        assert_eq!(
-            (
-                precision.requested_waits,
-                precision.native_wait_completed,
-                precision.original_slot_completed,
-                precision.cooperative_yields
-            ),
-            (2, 1, 1, 0)
-        );
-        assert_eq!(Instant::now(), now);
-        let mut shared = Precision::new(
-            Backend::DarwinCritical,
-            DnsRuntime::Shared,
-            TimerScheduling::Qos,
-        );
-        let mut early = Box::pin(complete_original_slot(
-            now + Duration::from_millis(1),
-            std::future::ready(Ok(())),
-            &mut shared,
-        ));
-        assert!(matches!(
-            once(early.as_mut()),
-            std::task::Poll::Ready(Err(_))
-        ));
-        drop(early);
-        assert_eq!(shared.cooperative_yields, 0);
-        assert_eq!(shared.original_slot_completed, 0);
-    }
-}
-
-#[cfg(test)]
 mod pacing_timer_tests {
     use super::*;
 
@@ -1381,9 +989,7 @@ mod pacing_timer_tests {
     async fn ordinary_wrapper_has_no_native_timer_owner() {
         let now = Instant::now();
         let slot = now - Duration::from_secs(1);
-        let mut timer =
-            DnsPacingTimer::new(Backend::Ordinary, DnsRuntime::Shared, TimerScheduling::Qos)
-                .unwrap();
+        let mut timer = DnsPacingTimer::new(Backend::Ordinary).unwrap();
         assert!(matches!(&timer, DnsPacingTimer::Ordinary));
         timer
             .wait_for_slot(slot, now + Duration::from_secs(1))
@@ -1479,38 +1085,32 @@ mod tests {
         assert_eq!(counters.timely.iter().sum::<u64>(), 3);
     }
     #[test]
-    fn container_dns_oracle_requires_the_actual_private_origin_answer() {
-        let manifest = json!({"serverBackend":"container","originIPv4":"192.168.64.2"});
-        let answer = expected_address(&manifest).unwrap();
-        assert_eq!(answer, Ipv4Addr::new(192, 168, 64, 2));
-        assert!(
-            expected_address(&json!({"serverBackend":"container","originIPv4":"127.0.0.1"}))
-                .is_none()
+    fn dns_oracle_requires_current_workload_and_exact_answer() {
+        let mut manifest = json!({"workloadVersion":WORKLOAD_VERSION,"compound":{"dnsExpectedIPv4":"192.0.2.254"}});
+        assert_eq!(
+            expected_address(&manifest),
+            Some(Ipv4Addr::new(192, 0, 2, 254))
         );
-        let nonce = "0123456789abcdef";
-        let mut bytes = query(nonce, 7);
-        bytes[2] = 0x81;
-        bytes[3] = 0x80;
-        bytes[7] = 1;
-        bytes.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 168, 64, 2]);
-        assert_eq!(response(&bytes, nonce, Some(answer)), Some((7, 0)));
-        assert_eq!(response(&bytes, nonce, Some(Ipv4Addr::LOCALHOST)), None);
+        manifest["compound"]["dnsExpectedIPv4"] = json!("192.0.2.253");
+        assert!(expected_address(&manifest).is_none());
     }
+
     #[test]
-    fn pressure_dns_client_endpoint_preserves_mac_and_linux_sources() {
-        assert_eq!(
-            client_endpoint(&json!({"fixtureClientIPv4":"127.0.0.1"})),
-            Some("127.0.0.1:53000".parse().unwrap())
-        );
-        assert_eq!(
-            client_endpoint(&json!({
-                "fixtureClientIPv4":"198.18.0.2",
-                "referenceClient":"mihomo"
-            })),
-            Some("198.18.0.2:53000".parse().unwrap())
-        );
-        assert!(client_endpoint(&json!({"fixtureClientIPv4":"198.18.0.2"})).is_none());
-        assert!(client_endpoint(&json!({"fixtureClientIPv4":"192.0.2.1"})).is_none());
+    fn pressure_dns_client_endpoint_uses_the_owned_tun_source() {
+        for (path, address, valid) in [
+            ("macos-ne-utun", "198.18.0.2", true),
+            ("macos-ne-utun", "198.19.4.3", true),
+            ("macos-ne-utun", "127.0.0.1", false),
+            ("macos-ne-utun", "192.0.2.1", false),
+            ("linux-real-tun", "198.18.0.2", true),
+            ("linux-real-tun", "198.19.4.3", false),
+        ] {
+            let manifest = json!({"path":path,"fixtureClientIPv4":address});
+            assert_eq!(
+                client_endpoint(&manifest),
+                valid.then(|| format!("{address}:53000").parse().unwrap())
+            );
+        }
     }
 
     #[test]

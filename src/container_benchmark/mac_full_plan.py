@@ -11,10 +11,13 @@ import json
 from copy import deepcopy
 from fractions import Fraction
 
+from .memory_policy import MEMORY_LIMIT_BYTES as MEMORY_LIMIT_BYTES
+
 SCHEMA_VERSION = 1
-WORKLOAD_VERSION = "mac-compound-http-https-udp-1000-mitm-js-native-v2"
+WORKLOAD_VERSION = "mac-compound-http-https-udp-1000-mitm-js-ne-v1"
+PACKET_PATH = "macos-ne-utun"
+ACCEPTANCE_SCOPE = "macOS Network Extension with real utun"
 PROCESSING_MODES = ("js", "mixed")
-ACTUAL_SEND_ACCOUNTING_V1 = "actual-sent-v1"
 ACTUAL_SEND_ACCOUNTING = "actual-sent-v2"
 HTTP_FAMILIES = ("http-plain", "https-h1", "https-h2")
 ACTIVE_SECONDS = 60
@@ -22,7 +25,6 @@ DRAIN_SECONDS = 10
 RATE_MBPS = 1000
 HTTP_BODY_BYTES = 65536
 UDP_PAYLOAD_BYTES = 1200
-MEMORY_LIMIT_BYTES = 47185920
 GROUPS_PER_ROUND = 5
 BUILD_IDENTITY_FIELDS = (
     "coreSourceSHA256",
@@ -33,7 +35,7 @@ BUILD_IDENTITY_FIELDS = (
 COMPARISON_CONTEXT_FIELDS = (
     "hostIdentity",
     "architecture",
-    "socketpairFormat",
+    "tunKind",
     "generatorSHA256",
     "protocolDefinitionSHA256",
     "peerIdentity",
@@ -74,13 +76,6 @@ def window_id(profile_id: str, processing_mode: str) -> str:
 
 
 def uses_actual_sends(manifest: dict) -> bool:
-    return manifest.get("policy", {}).get("senderAccounting") in (
-        ACTUAL_SEND_ACCOUNTING_V1,
-        ACTUAL_SEND_ACCOUNTING,
-    )
-
-
-def uses_current_acceptance(manifest: dict) -> bool:
     return manifest.get("policy", {}).get("senderAccounting") == ACTUAL_SEND_ACCOUNTING
 
 
@@ -176,8 +171,8 @@ def manifest_for_profile(profile, processing_mode: str, *, group_id=1) -> dict:
         "processingMode": processing_mode,
         "groupID": group_id,
         "executionRound": (group_id - 1) // GROUPS_PER_ROUND + 1,
-        "packetPath": "darwin-socketpair-simulated-tun",
-        "acceptanceScope": "Mac simulation; separate from real TUN/NE/device",
+        "packetPath": PACKET_PATH,
+        "acceptanceScope": ACCEPTANCE_SCOPE,
         "processing": {
             "mitm": True,
             "js": True,
@@ -207,7 +202,7 @@ def manifest_for_profile(profile, processing_mode: str, *, group_id=1) -> dict:
             "senderAccounting": ACTUAL_SEND_ACCOUNTING,
             "minimumEffectiveMbps": 800,
             "maximumWeightedUDPLoss": 0.01,
-            "coreWorkerPhysFootprintMaximumBytes": MEMORY_LIMIT_BYTES,
+            "networkExtensionPhysFootprintMaximumBytes": MEMORY_LIMIT_BYTES,
             "maximumCandidatePorts": 50,
             "maximumProductionCandidatesPerWindow": 20,
         },
@@ -286,7 +281,7 @@ def bind_manifest(manifest: dict, *, identity: dict, comparison_context: dict) -
             "four exact frozen source/build/benchmark/input hashes required"
         )
     if not valid_comparison_context(comparison_context):
-        raise ValueError("complete Darwin socketpair comparison context required")
+        raise ValueError("complete macOS Network Extension comparison context required")
     result = deepcopy(manifest)
     result["identity"] = deepcopy(identity)
     result["comparisonContext"] = deepcopy(comparison_context)
@@ -301,7 +296,7 @@ def valid_comparison_context(context: object) -> bool:
         return False
     if context["architecture"] not in ("arm64", "x86_64"):
         return False
-    if context["addressFamily"] != 4:
+    if context["addressFamily"] != 4 or context["tunKind"] != PACKET_PATH:
         return False
     return all(context[field] != "" for field in COMPARISON_CONTEXT_FIELDS)
 
@@ -312,9 +307,7 @@ def validate_manifest(manifest: dict) -> None:
     if manifest.get("workloadVersion") != WORKLOAD_VERSION:
         raise ValueError("different workload cannot inherit Mac full qualification")
     policy = manifest.get("policy", {})
-    if not isinstance(policy, dict) or (
-        "senderAccounting" in policy and not uses_actual_sends(manifest)
-    ):
+    if not isinstance(policy, dict) or not uses_actual_sends(manifest):
         raise ValueError("unsupported Mac full sender accounting policy")
     if manifest.get("windowID") != window_id(
         manifest.get("profileID"), manifest.get("processingMode")
@@ -326,8 +319,11 @@ def validate_manifest(manifest: dict) -> None:
     )
     if manifest.get("workload") != expected:
         raise ValueError("workload differs from the exact versioned family quotas")
-    if manifest.get("packetPath") != "darwin-socketpair-simulated-tun":
-        raise ValueError("Mac full workload requires the simulated Darwin packet path")
+    if (
+        manifest.get("packetPath") != PACKET_PATH
+        or manifest.get("acceptanceScope") != ACCEPTANCE_SCOPE
+    ):
+        raise ValueError("Mac full workload requires a real Network Extension utun")
     mode = manifest["processingMode"]
     if manifest.get("processing") != {
         "mitm": True,
@@ -357,9 +353,5 @@ def scope_digest(manifest: dict) -> str:
             )
         }
         | {"inputsSHA256": manifest.get("identity", {}).get("inputsSHA256")}
-        | (
-            {"senderAccounting": manifest["policy"]["senderAccounting"]}
-            if uses_actual_sends(manifest)
-            else {}
-        )
+        | {"senderAccounting": manifest["policy"]["senderAccounting"]}
     )

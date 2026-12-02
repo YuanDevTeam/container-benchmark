@@ -11,18 +11,15 @@ import hashlib
 import re
 from copy import deepcopy
 
-from .mac_full_acceptance import MEMORY_COVERAGE
 from .mac_full_plan import (
-    ACTIVE_SECONDS,
     BUILD_IDENTITY_FIELDS,
     COMPARISON_CONTEXT_FIELDS,
     HTTP_FAMILIES,
+    PACKET_PATH,
     UDP_PAYLOAD_BYTES,
     WORKLOAD_VERSION,
     digest,
     is_sha256,
-    uses_actual_sends,
-    uses_current_acceptance,
     valid_comparison_context,
     validate_manifest,
 )
@@ -62,6 +59,24 @@ def _eq(observed, expected):
         None
         if observed is None
         else type(observed) is type(expected) and observed == expected
+    )
+
+
+def native_tun_verified(tun, extension_pid):
+    tun = _mapping(tun)
+    if not tun:
+        return None
+    interface = tun.get("interfaceName")
+    counts = [tun.get(key) for key in ("ingressPackets", "egressPackets")]
+    return _all(
+        [
+            _eq(tun.get("kind"), PACKET_PATH),
+            isinstance(interface, str)
+            and re.fullmatch(r"utun[0-9]+", interface) is not None,
+            _count(extension_pid) and extension_pid > 0,
+            _eq(tun.get("extensionPID"), extension_pid),
+            all(_count(value) and value > 0 for value in counts),
+        ]
     )
 
 
@@ -385,11 +400,11 @@ def semantic_inputs(planmanifest, prepared, build_record):
     }
 
 
-def bind_window(planmanifest, prepared, build_record, driverbinaryhash, run_record):
+def bind_window(planmanifest, prepared, build_record, core_binary_sha256, run_record):
     """Return a fresh bound public manifest, preserving exact per-run hashes."""
     validate_manifest(planmanifest)
-    if not is_sha256(driverbinaryhash):
-        raise ValueError("actual Mac driver SHA256 is required")
+    if not is_sha256(core_binary_sha256):
+        raise ValueError("actual Network Extension Core SHA256 is required")
     prepared, run_record = _mapping(prepared), _mapping(run_record)
     build = _mapping(build_record.get("record", build_record))
     semantic = semantic_inputs(planmanifest, prepared, build_record)
@@ -398,7 +413,7 @@ def bind_window(planmanifest, prepared, build_record, driverbinaryhash, run_reco
         "coreSourceSHA256": digest(prepared["source"])
         if prepared.get("source")
         else None,
-        "coreBinarySHA256": driverbinaryhash,
+        "coreBinarySHA256": core_binary_sha256,
         "benchmarkSHA256": digest(prepared["benchmarkSource"])
         if prepared.get("benchmarkSource")
         else None,
@@ -408,7 +423,7 @@ def bind_window(planmanifest, prepared, build_record, driverbinaryhash, run_reco
     environment = _mapping(run_record.get("environment"))
     supplied = _mapping(run_record.get("comparisonContext"))
     driver = _mapping(run_record.get("driver"))
-    packet = _mapping(driver.get("packetFixture"))
+    tun = _mapping(driver.get("tun"))
     target = build.get("target")
     architecture = environment.get("architecture")
     if architecture is None and isinstance(target, str):
@@ -431,7 +446,7 @@ def bind_window(planmanifest, prepared, build_record, driverbinaryhash, run_reco
     context = {
         "hostIdentity": environment.get("hostIdentity"),
         "architecture": architecture,
-        "socketpairFormat": environment.get("socketpairFormat"),
+        "tunKind": tun.get("kind"),
         "generatorSHA256": digest(fixture_sources) if fixture_sources else None,
         "protocolDefinitionSHA256": digest(planmanifest["profile"]),
         "peerIdentity": _dependency_identity(peer_environment.get("server"))
@@ -457,16 +472,14 @@ def bind_window(planmanifest, prepared, build_record, driverbinaryhash, run_reco
         },
         "geodataIdentity": _public(prepared.get("geoData")),
         "addressFamily": 4,
-        "queueIdentity": environment.get(
-            "queueIdentity", packet.get("socketpairBuffers")
-        ),
+        "queueIdentity": environment.get("queueIdentity"),
         "environmentIdentity": environment.get("environmentIdentity"),
     }
     context.update(
         {
             key: _public(value)
             for key, value in supplied.items()
-            if key in COMPARISON_CONTEXT_FIELDS
+            if key in COMPARISON_CONTEXT_FIELDS and key != "tunKind"
         }
     )
     result["comparisonContext"] = context
@@ -551,9 +564,7 @@ def _origin_udp_source_errors(origins, driver_manifest):
     return result
 
 
-def _actual_origin_receipt_valid(
-    receipt, source_errors, expected_down, *, allow_boundary_completion=False
-):
+def _actual_origin_receipt_valid(receipt, source_errors, expected_down):
     valid = _flag(receipt.get("valid"))
     if valid is not False:
         return valid
@@ -568,7 +579,6 @@ def _actual_origin_receipt_valid(
         or not all(isinstance(error, str) for error in errors)
         or not source_errors
         or set(errors) != set(source_errors)
-        or (boundary in errors and not allow_boundary_completion)
     ):
         return False
     crossed = boundary in errors
@@ -631,7 +641,7 @@ def _actual_origin_receipt_valid(
     return set(errors) == confirmed
 
 
-def _pacing_window_valid(pacing, *, owner_receipts_checked=False):
+def _pacing_window_valid(pacing):
     queues = [
         row.get("queueFull")
         for row in _rows(pacing.get("flows"))
@@ -642,13 +652,6 @@ def _pacing_window_valid(pacing, *, owner_receipts_checked=False):
     return (
         pacing.get("joined") is True
         and pacing.get("errors") == []
-        and (
-            owner_receipts_checked
-            or (
-                _mapping(pacing.get("threadScheduling")).get("healthy") is True
-                and _mapping(pacing.get("pacingTimer")).get("healthy") is True
-            )
-        )
         and len(queues) == 64
         and all(_count(value) for value in queues)
         and _eq(pacing.get("channelErrors"), sum(queues)) is True
@@ -668,38 +671,6 @@ def _udp_sender_receipts_valid(sender_rows, expected_up):
             for row in senders
         )
         and {row["flow"] for row in senders} == expected_up
-    )
-
-
-def _udp_sends_within_active_window(sender_rows, expected_up, origins):
-    if not _udp_sender_receipts_valid(sender_rows, expected_up):
-        return False
-    for row in _rows(sender_rows):
-        sent = row.get("sentPackets")
-        last = row.get("lastSent")
-        if "lastSent" not in row:
-            return False
-        if sent == 0:
-            if last is not None:
-                return False
-            continue
-        # One sequential sender owns each flow. Its last successful completion
-        # bounds the earlier completion timestamps on that flow.
-        timing = _mapping(last)
-        stamps = [
-            timing.get(key)
-            for key in ("scheduledNS", "sendBeginElapsedNS", "sendCompletionElapsedNS")
-        ]
-        if not all(_count(value) for value in stamps) or not (
-            stamps[0] <= stamps[1] <= stamps[2] < ACTIVE_SECONDS * 1_000_000_000
-        ):
-            return False
-    return set(origins) == {"hit", "miss"} and all(
-        receipt.get("sealed") is True
-        and isinstance(receipt.get("errors"), list)
-        and all(isinstance(error, str) for error in receipt["errors"])
-        and "udp_down_write_crossed_active_end" not in receipt["errors"]
-        for receipt in origins.values()
     )
 
 
@@ -938,8 +909,6 @@ def hop_business_evidence(peer, driver_manifest, public_manifest):
 def collect(public_manifest, driver_manifest, run_record):
     """Return independent evidence without opening files or trusting PASS text."""
     validate_manifest(public_manifest)
-    actual_sends = uses_actual_sends(public_manifest)
-    current = uses_current_acceptance(public_manifest)
     driver_manifest, run_record = _mapping(driver_manifest), _mapping(run_record)
     prepared = _mapping(run_record.get("preparation"))
     driver = _mapping(run_record.get("driver"))
@@ -1114,10 +1083,7 @@ def collect(public_manifest, driver_manifest, run_record):
                             and row.get("cnBranch") == branch
                             and _count(row.get("flow"))
                         },
-                        allow_boundary_completion=current,
                     )
-                    if actual_sends
-                    else _flag(receipt.get("valid"))
                     for branch, receipt in origins.items()
                 ],
             ]
@@ -1182,7 +1148,7 @@ def collect(public_manifest, driver_manifest, run_record):
             _eq(client.get("formalWindow"), True),
         ]
     )
-    if actual_sends:
+    if udp_applies:
         expected_up = {
             row.get("flow")
             for row in expected_flows
@@ -1190,28 +1156,13 @@ def collect(public_manifest, driver_manifest, run_record):
             and row.get("direction") == "up"
             and _count(row.get("flow"))
         }
-        if current and udp_applies:
-            evidence["input"]["udpSenderReceiptsValid"] = _udp_sender_receipts_valid(
-                client.get("udpSendFlows"), expected_up
-            )
-        if pacing:
-            evidence["input"]["pacingWindowValid"] = _pacing_window_valid(
-                pacing, owner_receipts_checked=current
-            )
-        if dns:
-            evidence["input"]["sentWithinActiveWindow"] = (
-                _count(dns.get("sent"))
-                and _eq(dns.get("active_sent"), dns["sent"]) is True
-                and (
-                    not udp_applies
-                    or _udp_sends_within_active_window(
-                        client.get("udpSendFlows"),
-                        expected_up,
-                        origins,
-                    )
-                )
-            )
-            _observe_actual_dns(evidence["dns"], dns)
+        evidence["input"]["udpSenderReceiptsValid"] = _udp_sender_receipts_valid(
+            client.get("udpSendFlows"), expected_up
+        )
+    if pacing:
+        evidence["input"]["pacingWindowValid"] = _pacing_window_valid(pacing)
+    if dns:
+        _observe_actual_dns(evidence["dns"], dns)
     relay = _mapping(run_record.get("dnsRelay"))
     direct_route = _mapping(run_record.get("dnsRouteObservation"))
     evidence["dns"]["directRouteVerified"] = _all(
@@ -1219,8 +1170,8 @@ def collect(public_manifest, driver_manifest, run_record):
             _flag(direct_route.get("throughCore")),
             _flag(direct_route.get("directSelected")),
             _flag(direct_route.get("pressureNamesOnly")),
-            _flag(relay.get("joined")),
-            _flag(relay.get("healthy")),
+            _flag(relay.get("joined")) if relay else True,
+            _flag(relay.get("healthy")) if relay else True,
         ]
     )
     routing = _mapping(run_record.get("routing"))
@@ -1340,16 +1291,6 @@ def collect(public_manifest, driver_manifest, run_record):
         "activeStartUnixNS": active_start,
         "uncertaintyNS": uncertainty,
     }
-    if not actual_sends and "seenSHA256" in dns:
-        evidence["dns"]["available"] = _all(
-            [
-                _flag(evidence["dns"].get("available")),
-                _eq(
-                    dns.get("seenSHA256"),
-                    hashlib.sha256(bytes([255]) * 7500).hexdigest(),
-                ),
-            ]
-        )
     peer = _mapping(run_record.get("peer"))
     snapshots = _mapping(peer.get("snapshots"))
     direct = public_manifest["profileID"] == "direct"
@@ -1360,7 +1301,7 @@ def collect(public_manifest, driver_manifest, run_record):
                 peer_joined,
                 _joined_cleanup(
                     _mapping(peer.get("environment")).get("server_cleanup"),
-                    allow_truncated_logs=current,
+                    allow_truncated_logs=True,
                 ),
             ]
         )
@@ -1380,8 +1321,6 @@ def collect(public_manifest, driver_manifest, run_record):
             ]
         )
     )
-    if not current and not direct:
-        peer_healthy = _all([peer_healthy, peer_joined])
     origin_binary_identity = _all(
         is_sha256(
             _mapping(_mapping(run_record.get("origins")).get(branch)).get(
@@ -1443,27 +1382,27 @@ def collect(public_manifest, driver_manifest, run_record):
         if hopping
         else None,
     }
-    core = _mapping(driver.get("coreProcess"))
-    memory = evaluate_memory(core, qualified=False)
+    extension = _mapping(driver.get("networkExtension"))
+    memory = evaluate_memory(extension, qualified=False)
     available = (
-        memory.get("evidenceAvailable") if core.get("memory") is not None else None
+        memory.get("evidenceAvailable") if extension.get("memory") is not None else None
     )
     evidence["memory"] = {
         "available": available,
         "metric": "physical_footprint" if available is True else None,
         "peakKind": "kernel_lifetime" if available is True else None,
         "source": "mach-kernel" if available is True else None,
-        "coreWorkerOnly": available,
-        "workerPID": core.get("pid"),
+        "scope": memory.get("scope") if available is True else None,
+        "extensionPID": extension.get("pid"),
         "peakBytes": memory.get("peakBytes"),
         "currentBytes": memory.get("currentBytes"),
-        "coverage": list(MEMORY_COVERAGE) if available is True else None,
-        "rssReferenceBytes": _mapping(core.get("usage")).get("maxRSSBytes"),
+        "coverage": memory.get("coverage"),
+        "rssReferenceBytes": memory["resident"].get("peakBytes"),
         "validationChecks": memory.get("checks"),
     }
     lifecycle = _mapping(driver.get("coreLifecycle"))
     process = _mapping(run_record.get("driverProcess"))
-    packet = _mapping(driver.get("packetFixture"))
+    tun = _mapping(driver.get("tun"))
     origin_records = _mapping(run_record.get("origins"))
     origin_joins = _all(
         _all(
@@ -1476,19 +1415,17 @@ def collect(public_manifest, driver_manifest, run_record):
                 ),
                 _joined_cleanup(
                     _mapping(origin_records.get(branch)).get("serverCleanup"),
-                    allow_truncated_logs=current,
+                    allow_truncated_logs=True,
                 ),
             ]
         )
         for branch in ("hit", "miss")
     )
-    normal_core = _all(
+    normal_extension = _all(
         [
-            _flag(core.get("joined")),
-            _eq(core.get("exitCode"), 0),
-            _eq(core.get("forcedTermination"), False),
-            _eq(core.get("stderrReadError"), False),
-            _flag(core.get("controlExitAcknowledged")),
+            _flag(extension.get("joined")),
+            _flag(extension.get("disconnected")),
+            _eq(extension.get("forcedTermination"), False),
         ]
     )
     group = _mapping(process.get("processGroupCleanup"))
@@ -1506,47 +1443,45 @@ def collect(public_manifest, driver_manifest, run_record):
         "normalStop": _all(
             [
                 _flag(lifecycle.get("stopOK")),
-                _flag(_mapping(core.get("shutdown")).get("cleanupStopOK")),
+                _flag(_mapping(extension.get("shutdown")).get("cleanupStopOK")),
             ]
         ),
         "coreDestroyed": _all(
             [
                 _flag(lifecycle.get("destroyOK")),
-                _flag(_mapping(core.get("shutdown")).get("cleanupDestroyOK")),
+                _flag(_mapping(extension.get("shutdown")).get("cleanupDestroyOK")),
             ]
         ),
-        "observerJoined": _flag(_mapping(core.get("memory")).get("finalObservation")),
+        "observerJoined": _flag(
+            _mapping(extension.get("memory")).get("finalObservation")
+        ),
         "allOwnersJoined": _all(
             [
-                normal_core,
+                normal_extension,
                 _flag(process.get("joined")),
                 _flag(process.get("processGroupEmpty")),
                 _flag(process.get("outputReaderJoined")),
                 _flag(driver.get("signalWatcherJoined")),
-                _flag(packet.get("txJoined")),
-                _flag(packet.get("rxJoined")),
-                _flag(_mapping(packet.get("clientNetstack")).get("joined")),
                 _flag(_mapping(client.get("owners")).get("joined")),
                 connection_drivers,
                 _flag(routing.get("joined")),
-                _flag(relay.get("joined")),
+                _flag(relay.get("joined")) if relay else True,
                 origin_joins,
-                peer_joined if current else peer_healthy,
+                peer_joined,
             ]
         ),
         "noForcedKill": _all(
             [
-                _eq(core.get("forcedTermination"), False),
-                _eq(relay.get("forcedTermination"), False),
+                _eq(extension.get("forcedTermination"), False),
+                _eq(relay.get("forcedTermination"), False) if relay else True,
                 _eq(group.get("killRequested"), False),
             ]
         ),
         "noAbnormalExit": _all(
             [
-                normal_core,
+                normal_extension,
                 _eq(process.get("exit_code"), 0),
                 _eq(driver.get("executionOK"), True),
-                _eq(packet.get("bridgeFailures"), 0),
             ]
         ),
     }
@@ -1587,23 +1522,16 @@ def collect(public_manifest, driver_manifest, run_record):
     build = _mapping(run_record.get("build"))
     build_eligibility = _build_eligibility(build)
     observed_identity = _mapping(run_record.get("identityVerification"))
+    native_tun = native_tun_verified(tun, extension.get("pid"))
     evidence["identity"] = {
         "available": bool(build),
         **deepcopy(public_manifest.get("identity", {})),
-        "workerPID": core.get("pid"),
+        "extensionPID": extension.get("pid"),
         "platform": "Darwin"
         if _mapping(run_record.get("environment")).get("platform") == "Darwin"
         else None,
-        "packetPath": public_manifest["packetPath"]
-        if _all(
-            [
-                _flag(packet.get("txJoined")),
-                _flag(packet.get("rxJoined")),
-                _eq(packet.get("bridgeFailures"), 0),
-            ]
-        )
-        is True
-        else None,
+        "packetPath": PACKET_PATH if native_tun is True else None,
+        "nativeTunVerified": native_tun,
         "windowID": public_manifest["windowID"]
         if isinstance(driver_manifest.get("windowID"), str)
         and driver.get("windowID") == driver_manifest.get("windowID")
@@ -1612,7 +1540,7 @@ def collect(public_manifest, driver_manifest, run_record):
         "comparisonContext": deepcopy(public_manifest.get("comparisonContext"))
         if valid_comparison_context(public_manifest.get("comparisonContext"))
         else None,
-        "freshWorker": _flag(observed_identity.get("freshWorker")),
+        "freshExtension": _flag(observed_identity.get("freshExtension")),
         "buildVerified": _flag(build.get("verified")),
         "productionBuild": build_eligibility["productionBuild"],
         "buildEligibility": build_eligibility,
@@ -1622,9 +1550,11 @@ def collect(public_manifest, driver_manifest, run_record):
         or _mapping(run_record.get("inputVerification")).get("after") is not True
     ):
         evidence["identity"]["available"] = None
-        evidence["identity"]["freshWorker"] = None
+        evidence["identity"]["freshExtension"] = None
     evidence["cpuReference"] = {
-        "coreWorker": _cpu(core.get("usage"), core.get("actualWallSeconds")),
+        "networkExtension": _cpu(
+            extension.get("usage"), extension.get("actualWallSeconds")
+        ),
         "generatorParent": _cpu(
             driver.get("parentSelfResources"), process.get("elapsed_seconds")
         ),

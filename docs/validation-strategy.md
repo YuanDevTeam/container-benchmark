@@ -1,6 +1,6 @@
 # 验证场景与验收口径
 
-既有 Linux 网络验收业务使用隔离容器中的真实 raw-IP TUN，保留 Controller、完整官方 CN GeoData、正常 CLI 与既定服务端选择。独立版本的 [Mac 全负载压力](mac-full-pressure.md) 使用授权的 Mac socketpair 模拟，Linux Mihomo real-TUN 仅作该版本明确披露差异的协议容量参考。当前默认只使用1 Gbps，2／3 Gbps及其他平台和真机验证继续暂缓。以下是场景选择和结果解释合同，不表示新增场景已经运行或通过；历史输入、FAIL／ERROR和通过清单保留原身份，不追溯改签。
+既有 Linux 网络验收业务使用隔离容器中的真实 raw-IP TUN，保留 Controller、完整官方 CN GeoData、正常 CLI 与既定服务端选择。独立版本的 [Mac 全负载压力](mac-full-pressure.md) 定义 macOS NE 真实 utun 验收，当前保留离线筹备入口。Linux Mihomo real-TUN 提供独立的协议容量参考。当前默认只使用 1 Gbps。以下是场景选择和结果解释合同，不表示新增场景已经运行或通过；历史输入、FAIL／ERROR和通过清单保留原身份，不追溯改签。
 
 ## 场景分层
 
@@ -20,7 +20,7 @@
 
 ## 性能参考与独立必要门禁
 
-下表的 950 Mbps 与既有 Linux 负载合同保持原范围。`mac-compound-http-https-udp-1000-mitm-js-native-v2` 独立使用公共 Rust 发生器：`js`／`mixed` 都提供相同 1 Gbps 综合负载，默认有效吞吐≥800 Mbps、适用的加权 UDP 丢包≤1%，Mac Core worker `phys_footprint`≤45 MiB。其完整性、实际处理、TLS、严格 DNS、原站封账、CN 路由、输入身份及正常 Stop／join／清理均为独立必要门禁，有限 P0 不授予完整窗口资格。全量目录的 179 个 profile 分别运行两种模式，共 358 个主窗口、28 组、6 轮；详见该版本的[公开合同与入口](mac-full-pressure.md)。
+下表的 950 Mbps 与既有 Linux 负载合同保持原范围。`mac-compound-http-https-udp-1000-mitm-js-ne-v1` 独立使用公共 Rust 发生器：`js`／`mixed` 都提供相同 1 Gbps 综合负载，默认有效吞吐≥800 Mbps、适用的加权 UDP 丢包≤1%，整个 macOS NE `phys_footprint`≤45 MiB。其完整性、实际处理、TLS、严格 DNS、原站封账、CN 路由、输入身份及正常 Stop／join／清理均为独立必要门禁，有限 P0 不授予完整窗口资格。全量目录的 179 个 profile 分别运行两种模式，共 358 个主窗口、28 组、6 轮；详见该版本的[公开合同与入口](mac-full-pressure.md)。
 
 该版本的 Linux Mihomo fallback 使用同一公共 Rust 负载源码和冻结 h2、真实 TUN／内核 socket，以及 `off` 原文协议处理。平台、栈、调度和处理能力差异单列。`mihomo-actual-io-v1` 只使用实际接收吞吐和 UDP 丢包率，免除内容、完整性及 DNS 配额门禁。未发送业务包单列，丢包率分母使用实际发送包数。有效参考要求计数、窗口、路由、所属路径、时钟／封账、可信二进制和 owner 正常退出证据。Linux RSS 仅作观测。详细计量、生命周期及历史边界见[参考合同](mac-full-pressure.md#linux-mihomo-协议容量参考)。
 
@@ -34,7 +34,7 @@
 
 阶段结束后允许最高**相对10%**差距：吞吐≥min(950 Mbps,0.9×Mihomo实测)，UDP丢包≤max(1%,min(100%,1.1×Mihomo实测))。服务端与窗口／TLS／速率／负载范围必须与实际候选、闭合结果和结束说明一致；未取得这些依据或范围不符时保持初期标准，记录严格结果、实际轮次、结束原因及降级阶段。CPU继续记录。适用内存门禁、完整性、真实负载、DNS、测量、Stop／清理不放宽，历史FAIL／ERROR与原证明不改写。
 
-Apple内存继续是综合验收必要门槛：**全部带宽档位统一≤45 MiB（47,185,920字节）**，边界包含等值，不按构建或体验场景切换。Apple平台的新正式验收统一使用 `phys_footprint`：macOS模拟考查独立Core worker的Mach内核lifetime峰，iOS／tvOS考查整个VPN扩展的footprint。Mac最终读取覆盖初始化、业务、排空、Core stop／destroy及观察器join，其后回包与进程退出尾段不冒称已覆盖；与NE的owner范围仍分别说明。RSS继续作诊断，缺footprint、身份或最终读取证据时保持不可用，不回退RSS。
+Apple内存继续是综合验收必要门槛：**全部带宽档位统一≤45 MiB（47,185,920字节）**，边界包含等值，不按构建或体验场景切换。Apple平台的新正式验收统一使用 `phys_footprint`：macOS／iOS／tvOS 考查整个 VPN 扩展的峰值。记录初始化、业务、排空、Core stop／destroy 和观察器结束时的最终读取边界。RSS继续作诊断，缺footprint、身份或最终读取证据时保持不可用，不回退RSS。
 
 Linux、Android、Windows客户端内存统一仅作参考，`requiredForAcceptance=false`、`limitBytes=null`，预算状态为`NOT_APPLICABLE`。RSS过大或仅内存采集不可用均不阻断其业务结论；进程身份、CPU关键观测、真实OOM／异常退出、完整负载及正常join仍独立判断。不能把这些平台的RSS／PSS／working set改名或代签Apple正式验收。统一接口见[客户端内存政策](client-memory.md)。历史报告保留当时指标、门槛、实测值和原判定；旧RSS FAIL不因新政策追改PASS，旧诊断窗的1Hz footprint采样也不补签新正式资格。新评估使用新指标与统一上限，本次合同调整本身不表示已恢复或新增任何压力测试。
 

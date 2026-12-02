@@ -11,7 +11,6 @@ import hashlib
 import ipaddress
 import json
 import os
-import platform
 import shutil
 import socket
 import subprocess
@@ -22,17 +21,14 @@ import urllib.request
 from copy import deepcopy
 from pathlib import Path
 
-from . import mac_driver, mac_full_inputs, mac_full_linux_reference
-from .geodata import witnesses
+from . import mac_driver, mac_full_linux_reference
 from .inputs import materialize_readonly_input, save, sha256
 from .linux_builder import LinuxGuest, install_tools
-from .mac_dns_relay import MacDNSRelay
 from .mac_full_acceptance import RAW_DELIVERY_POLICY
-from .mac_full_peer import observe_peer_window, reject_historical_hop_artifacts
-from .mac_full_peer import serving as serving_peer
-from .mac_full_plan import digest, uses_actual_sends
+from .mac_full_collect import native_tun_verified
+from .mac_full_peer import observe_peer_window
+from .mac_full_plan import digest
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
-from .port_budget import validate_profile_ports
 from .pressure_peers import PeerLab
 from .server_vm import ServerGuest
 from .server_vm_source import direct_source
@@ -62,7 +58,7 @@ def private_ipv4(value):
         address in ipaddress.ip_network(block)
         for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
     ):
-        raise ValueError("container target requires an explicit RFC1918 IPv4 address")
+        raise ValueError("VM target requires an explicit RFC1918 IPv4 address")
     return str(address)
 
 
@@ -420,15 +416,18 @@ def attach_observations(record, manifest, *, actual_sends=False):
     """Derive only receipts that the native/resource owners actually exposed."""
     driver = record.get("driver") or {}
     client = driver.get("client") or {}
-    packet = driver.get("packetFixture") or {}
-    core = driver.get("coreProcess") or {}
-    record["environment"]["queueIdentity"] = packet.get("socketpairBuffers")
-    worker = core.get("pid")
+    tunnel = driver.get("tun") or {}
+    extension = driver.get("networkExtension") or {}
+    pid = extension.get("pid")
+    generator_pid = record["driverProcess"].get("processID")
     record["identityVerification"] = {
-        "freshWorker": type(worker) is int
-        and worker > 0
-        and worker == driver.get("childPid")
-        and worker != record["driverProcess"].get("processID"),
+        "freshExtension": extension.get("freshWindow") is True
+        and type(pid) is int
+        and pid > 0
+        and type(generator_pid) is int
+        and generator_pid > 0
+        and pid != generator_pid,
+        "nativeTunVerified": native_tun_verified(tunnel, pid),
     }
     routing = record.get("routing") or {}
     barrier = routing.get("measurementBarrier")
@@ -472,8 +471,7 @@ def attach_observations(record, manifest, *, actual_sends=False):
     )
     record["dnsRouteObservation"] = {
         "throughCore": dns_prepared
-        and packet.get("packetsToCore", 0) > 0
-        and packet.get("packetsFromCore", 0) > 0,
+        and record["identityVerification"]["nativeTunVerified"],
         "directSelected": conserved
         and traffic.get("invalidQueries") == 0
         and relay.get("healthy") is True
@@ -481,9 +479,7 @@ def attach_observations(record, manifest, *, actual_sends=False):
         "pressureNamesOnly": conserved
         and traffic.get("invalidQueries") == 0
         and traffic.get("invalidResponses") == 0,
-        "method": (
-            "actual simulated-TUN DNS plus exact nonce/source-guarded relay receipts"
-        ),
+        "method": "native utun DNS plus nonce/source-guarded relay receipts",
         "expectedCarrierQueries": expected,
     }
     if record["preflightOnly"]:
@@ -517,8 +513,10 @@ def attach_observations(record, manifest, *, actual_sends=False):
                 for row in rows
             ),
             "nativeOwnersJoined": client.get("owners", {}).get("joined") is True,
-            "coreAndPacketOwnersJoined": driver.get("resourcesOK") is True,
-            "containerOriginsJoined": set(record["origins"]) == {"hit", "miss"}
+            "extensionStopped": _extension_stopped(driver),
+            "freshExtension": record["identityVerification"]["freshExtension"],
+            "nativeTunVerified": record["identityVerification"]["nativeTunVerified"],
+            "originVMsJoined": set(record["origins"]) == {"hit", "miss"}
             and all(row.get("joined") is True for row in record["origins"].values()),
             "driverProcessJoined": record["driverProcess"].get("joined") is True
             and record["driverProcess"].get("exit_code") == 0,
@@ -555,6 +553,15 @@ def _run_root(root):
     return root
 
 
+def _extension_stopped(driver):
+    extension = driver.get("networkExtension") or {}
+    return (
+        extension.get("joined") is True
+        and extension.get("disconnected") is True
+        and extension.get("forcedTermination") is False
+    )
+
+
 def _reference_trigger(record, manifest, assessment):
     """Require a closed formal Mac measurement before reusing its live servers."""
     if record.get("preflightOnly") is not False:
@@ -569,7 +576,7 @@ def _reference_trigger(record, manifest, assessment):
         and process.get("processGroupEmpty") is True
         and process.get("outputReaderJoined") is True
         and process.get("exit_code") == 0
-        and driver.get("resourcesOK") is True
+        and _extension_stopped(driver)
         and client.get("formalWindow") is True
         and client.get("status") == "MEASURED"
         and client.get("owners", {}).get("joined") is True
@@ -702,7 +709,7 @@ def _reference_context(bound, prepared, reference_prepared, build, report):
     context.update(
         hostIdentity=digest(platform_identity),
         architecture=environment.get("architecture"),
-        socketpairFormat="Linux IFF_TUN|IFF_NO_PI/raw-IPv4; kernel TCP/UDP sockets",
+        tunKind="linux-real-tun",
         queueIdentity={key: tun[key] for key in ("fd_before", "fd_after")}
         if all(isinstance(tun.get(key), dict) for key in ("fd_before", "fd_after"))
         else None,
@@ -1010,7 +1017,16 @@ def _run_reference_series(
 
 
 def _maybe_reference(
-    root, image, manifest, prepared, record, peer, build, binary_sha256, *, origins=()
+    root,
+    image,
+    manifest,
+    prepared,
+    record,
+    peer,
+    build,
+    core_binary_sha256,
+    *,
+    origins=(),
 ):
     from .mac_full_acceptance import assess_window
     from .mac_full_collect import bind_window, collect
@@ -1020,7 +1036,7 @@ def _maybe_reference(
             prepared["acceptanceManifest"],
             prepared,
             record["build"],
-            binary_sha256,
+            core_binary_sha256,
             record,
         )
         assessment = assess_window(bound, collect(bound, manifest, record))
@@ -1054,20 +1070,20 @@ def _maybe_reference(
         )
 
 
-def finalize_window(root, manifest, prepared, record, binary_sha256):
+def finalize_window(root, manifest, prepared, record, core_binary_sha256):
     """Persist public observations before removing this window's private inputs."""
     from .mac_full_acceptance import assess_window
     from .mac_full_collect import bind_window, collect, public_record
 
     root = Path(root)
-    record["workloadVersion"] = prepared["simulationProfile"]
+    record["workloadVersion"] = prepared["workloadVersion"]
     record["runID"] = manifest["runID"]
     record["windowID"] = prepared["acceptanceManifest"]["windowID"]
     bound = bind_window(
         prepared["acceptanceManifest"],
         prepared,
         record["build"],
-        binary_sha256,
+        core_binary_sha256,
         record,
     )
     record["acceptanceManifest"] = bound
@@ -1131,6 +1147,7 @@ def finalize_window(root, manifest, prepared, record, binary_sha256):
     safe = (
         process.get("joined") is True
         and process.get("processGroupEmpty") is True
+        and _extension_stopped(record.get("driver") or {})
         and set(record["origins"]) == {"hit", "miss"}
         and all(row.get("joined") is True for row in record["origins"].values())
         and record["peer"].get("joined") is True
@@ -1174,233 +1191,3 @@ def finalize_window(root, manifest, prepared, record, binary_sha256):
         check["passed"] = bool(check["checks"]) and all(check["checks"].values())
         check["status"] = "PASS" if check["passed"] else "FAIL"
     persist()
-
-
-def run_window(
-    root,
-    source,
-    profile,
-    mode,
-    *,
-    image,
-    assets,
-    revision,
-    binary,
-    binary_sha256,
-    build_record,
-    origin_build,
-    peer_artifacts,
-    preflight_only=False,
-    reference_on_failure=False,
-    reference_build=None,
-    hop_generation_selection=None,
-):
-    """Run one fresh worker and keep failed observations without signing PASS."""
-    candidates = validate_profile_ports(profile)
-    if mode not in ("js", "mixed") or type(preflight_only) is not bool:
-        raise ValueError("explicit js/mixed window and diagnostic switch required")
-    if type(reference_on_failure) is not bool or (
-        reference_on_failure and not isinstance(reference_build, dict)
-    ):
-        raise ValueError("explicit reference switch and prebuilt Linux client required")
-    if hop_generation_selection is not None:
-        raise ValueError("historical HY2 producer generations cannot run")
-    if profile.backend != "direct":
-        reject_historical_hop_artifacts(peer_artifacts)
-    root = _run_root(root)
-    binary = Path(binary).resolve(strict=True)
-    if sha256(binary) != binary_sha256:
-        raise ValueError("frozen Mac driver identity changed")
-    root.mkdir(mode=0o700, parents=True)
-    record = {
-        "schemaVersion": 1,
-        "profileID": profile.name,
-        "processingMode": mode,
-        "preflightOnly": preflight_only,
-        "networkExecuted": False,
-        "executionStatus": "ERROR",
-        "formalGatePassed": False,
-        "candidatePorts": list(candidates),
-        "origins": {},
-        "peer": {},
-        "driverProcess": {},
-        "driver": None,
-        "portPreflightBeforeResources": True,
-        "inputVerification": {"before": False, "after": False},
-        "environment": {
-            "platform": platform.system(),
-            "architecture": "arm64"
-            if platform.machine() == "arm64"
-            else platform.machine(),
-            "hostIdentity": hashlib.sha256(platform.node().encode()).hexdigest(),
-            "socketpairFormat": "AF_UNIX/SOCK_DGRAM/4-byte-big-endian-AF_INET/raw-IPv4",
-            "environmentIdentity": hashlib.sha256(
-                repr(
-                    (
-                        platform.system(),
-                        platform.release(),
-                        platform.machine(),
-                        os.cpu_count(),
-                    )
-                ).encode()
-            ).hexdigest(),
-        },
-    }
-    samples = witnesses(Path(assets), positive="www.qq.com")
-    prepared = manifest = None
-    try:
-        with contextlib.ExitStack() as stack:
-            origins = [
-                stack.enter_context(Origin(root, image, branch, origin_build))
-                for branch in ("hit", "miss")
-            ]
-            for origin in origins:
-                record["origins"][origin.branch] = origin.record
-            proxy = root / "proxy-owner"
-            if profile.backend != "direct":
-                proxy.mkdir(mode=0o700)
-                stage_peer_artifacts(peer_artifacts, proxy / "artifacts")
-            core_files = root / "peer-core-files"
-            core_files.mkdir(mode=0o700)
-            peer = stack.enter_context(
-                serving_peer(
-                    proxy,
-                    image,
-                    samples,
-                    [origin.guest for origin in origins],
-                    profile,
-                    core_files_root=core_files,
-                    record=record["peer"],
-                )
-            )
-            first = origins[0].guest.ipv4
-            relay = stack.enter_context(
-                MacDNSRelay(
-                    root / "dns-relay", route_source(first, 24004), first, 24004
-                )
-            )
-            record["dnsRelay"] = relay.record
-            addresses = {origin.branch: origin.guest.ipv4 for origin in origins}
-            sources = {
-                branch: peer["source"] if peer else route_source(address, 28201)
-                for branch, address in addresses.items()
-            }
-            prepared = mac_full_inputs.prepare(
-                root / "inputs",
-                source,
-                profile,
-                mode,
-                assets=assets,
-                revision=revision,
-                origin_ipv4=addresses,
-                expected_origin_source_ipv4=sources,
-                proxy_node=None if peer is None else peer["node"],
-                proxy_endpoint_ipv4=None if peer is None else peer.get("endpoint"),
-                dns_upstream=relay.address,
-                preflight_only=preflight_only,
-            )
-            manifest = mac_driver._json(root / "inputs/manifest.json")
-            record["preparation"] = prepared
-            record["build"] = mac_driver._build_identity(
-                build_record, prepared, binary, binary_sha256
-            )
-            if record["build"]["verified"] is not True:
-                raise ValueError("full pressure requires a source-linked build")
-            for origin in origins:
-                origin.start(prepared, manifest)
-                origin.observe("before")
-            relay.start(manifest["runID"], manifest["compound"]["dnsNonce"])
-            mac_driver.verify_inputs(root / "inputs", prepared)
-            record["inputVerification"]["before"] = True
-            record["networkExecuted"] = True
-            with FullRouteObserver(manifest) as observer:
-                record["routing"] = observer.record
-                environment = os.environ.copy()
-                for name in (
-                    "VOLE_MAC_CORE_WORKER_BINARY",
-                    "VOLE_MAC_MEMORY_DIAGNOSTICS",
-                    "VOLE_MAC_ALLOCATOR_RELIEF_DIAGNOSTICS",
-                ):
-                    environment.pop(name, None)
-                if peer is not None:
-                    before = observe_peer_window(peer, manifest, "before")
-                    if before.get("verified") is not True:
-                        raise ValueError("Mac peer identity was not verified")
-                with mac_driver.MacDriverProcess(
-                    [str(binary), "--manifest", str(root / "inputs/manifest.json")],
-                    root / "driver.log",
-                    record["driverProcess"],
-                    env=environment,
-                    limit=1024 * 1024,
-                ) as driver:
-                    record["driverProcess"]["processID"] = driver.process.pid
-                    driver.process.wait(timeout=150)
-                record["driverProcess"][
-                    "outputReaderJoined"
-                ] = not driver.reader.is_alive()
-                record["driver"] = mac_driver._json(root / "inputs/driver-result.json")
-                if driver.overflow.is_set() or record["driverProcess"].get("exit_code"):
-                    raise RuntimeError(
-                        "full Mac driver failed or exceeded output bound"
-                    )
-            for origin in origins:
-                origin.observe("after")
-            if peer is not None:
-                observe_peer_window(peer, manifest, "after")
-            relay.stop()
-            if reference_on_failure:
-                # A finite P0 has not necessarily sealed its original origin window.
-                # Never extend it invisibly into a full window or reuse that context.
-                if preflight_only:
-                    record["referenceStatus"] = "NOT_RUN_FINITE_PREFLIGHT_NOT_ELIGIBLE"
-                else:
-                    mac_driver.verify_inputs(root / "inputs", prepared)
-                    record["inputVerification"]["after"] = True
-                    if sha256(binary) != binary_sha256:
-                        raise ValueError("full Mac executable mutated before reference")
-                    attach_observations(
-                        record,
-                        manifest,
-                        actual_sends=uses_actual_sends(prepared["acceptanceManifest"]),
-                    )
-                    _maybe_reference(
-                        root,
-                        image,
-                        manifest,
-                        prepared,
-                        record,
-                        peer,
-                        reference_build,
-                        binary_sha256,
-                        origins=[origin.guest for origin in origins],
-                    )
-        mac_driver.verify_inputs(root / "inputs", prepared)
-        record["inputVerification"]["after"] = True
-        if sha256(binary) != binary_sha256:
-            raise ValueError("full Mac executable mutated during the window")
-        record["executionStatus"] = "DIAGNOSTIC" if preflight_only else "MEASURED"
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        record["errorKind"] = type(error).__name__
-        # Keep details in private scratch; public exports contain structured gates.
-        record["errorMessage"] = str(error)[:256]
-    finally:
-        output = root / "inputs/driver-result.json"
-        if record["driver"] is None and output.is_file():
-            with contextlib.suppress(OSError, ValueError):
-                record["driver"] = mac_driver._json(output)
-        try:
-            if manifest is not None:
-                attach_observations(
-                    record,
-                    manifest,
-                    actual_sends=uses_actual_sends(prepared["acceptanceManifest"]),
-                )
-                if (
-                    prepared is not None
-                    and record.get("build", {}).get("verified") is True
-                ):
-                    finalize_window(root, manifest, prepared, record, binary_sha256)
-        finally:
-            # Retain native failures and joins if evaluation itself raises.
-            save(root / "run-report.json", record)
-    return record

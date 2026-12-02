@@ -1,4 +1,4 @@
-"""Owned driver processes and integrity checks for Mac socketpair pressure."""
+"""Owned generator processes and frozen input checks for Mac pressure."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ def _finish_driver_group(group, *, leader=None):
         "termRequested": False,
         "killRequested": False,
         "empty": not residual,
-        "scope": "owned driver session group emptiness; not Core wait4 evidence",
+        "scope": "owned generator process group",
     }
     if residual:
         record["termRequested"] = _signal_group(group, signal.SIGTERM)
@@ -152,58 +152,3 @@ def verify_inputs(root, prepared):
         target = (root / name).resolve(strict=True)
         if not target.is_relative_to(root) or sha256(target) != expected:
             raise ValueError("prepared Mac HTTPS input changed")
-
-
-def _build_identity(path, prepared, binary, binary_sha256):
-    if path is None:
-        return {
-            "verified": False,
-            "diagnosticOnly": True,
-            "reason": "no source-linked build record supplied",
-        }
-    value = _json(path)
-    if (
-        value.get("source") != prepared["source"]
-        or value.get("benchmarkSource") != prepared["benchmarkSource"]
-        or value.get("binarySHA256") != binary_sha256
-        or Path(value.get("binaryPath", "")).resolve() != binary
-    ):
-        raise ValueError(
-            "source-linked build record differs from prepared inputs or executable"
-        )
-    from .mac_http_h2_source import h2_source
-
-    if value.get("h2Source") != h2_source(Path(prepared["source"]["path"])):
-        raise ValueError("selected h2 source changed after the verified build")
-    if value.get("kind") != "verified-unchanged-fixture-artifact-reuse" and any(
-        field in value
-        for field in (
-            "originalCompilationBenchmarkSource",
-            "originalBuildRecordPath",
-            "originalBuildRecordSHA256",
-            "previousBuildRecordPath",
-            "previousBuildRecordSHA256",
-            "reuseDepth",
-            "compilationPerformed",
-            "reuseVerification",
-        )
-    ):
-        raise ValueError("artifact reuse provenance is missing its explicit kind")
-    if value.get("kind") == "verified-unchanged-fixture-artifact-reuse":
-        from .mac_http_build import verify_reuse_build
-
-        revalidated = verify_reuse_build(
-            path,
-            Path(prepared["source"]["path"]),
-            expected_benchmark=prepared["benchmarkSource"],
-        )
-        if revalidated != value:
-            raise ValueError("artifact reuse record changed during identity validation")
-    return {
-        "verified": True,
-        "diagnosticOnly": value.get("diagnosticSymbols") is not False
-        or value.get("httpDiagnostics") is not False
-        or value.get("joined") is not True,
-        "recordSHA256": sha256(path),
-        "record": value,
-    }

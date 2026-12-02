@@ -7,10 +7,10 @@
 ## 授权与隔离
 
 协议对端、原站和 DNS 在自有 Linux VM 中运行。通过 `BENCHMARK_SERVER_VM` 配置原站绑定、代理入口和出口。 [VM 服务端](docs/server-vm.md)
-客户端容器通过原有 NAT 网络运行。macOS 综合压力用 socketpair 模拟包 I/O，DNS 经 Mac carrier 到 VM。实验使用合成流量和测试身份，保留宿主 VPN、路由、DNS、防火墙及无关资源。
+客户端容器通过原有 NAT 网络运行。macOS 综合压力使用独立的测试 Network Extension（NE），捕获范围限于自有测试地址。实验使用合成流量和测试身份，保留宿主 VPN、路由、DNS、防火墙及无关资源。
 正式依赖可作为输入下载，公共服务不作为负载目标。
 所有网络验收业务，包括 CLI、Invoke／FFI、DNS、生命周期、互通和性能检查，都经过真实 raw-IP TUN，
-并核验实际 TUN 流量及正常 Stop／join／清理；Controller 只作管理入口。socketpair 诊断单独记录，不代替真实 TUN、真机吞吐或内存验收。离线检查和编译不要求 TUN。
+并核验实际 TUN 流量及正常 Stop／join／清理；Controller 只作管理入口。离线检查和编译不要求 TUN。
 被测客户端不配置 HTTP／SOCKS 入站；官方对端的对应 listener 只用于验证出站协议。
 
 抓包、会话密钥和解密仅限明确需要的自有合成测试，按最小必要范围收集；不写入最终结论，随临时资源清理。
@@ -162,7 +162,7 @@ CA 使用独立 `0600`材料文件，不安装系统信任，私钥随临时资�
 `http_pressure`默认 streaming 九窗，`--profile h12`为十窗；支持离线`--list`及模式／速率／流量筛选。
 纯 UDP 只验配置隔离，不证明 HTTP／MITM 命中；实际改写、原样回放、业务字节、内容和独立原站封账分别记录。
 该旧 `http_pressure` 范围的主动 rewrite／MITM 没有等价 Mihomo 处理器，等价处理参考验收不适用。
-独立版本的 [Mac 全负载压力](docs/mac-full-pressure.md) 使用公共 Rust 发生器，分别执行 `js`／`mixed` 的 1 Gbps 综合窗口；其默认性能目标为 800 Mbps／适用 UDP 丢包≤1%，Mac Core worker `phys_footprint`≤45 MiB。该Mac JS范围在精确窗口完成严格优化阶段后使用40%比例差距：吞吐≥min(800,0.6×Mihomo实测)、UDP丢包≤max(1%,min(100%,1.4×Mihomo实测丢包率))；阶段资格及其他门禁保持。显式追加的 Linux Mihomo real-TUN 参考使用 `mihomo-raw-delivery-v1`，只按实际发送／接收载荷和交付比例测量容量，不校验内容或完整性；部分交付与零接收照实计量。Mihomo 使用原文协议处理，不执行 MITM／JS，平台、协议栈和调度差异单列；旧 Linux 950 Mbps、10%阶段及历史判定保持原范围。
+独立版本的 [Mac 全负载压力](docs/mac-full-pressure.md) 使用公共 Rust 发生器，分别执行 `js`／`mixed` 的 1 Gbps 综合窗口；其默认性能目标为 800 Mbps／适用 UDP 丢包≤1%，整个 macOS NE 的 `phys_footprint`≤45 MiB。该Mac JS范围在精确窗口完成严格优化阶段后使用40%比例差距：吞吐≥min(800,0.6×Mihomo实测)、UDP丢包≤max(1%,min(100%,1.4×Mihomo实测丢包率))；阶段资格及其他门禁保持。显式追加的 Linux Mihomo real-TUN 参考使用 `mihomo-raw-delivery-v1`，只按实际发送／接收载荷和交付比例测量容量，不校验内容或完整性；部分交付与零接收照实计量。Mihomo 使用原文协议处理，不执行 MITM／JS，平台、协议栈和调度差异单列；旧 Linux 950 Mbps、10%阶段及历史判定保持原范围。
 
 ECH／GREASE／H3 透明旁路使用 `interop.http_transparency`，除 source／binary／output 外，
 传 `--boring-out /path/to/boring-sys-build/out`和`--boring-include /path/to/boring-sys-build/out/boringssl/include`。
@@ -173,8 +173,8 @@ ECH／GREASE／H3 透明旁路使用 `interop.http_transparency`，除 source／
 
 - **吞吐**：60 秒活动窗口内实际接收载荷，包含错误内容及错误返回前的部分 I/O；`goodput_mbps`沿用字段名，表示 raw 接收吞吐。实际发送、排空接收和目标配额另列。
 - **CPU**：进程 CPU 秒／采样墙时×100%，100%为一个逻辑核。覆盖业务准备、运行、排空，排除编译、下载、Core初始启动、首次连通和最终Stop；墙时不必等于60秒。
-- **Apple平台内存**：macOS模拟与iOS／tvOS新窗口正式考查 `phys_footprint`，上限45MiB。Mac读取独立Core worker的Mach内核lifetime峰，覆盖初始化、业务、排空、Stop／destroy及观察器join后的最终读取；其后的回包序列化与退出尾段不冒称已观测。真机读取整个NE的footprint，两者owner范围仍不同。缺少有效footprint保持不可用，不回退RSS。
-- **参考内存／RSS诊断**：Linux核验PID／可执行文件身份后，20ms采样生命周期VmHWM／VmRSS最大值，覆盖启动至Stop／reap；快速退出的瞬时峰值可能不可见，`shutdown_observed`单列，`wait4`作为独立诊断。Mac保留精确worker的Darwin `wait4.ru_maxrss`，Apple真机保留NE resident，均不替代Apple正式footprint门禁。
+- **Apple平台内存**：macOS／iOS／tvOS 新窗口考查整个 NE 进程的 `phys_footprint` 峰值，上限 45 MiB。记录初始化、业务、排空、停止和末次读取边界。缺少身份或末次读取证据时保持不可用。
+- **参考内存／RSS诊断**：Linux核验PID／可执行文件身份后，20ms采样生命周期VmHWM／VmRSS最大值，覆盖启动至Stop／reap；快速退出的瞬时峰值可能不可见，`shutdown_observed`单列，`wait4`作为独立诊断。Apple 真机的 NE resident 作为附加诊断。
 - **Vole UDP交付丢包**：实际发送与固定收尾内唯一有效接收之差除以实际发送。上下行分列，合计按实际包数加权；坏包与重复包不抵消缺口，发送不足另记。Mihomo新raw参考使用实际接收包数及比例，详见其独立合同。
 - **Vole TCP完整性**：每流实际已发送前缀须在原期限内完整交付，内容、来源、摘要及结束状态均正确。普通窗口每流起点加63秒截止，活动期结束不再开始新记录；配额不足与实际字节缺口分开，不延长期限消除FAIL。
 - **窗口与DNS**：各分支均达到计划活动时长才算完整。DNS skipped／timeout／SERVFAIL／REFUSED／迟到分列，错误回答不计成功；`driver_complete`或旧`load_reached`不单独代替这些证据。Vole要求严格完成。Mihomo 对照保留窗口与 owner 证据，DNS 计划、实际发送、未发送及回答情况仅作诊断。
@@ -194,7 +194,7 @@ Linux、Android、Windows的客户端内存仅作参考：保留各平台真实�
 | 多轮结束后的精确窗口 | min(950, 0.9×Mihomo实测)Mbps | max(1%, min(100%, 1.1×Mihomo实测)) | ≤45MiB |
 | 后续2Gbps／显式3Gbps过载 | 记录，不设性能门槛 | 记录，不设性能门槛 | ≤45MiB |
 
-Apple平台内存上限统一为 **≤45MiB（47,185,920字节，含等值）**，不按带宽、性能参考阶段或体验场景分档。共享 `memory_policy.py` 按实际客户端OS选择政策：Mac模拟考查独立Core worker的 `phys_footprint`，iOS／tvOS考查整个NE；RSS只作附加诊断。Linux、Android、Windows使用 `informational`、`limitBytes=null`，内存大小或仅内存读数缺失不影响业务验收，报告显示“参考／不设门槛”。OOM、异常退出、身份错误和未正常Stop／join仍是失败。缺少Apple正式footprint证据不能用RSS或旧诊断采样补齐。历史测量、门槛和PASS／FAIL不追改；政策变动不代表已重跑。统一接口和平台能力边界见[客户端内存政策](docs/client-memory.md)。
+Apple平台内存上限统一为 **≤45MiB（47,185,920字节，含等值）**，不按带宽、性能参考阶段或体验场景分档。共享 `memory_policy.py` 按实际客户端OS选择政策：macOS／iOS／tvOS 考查整个 NE 的 `phys_footprint`，RSS 作附加诊断。Linux、Android、Windows使用 `informational`、`limitBytes=null`，内存大小或仅内存读数缺失不影响业务验收，报告显示“参考／不设门槛”。OOM、异常退出、身份错误和未正常Stop／join仍是失败。缺少Apple正式footprint证据不能用RSS或旧诊断采样补齐。历史测量、门槛和PASS／FAIL不追改；政策变动不代表已重跑。统一接口和平台能力边界见[客户端内存政策](docs/client-memory.md)。
 
 CPU独立记录。Vole 的性能、完整性、适用内存门禁、测量、DNS、实际TUN、正常Stop／join和清理分别判断；
 综合通过必须满足全部适用门禁。TCP不套用UDP丢包率，完整性失败不改写性能状态。
@@ -235,6 +235,6 @@ uv run --locked ruff format --check .
 每个TUN实例只逐条删除带本实例唯一comment的IPv4／IPv6 NAT规则，保留既有及其他实例规则；重复关闭不得重复删除。
 设置与业务异常保留首因；清理或结论持久化失败时保留自有scratch及未回收记录，供原owner恢复。
 
-## Mac 模拟
+## macOS 综合压力
 
-`mac_full_campaign` 以 socketpair 模拟 TUN，按协议运行 1 Gbps 的纯 JS 与 JS 加内置规则窗口，支持断点、回归和 Linux Mihomo 参考。 [Mac 全负载压力](docs/mac-full-pressure.md)
+`mac_full_campaign --list` 离线列出纯 JS 和 JS 加内置规则窗口。仓库保留负载、验收、分组、断点与 Linux Mihomo 对照逻辑。实际执行需要接入 macOS NE 测试宿主。 [Mac 全负载压力](docs/mac-full-pressure.md)

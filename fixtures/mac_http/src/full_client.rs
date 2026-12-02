@@ -11,12 +11,12 @@ mod report;
 use self::http::{Connection, FlowConnection};
 use crate::{
     Dialer,
-    critical_timer::{Backend, TimerScheduling},
+    critical_timer::Backend,
     full_control::Control,
     full_pacer::{Admission, FlowSpec, Pacer, Slot},
     full_udp,
     generator_policy_observation::ThreadPolicy,
-    socketpair::UdpIo,
+    udp_io::UdpIo,
 };
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -37,10 +37,28 @@ use tokio_util::sync::CancellationToken;
 
 const BODY_BYTES: usize = 65536;
 pub(crate) const RAW_REFERENCE_POLICY: &str = "mihomo-raw-delivery-v1";
-const WORKLOAD_VERSION: &str = "mac-compound-http-https-udp-1000-mitm-js-native-v2";
+pub(crate) const WORKLOAD_VERSION: &str = "mac-compound-http-https-udp-1000-mitm-js-ne-v1";
+const MAC_TUN_PATH: &str = "macos-ne-utun";
+const LINUX_TUN_PATH: &str = "linux-real-tun";
 
 fn error(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
+}
+
+pub(super) fn fixture_client_ipv4(manifest: &Value) -> io::Result<Ipv4Addr> {
+    let address: Ipv4Addr = text(manifest, "fixtureClientIPv4")?
+        .parse()
+        .map_err(|_| error("fixture client IPv4 invalid"))?;
+    let [first, second, _, _] = address.octets();
+    let allowed = match manifest["path"].as_str() {
+        Some(MAC_TUN_PATH) => first == 198 && matches!(second, 18 | 19),
+        Some(LINUX_TUN_PATH) => address == Ipv4Addr::new(198, 18, 0, 2),
+        _ => false,
+    };
+    if !allowed {
+        return Err(error("fixture client IPv4 is outside the owned TUN range"));
+    }
+    Ok(address)
 }
 fn text(value: &Value, key: &str) -> io::Result<String> {
     value[key]
@@ -118,7 +136,6 @@ struct Config {
     reference: bool,
     raw_reference: bool,
     backend: Backend,
-    scheduling: TimerScheduling,
     policy: ThreadPolicy,
     client_ipv4: Ipv4Addr,
 }
@@ -138,7 +155,7 @@ impl Config {
             Some(Value::String(policy))
                 if policy == RAW_REFERENCE_POLICY
                     && reference
-                    && value["path"] == "linux-real-tun" =>
+                    && value["path"] == LINUX_TUN_PATH =>
             {
                 true
             }
@@ -151,19 +168,16 @@ impl Config {
         let window = text(value, "windowID")?;
         let token = text(value, "token")?;
         let preflight = value["preflightOnly"].as_bool().unwrap_or(false);
-        let client_ipv4 = value["fixtureClientIPv4"]
-            .as_str()
-            .unwrap_or("127.0.0.1")
-            .parse::<Ipv4Addr>()
-            .map_err(|_| error("fixture client IPv4 invalid"))?;
-        if (reference && client_ipv4 != Ipv4Addr::new(198, 18, 0, 2))
-            || (!reference && client_ipv4 != Ipv4Addr::LOCALHOST)
-        {
-            return Err(error(
-                "fixture client IPv4 must be the actual declared platform address",
-            ));
-        }
+        let client_ipv4 = fixture_client_ipv4(value)?;
         if (!matches!(mode.as_str(), "js" | "mixed") && !reference)
+            || value["workloadVersion"] != WORKLOAD_VERSION
+            || value["generatorTimerScheduling"] != "qos"
+            || value["path"]
+                != if reference {
+                    LINUX_TUN_PATH
+                } else {
+                    MAC_TUN_PATH
+                }
             || !hex_id(&token, 64)
             || window.is_empty()
             || window.len() > 96
@@ -247,7 +261,11 @@ impl Config {
                 .map(|row| row.branch.as_str())
                 .collect::<BTreeSet<_>>()
                 != BTreeSet::from(["hit", "miss"])
-            || origins.iter().any(|row| !row.ipv4.is_private())
+            || origins.iter().any(|row| {
+                !row.ipv4.is_private()
+                    || row.control_address.ip() != std::net::IpAddr::V4(row.ipv4)
+                    || row.control_address.port() < 1024
+            })
         {
             return Err(error(
                 "UDP CN branches require two distinct owned numeric origins",
@@ -373,7 +391,6 @@ impl Config {
             raw_reference,
             client_ipv4,
             backend: Backend::from_manifest(value)?,
-            scheduling: TimerScheduling::from_manifest(value)?,
             policy: ThreadPolicy::from_manifest(value)?,
         })
     }
@@ -648,6 +665,7 @@ pub async fn run(
             config.raw_reference,
         )
         .await?;
+        preparation["businessDNS"]["path"] = manifest["path"].clone();
         let prepared = if config.raw_reference {
             crate::compound_dns::observe_preparation(manifest, dns_io, &owned_stop, false).await?
         } else {
@@ -874,7 +892,6 @@ pub async fn run(
             config.udp,
             start.into_std(),
             config.backend,
-            config.scheduling,
             config.policy,
         ) {
             Ok(parts) => {
@@ -1182,7 +1199,7 @@ pub async fn run(
         "owners":{"joined":joined,"stopObserved":owned_stop.is_cancelled(),"originProcessCleanupOwner":"root"},
         "evidence":evidence,"acceptanceScope":if config.reference{
             "Linux real-TUN raw protocol reference; explicit platform/stack/scheduler differences"
-        }else{"Mac socketpair simulation; finite preflight never formal acceptance"}});
+        }else{"macOS NE real-TUN workload; finite preflight is diagnostic"}});
     if config.raw_reference {
         result["referenceMeasurementPolicy"] = json!(RAW_REFERENCE_POLICY);
         result["contentChecked"] = json!(false);
@@ -1251,6 +1268,7 @@ mod tests {
             }
         }
         json!({"windowID":"offline-test","token":"c".repeat(64),"mode":"js","offeredMbps":1000,
+            "workloadVersion":WORKLOAD_VERSION,"path":MAC_TUN_PATH,"fixtureClientIPv4":"198.18.0.2",
             "bodyBytes":65536,"seconds":60,"drainSeconds":10,"udpBasePort":25000,
             "caFile":"unused-during-parse.pem","mitmCASHA256":"d".repeat(64),
             "generatorTimerBackend":"ordinary","generatorTimerScheduling":"qos","generatorThreadPolicy":"inherit",
@@ -1280,6 +1298,8 @@ mod tests {
             Config::parse(&changed).unwrap().udp_flows()[0].destinations,
             1
         );
+        changed["origins"][0]["controlAddress"] = json!("203.0.113.23:28200");
+        assert!(Config::parse(&changed).is_err());
     }
     #[test]
     fn udp_source_expectation_is_an_explicit_numeric_ipv4() {

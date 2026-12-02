@@ -3,11 +3,10 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 from container_benchmark.mac_full_acceptance import (
+    ACTUAL_IO_QUALIFICATION,
     LINUX_REFERENCE_TYPE,
-    MEMORY_COVERAGE,
     RAW_DELIVERY_POLICY,
     REFERENCE_PLATFORM_FIELDS,
-    REFERENCE_TYPE,
     assess_protocol_reference,
     assess_window,
 )
@@ -16,12 +15,14 @@ from container_benchmark.mac_full_plan import (
     COMPARISON_CONTEXT_FIELDS,
     HTTP_FAMILIES,
     MEMORY_LIMIT_BYTES,
+    PACKET_PATH,
     WORKLOAD_VERSION,
     bind_manifest,
     manifest_for_profile,
     scope_digest,
 )
 from container_benchmark.mac_full_rounds import CandidateLedger
+from container_benchmark.mac_memory import MEMORY_COVERAGE, PROCESS_SCOPE
 
 
 def example_manifest(mode="js", *, udp=True, vision=False):
@@ -35,7 +36,12 @@ def example_manifest(mode="js", *, udp=True, vision=False):
     )
     manifest = manifest_for_profile(profile, mode)
     context = dict.fromkeys(COMPARISON_CONTEXT_FIELDS, "frozen-test-input")
-    context.update(architecture="arm64", addressFamily=4, candidatePorts=[23000])
+    context.update(
+        architecture="arm64",
+        addressFamily=4,
+        candidatePorts=[23000],
+        tunKind=PACKET_PATH,
+    )
     return bind_manifest(
         manifest,
         identity=dict.fromkeys(BUILD_IDENTITY_FIELDS, "a" * 64),
@@ -172,20 +178,21 @@ def closed_evidence(manifest, *, http_cell_bytes=343750000):
             "hopping": False,
         },
         "memory": {
-            **flags("coreWorkerOnly"),
+            **flags(),
             "peakBytes": MEMORY_LIMIT_BYTES,
             "metric": "phys_footprint",
             "peakKind": "kernel_lifetime",
             "source": "mach-kernel",
-            "workerPID": 123,
+            "scope": PROCESS_SCOPE,
+            "extensionPID": 123,
             "coverage": list(MEMORY_COVERAGE),
             "rssReferenceBytes": 100000000,
         },
         "identity": {
-            **flags("freshWorker"),
+            **flags("freshExtension", "nativeTunVerified"),
             "productionBuild": True,
             **manifest["identity"],
-            "workerPID": 123,
+            "extensionPID": 123,
             "platform": "Darwin",
             "packetPath": manifest["packetPath"],
             "windowID": manifest["windowID"],
@@ -210,26 +217,39 @@ def closed_evidence(manifest, *, http_cell_bytes=343750000):
 
 
 def reference_for(manifest, mbps=650):
-    return {
-        "referenceType": REFERENCE_TYPE,
+    actual_received = int(mbps * 60_000_000 / 8)
+    actual_sent = actual_received * 6 // 5
+    reference = {
+        "referenceType": LINUX_REFERENCE_TYPE,
         "windowID": manifest["windowID"],
         "workloadVersion": WORKLOAD_VERSION,
         "comparisonContext": deepcopy(manifest["comparisonContext"]),
-        "allowedDifferences": ["http-processing", "trust-anchors"],
-        "clientPlatform": "Darwin",
+        "allowedDifferences": [
+            "http-processing",
+            "trust-anchors",
+            "client-platform",
+            "client-tun-stack",
+            "client-scheduler",
+        ],
+        "clientPlatform": "Linux",
         "officialBinary": True,
-        "rawActiveBytes": int(mbps * 60_000_000 / 8),
+        "metricPolicy": RAW_DELIVERY_POLICY,
+        "referenceQualificationPolicy": ACTUAL_IO_QUALIFICATION,
+        "rawActiveBytes": actual_received,
+        "actualSentBytes": actual_sent,
+        "actualReceivedBytes": actual_received,
+        "deliveryRatio": actual_received / actual_sent,
         "activeSeconds": 60,
         "udpSentPackets": 10000,
-        "udpUniqueValidReceivedPackets": 9800,
+        "udpReceivedPackets": 9800,
         "observations": dict.fromkeys(
             (
-                "frameCompatible",
+                "realTUN",
+                "tunTrafficVerified",
                 "fullWindow",
                 "actualIO",
                 "ownersClosed",
                 "inputValid",
-                "dnsValid",
                 "fixedDeadlineObserved",
             ),
             True,
@@ -237,27 +257,9 @@ def reference_for(manifest, mbps=650):
         "compatibilityErrors": ["separate reference compatibility finding"],
         "memoryObservation": {"status": "FAIL", "peakBytes": 100000000},
     }
-
-
-def raw_reference_for(manifest):
-    reference = reference_for(manifest)
-    reference.update(
-        referenceType=LINUX_REFERENCE_TYPE,
-        clientPlatform="Linux",
-        metricPolicy=RAW_DELIVERY_POLICY,
-        actualSentBytes=6000000000,
-        actualReceivedBytes=5000000000,
-        deliveryRatio=5 / 6,
-        udpReceivedPackets=9800,
-    )
-    reference["allowedDifferences"] += [
-        "client-platform",
-        "client-tun-stack",
-        "client-scheduler",
-    ]
-    reference["observations"].update(realTUN=True, tunTrafficVerified=True)
     for field in REFERENCE_PLATFORM_FIELDS:
         reference["comparisonContext"][field] = "linux-" + field
+    reference["comparisonContext"]["tunKind"] = "linux-real-tun"
     reference["platformDifferences"] = {
         field: {
             "vole": manifest["comparisonContext"][field],
@@ -317,7 +319,7 @@ class MacFullAcceptanceTests(unittest.TestCase):
                     ],
                     "FAIL",
                 )
-                reference["observations"]["dnsValid"] = False
+                reference["observations"]["realTUN"] = False
                 self.assertFalse(
                     assess_window(
                         manifest, evidence, reference=reference, stage=policy
@@ -397,9 +399,9 @@ class MacFullAcceptanceTests(unittest.TestCase):
         for field, value in (
             ("metric", "rss"),
             ("peakBytes", MEMORY_LIMIT_BYTES + 1),
-            ("workerPID", 999),
+            ("extensionPID", 999),
             ("peakKind", "sampled_max"),
-            ("coreWorkerOnly", False),
+            ("scope", "standalone-core"),
             ("coverage", ["active"]),
         ):
             evidence = closed_evidence(manifest)
@@ -416,11 +418,12 @@ class MacFullAcceptanceTests(unittest.TestCase):
 
     def test_new_raw_reference_ignores_dns_supply_and_uses_only_sent_packets(self):
         manifest = example_manifest()
-        reference = raw_reference_for(manifest)
+        reference = reference_for(manifest)
         reference["observations"]["dnsValid"] = False
+        reference.pop("referenceQualificationPolicy")
         self.assertFalse(assess_protocol_reference(manifest, reference)["usable"])
         reference.update(
-            referenceQualificationPolicy="mihomo-actual-io-v1",
+            referenceQualificationPolicy=ACTUAL_IO_QUALIFICATION,
             udpPlannedPackets=12000,
             udpUnsentPackets=2000,
             dnsSupply={"planned": 60000, "sent": 59969, "unsent": 31},
@@ -455,8 +458,8 @@ class MacFullAcceptanceTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["dnsUnsentQueries"], 7)
         legacy = deepcopy(manifest)
         legacy["policy"].pop("senderAccounting")
-        self.assertNotEqual(scope_digest(legacy), scope_digest(manifest))
-        self.assertFalse(assess_window(legacy, evidence)["accepted"])
+        with self.assertRaises(ValueError):
+            assess_window(legacy, evidence)
         evidence["dns"]["completed"] -= 1
         self.assertEqual(
             assess_window(manifest, evidence)["gates"]["dns"]["status"], "FAIL"
@@ -464,7 +467,7 @@ class MacFullAcceptanceTests(unittest.TestCase):
 
     def test_raw_reference_never_waives_vole_processing_dns_or_memory(self):
         manifest = example_manifest()
-        reference = raw_reference_for(manifest)
+        reference = reference_for(manifest)
         for axis in ("processing", "dns", "memory"):
             with self.subTest(axis=axis):
                 evidence = closed_evidence(manifest)
@@ -479,7 +482,7 @@ class MacFullAcceptanceTests(unittest.TestCase):
                 self.assertEqual(assessment["gates"][axis]["status"], "FAIL")
                 self.assertFalse(assessment["accepted"])
         tcp_manifest = example_manifest(udp=False)
-        reference = raw_reference_for(tcp_manifest)
+        reference = reference_for(tcp_manifest)
         reference.pop("udpSentPackets")
         reference.pop("udpReceivedPackets")
         self.assertTrue(assess_protocol_reference(tcp_manifest, reference)["usable"])

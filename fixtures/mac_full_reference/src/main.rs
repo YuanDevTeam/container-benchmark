@@ -16,7 +16,7 @@ mod full_pacer;
 mod full_udp;
 #[path = "../../shared/generator_policy_observation.rs"]
 mod generator_policy_observation;
-mod socketpair;
+mod udp_io;
 
 use serde_json::{Value, json};
 use std::{
@@ -37,22 +37,6 @@ type BoxIo = Box<dyn AsyncReadWrite>;
 type Dialer =
     Arc<dyn Fn(usize) -> Pin<Box<dyn Future<Output = io::Result<BoxIo>> + Send>> + Send + Sync>;
 
-fn timer_scheduling_for_manifest(
-    manifest: &Value,
-    backend: critical_timer::Backend,
-    _dns_runtime: compound_dns::DnsRuntime,
-) -> io::Result<critical_timer::TimerScheduling> {
-    let scheduling = critical_timer::TimerScheduling::from_manifest(manifest)?;
-    if backend != critical_timer::Backend::Ordinary
-        || scheduling != critical_timer::TimerScheduling::Qos
-    {
-        return Err(io::Error::other(
-            "Linux reference requires explicit ordinary waits and inherited scheduling",
-        ));
-    }
-    Ok(scheduling)
-}
-
 fn input(path: &PathBuf) -> io::Result<Value> {
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
@@ -69,6 +53,7 @@ fn input(path: &PathBuf) -> io::Result<Value> {
     }
     if !cfg!(feature = "linux-reference")
         || value["mode"] != "off"
+        || value["workloadVersion"] != full_client::WORKLOAD_VERSION
         || value["referenceClient"] != "mihomo"
         || !matches!(
             value["referenceForProcessingMode"].as_str(),
@@ -155,11 +140,11 @@ async fn execute(manifest: &Value) -> io::Result<Value> {
             Ok(Box::new(stream) as BoxIo)
         })
     });
-    let (dns, dns_owner) = socketpair::Owner::bind(client, &[53000]).await?;
+    let (dns, dns_owner) = udp_io::Owner::bind(client, &[53000]).await?;
     let (business, business_owner) = if udp_ports.is_empty() {
         (None, None)
     } else {
-        match socketpair::Owner::bind_for_measurement(
+        match udp_io::Owner::bind_for_measurement(
             client,
             &udp_ports,
             manifest["referenceMeasurementPolicy"] == crate::full_client::RAW_REFERENCE_POLICY,

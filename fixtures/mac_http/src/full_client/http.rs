@@ -1548,7 +1548,6 @@ mod tests {
             reference: false,
             raw_reference: false,
             backend: crate::critical_timer::Backend::Ordinary,
-            scheduling: crate::critical_timer::TimerScheduling::Qos,
             policy: crate::generator_policy_observation::ThreadPolicy::Inherit,
             client_ipv4: std::net::Ipv4Addr::LOCALHOST,
         };

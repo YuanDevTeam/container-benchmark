@@ -13,9 +13,14 @@ from container_benchmark.mac_full_collect import (
 from container_benchmark.mac_full_inputs import full_flows
 from container_benchmark.mac_full_plan import (
     MEMORY_LIMIT_BYTES,
+    PACKET_PATH,
     manifest_for_profile,
 )
-from container_benchmark.mac_memory import FINAL_OBSERVATION_POINT
+from container_benchmark.mac_memory import (
+    FINAL_OBSERVATION_POINT,
+    MEMORY_COVERAGE,
+    PROCESS_SCOPE,
+)
 from container_benchmark.pressure_catalog import Profile
 
 
@@ -214,9 +219,8 @@ def fixture():
             "platform": "Darwin",
             "architecture": "arm64",
             "hostIdentity": {"os": "owned-Darwin"},
-            "socketpairFormat": "AF_INET-BE-prefix4",
             "environmentIdentity": {"runtime": "frozen"},
-            "queueIdentity": {"socketBuffers": 2097152},
+            "queueIdentity": {"mtu": 1500},
         },
         "inputVerification": {"before": True, "after": True},
         "portPreflightBeforeResources": True,
@@ -289,7 +293,7 @@ class MacFullCollectTests(unittest.TestCase):
         # Missing scheduling/readback evidence cannot inherit the good bodies.
         self.assertNotIn("ownerReceiptsValid", evidence["input"])
 
-    def test_exact_worker_kernel_memory_is_required_and_cpu_uses_actual_duration(self):
+    def test_exact_extension_kernel_memory_and_bidirectional_utun_are_required(self):
         public, manifest, record, _ = fixture()
         memory = {
             "schemaVersion": 1,
@@ -305,18 +309,25 @@ class MacFullCollectTests(unittest.TestCase):
             "returnedWords": 84,
             "finalObservation": True,
             "observationPoint": FINAL_OBSERVATION_POINT,
-            "fullExecToReapObserved": False,
+            "scope": PROCESS_SCOPE,
+            "coverage": list(MEMORY_COVERAGE),
         }
-        record["driver"]["coreProcess"] = {
+        record["driver"]["networkExtension"] = {
             "pid": 4242,
             "memory": memory,
-            "shutdown": {"processMemory": deepcopy(memory)},
             "usage": {
                 "userCPUMicros": 2000000,
                 "systemCPUMicros": 1000000,
                 "maxRSSBytes": 100 * 1024**2,
             },
             "actualWallSeconds": 75,
+        }
+        record["driver"]["tun"] = {
+            "kind": PACKET_PATH,
+            "interfaceName": "utun7",
+            "extensionPID": 4242,
+            "ingressPackets": 100,
+            "egressPackets": 99,
         }
         record["driver"]["parentSelfResources"] = {
             "userCPUMicros": 1000000,
@@ -325,17 +336,27 @@ class MacFullCollectTests(unittest.TestCase):
         record["driverProcess"] = {"elapsed_seconds": 80}
         evidence = collect(public, manifest, record)
         self.assertEqual(evidence["memory"]["peakBytes"], MEMORY_LIMIT_BYTES)
-        self.assertEqual(evidence["cpuReference"]["coreWorker"]["totalCPUSeconds"], 3)
+        self.assertTrue(evidence["identity"]["nativeTunVerified"])
+        self.assertEqual(evidence["identity"]["packetPath"], PACKET_PATH)
         self.assertEqual(
-            evidence["cpuReference"]["coreWorker"]["averagePercentOfOneCPU"], 4
+            evidence["cpuReference"]["networkExtension"]["totalCPUSeconds"], 3
+        )
+        self.assertEqual(
+            evidence["cpuReference"]["networkExtension"]["averagePercentOfOneCPU"], 4
         )
         self.assertEqual(
             evidence["cpuReference"]["generatorParent"]["averagePercentOfOneCPU"], 3.75
         )
-        record["driver"]["coreProcess"]["pid"] = 4243
+        record["driver"]["tun"]["egressPackets"] = 0
+        self.assertFalse(
+            collect(public, manifest, record)["identity"]["nativeTunVerified"]
+        )
+        record["driver"]["tun"]["egressPackets"] = 99
+        record["driver"]["networkExtension"]["pid"] = 4243
         invalid = collect(public, manifest, record)
         self.assertFalse(invalid["memory"]["available"])
         self.assertNotIn("peakBytes", invalid["memory"])
+        self.assertFalse(invalid["identity"]["nativeTunVerified"])
 
     def test_public_export_excludes_dynamic_tokens_keys_and_raw_runtime(self):
         public, manifest, record, build = fixture()

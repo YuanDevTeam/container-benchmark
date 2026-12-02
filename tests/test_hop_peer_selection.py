@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from container_benchmark import mac_full_peer, mac_full_runtime, pressure_peers
+from container_benchmark import mac_full_peer, pressure_peers
 from container_benchmark.inputs import sha256
 from container_benchmark.interop import native_peer_releases
 from container_benchmark.pressure_catalog import catalogue
@@ -53,8 +53,7 @@ class HopPeerSelectionTests(unittest.TestCase):
             )
             self.assertFalse((root / "hop-business").exists())
 
-    def test_rejects_each_historical_artifact_slot_before_allocating_origins(self):
-        selected = catalogue()["hysteria2-native-hop"]
+    def test_rejects_each_historical_artifact_slot(self):
         for name in (
             "hysteria2-hop-application",
             "hysteria2-hop-application-build.json",
@@ -64,22 +63,5 @@ class HopPeerSelectionTests(unittest.TestCase):
                 artifacts = root / "artifacts"
                 artifacts.mkdir()
                 (artifacts / name).write_bytes(b"synthetic historical slot")
-                with (
-                    patch.object(mac_full_runtime, "_run_root") as allocate,
-                    self.assertRaisesRegex(ValueError, "historical only"),
-                ):
-                    mac_full_runtime.run_window(
-                        root / "window",
-                        None,
-                        selected,
-                        "js",
-                        image=None,
-                        assets=None,
-                        revision=None,
-                        binary=None,
-                        binary_sha256=None,
-                        build_record=None,
-                        origin_build=None,
-                        peer_artifacts=artifacts,
-                    )
-                allocate.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "historical only"):
+                    mac_full_peer.reject_historical_hop_artifacts(artifacts)

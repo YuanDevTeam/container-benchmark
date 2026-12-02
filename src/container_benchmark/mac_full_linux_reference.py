@@ -371,7 +371,7 @@ def prepare_reference(
     """
     if (
         manifest.get("mode") not in ("js", "mixed")
-        or manifest.get("simulationProfile") != WORKLOAD_VERSION
+        or manifest.get("workloadVersion") != WORKLOAD_VERSION
     ):
         raise ValueError("reference requires a frozen new-scope js/mixed Mac manifest")
     if manifest.get("referenceClient") is not None:
@@ -1497,7 +1497,7 @@ def _measurement_facts(wrapper, manifest):
         "referenceMatchesPreparedInput": identity is not None
         and manifest.get("mode") == "off"
         and manifest.get("referenceClient") == "mihomo"
-        and manifest.get("simulationProfile") == WORKLOAD_VERSION
+        and manifest.get("workloadVersion") == WORKLOAD_VERSION
         and manifest.get("path") == "linux-real-tun"
         and wrapper.get("referenceDriverRunID") == identity["runID"]
         and driver.get("windowID") == identity["windowID"]

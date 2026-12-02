@@ -1,12 +1,12 @@
 //! Linux raw-reference HELLO control; strict Mac preparation stays in full_udp.
 use super::{Flow, HELLO_CREDIT, HELLO_DEADLINE, HelloCredit, Wire, error};
-use crate::socketpair::{UdpDatagram, UdpIo};
+use crate::udp_io::{UdpDatagram, UdpIo};
 use serde_json::{Value, json};
 use std::{future::Future, io, net::SocketAddr};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "hello_retry_tests.rs"]
 mod tests;
 

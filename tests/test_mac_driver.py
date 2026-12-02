@@ -1,6 +1,5 @@
 """Bounded driver identity and process cleanup checks using synthetic receipts."""
 
-import json
 import signal
 import tempfile
 import unittest
@@ -35,29 +34,6 @@ class MacDriverTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "source identity changed"),
             ):
                 mac_driver.verify_inputs(root, prepared)
-
-    def test_unlinked_or_mismatched_binary_never_has_production_identity(self):
-        value = mac_driver._build_identity(None, {}, Path("/unused"), "a" * 64)
-        self.assertIs(value["diagnosticOnly"], True)
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "build.json"
-            path.write_text(
-                json.dumps(
-                    {
-                        "source": {},
-                        "benchmarkSource": {},
-                        "binarySHA256": "b" * 64,
-                        "binaryPath": "/unused",
-                    }
-                )
-            )
-            with self.assertRaisesRegex(ValueError, "build record differs"):
-                mac_driver._build_identity(
-                    path,
-                    {"source": {}, "benchmarkSource": {}},
-                    Path("/unused"),
-                    "a" * 64,
-                )
 
     def test_group_is_checked_after_dead_leader_and_escalation_is_exact(self):
         leader = SimpleNamespace(pid=23456, returncode=0, poll=Mock(return_value=0))

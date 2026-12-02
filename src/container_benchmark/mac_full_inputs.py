@@ -20,7 +20,13 @@ from .bench_tls import stage_tls
 from .geodata import contains_ip, selection_statistics, witnesses
 from .inputs import save, sha256, source_identity
 from .mac_driver import _private_text, _root, _save_private
-from .mac_full_plan import HTTP_FAMILIES, WORKLOAD_VERSION, digest, manifest_for_profile
+from .mac_full_plan import (
+    HTTP_FAMILIES,
+    PACKET_PATH,
+    WORKLOAD_VERSION,
+    digest,
+    manifest_for_profile,
+)
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 from .port_budget import validate_case_ports, validate_profiles_ports
 
@@ -30,16 +36,12 @@ DEFAULT_PORTS = {
     "plain": 28201,
     "tlsH1": 28202,
     "tlsH2": 28203,
-    "geoIPReject": 28204,
     "udpBase": 28300,
     "dns": 24004,
 }
 CONTROLLER_PORT = 29090
 GUEST_ROOT = "/run/benchmark/inputs"
-SCOPE = (
-    "macOS Core/socketpair simulated TUN with owned Linux origin/peer VMs; "
-    "separate from real-TUN, Network Extension and physical-device acceptance"
-)
+SCOPE = "macOS packet tunnel Network Extension with owned Linux VM endpoints"
 
 
 def _private_ipv4(value):
@@ -445,8 +447,6 @@ def prepare(
         "dnsNonce": hashlib.sha256((run_id + driver_window_id).encode()).hexdigest()[
             :16
         ],
-        "geoIPRejectIPv4": geo["ip_positive"][4],
-        "geoIPRejectPort": selected_ports["geoIPReject"],
         "dnsExpectedIPv4": "192.0.2.254",
     }
     carrier = {
@@ -467,9 +467,9 @@ def prepare(
         "operation": "pressure",
         "kind": "text",
         "transport": "http-https-udp-full",
-        "simulationProfile": WORKLOAD_VERSION,
-        "path": "socketpair",
-        "serverBackend": "container",
+        "workloadVersion": WORKLOAD_VERSION,
+        "path": PACKET_PATH,
+        "serverBackend": "native-linux-vm",
         "offeredMbps": 1000,
         "flows": 64,
         "bodyBytes": 65536,
@@ -478,9 +478,9 @@ def prepare(
         "diagnostic": preflight_only,
         "preflightOnly": preflight_only,
         "mitmEnabled": True,
-        "generatorThreadPolicy": "user-interactive",
-        "generatorTimerBackend": "darwin-critical",
-        "generatorTimerScheduling": "time-constraint",
+        "generatorThreadPolicy": "inherit",
+        "generatorTimerBackend": "ordinary",
+        "generatorTimerScheduling": "qos",
         "generatorDnsRuntime": "dedicated",
         "targets": targets,
         "fullFlows": flows,
@@ -512,7 +512,7 @@ def prepare(
         "coreConfigFile": str(root / "core-config.json"),
         "outputFile": str(root / "driver-result.json"),
         "measurementBarrierFile": str(root / "measurement-barrier.json"),
-        "fixtureClientIPv4": "127.0.0.1",
+        "fixtureClientIPv4": "198.18.0.2",
         "acceptanceManifestFile": str(root / "acceptance-manifest.json"),
     }
     node_name = proxy_node["name"] if proxy_node is not None else "DIRECT"
@@ -555,7 +555,6 @@ def prepare(
         "tun": {
             "enable": True,
             "mtu": 1500,
-            "file-descriptor": 0,
             "auto-route": False,
             "auto-detect-interface": False,
             "dns-hijack": ["198.18.0.1:53"],
@@ -606,7 +605,7 @@ def prepare(
         "schemaVersion": 1,
         "runID": run_id,
         "scope": SCOPE,
-        "simulationProfile": WORKLOAD_VERSION,
+        "workloadVersion": WORKLOAD_VERSION,
         "source": source_record,
         "benchmarkSource": benchmark_record,
         "profileID": profile.name,
@@ -616,8 +615,8 @@ def prepare(
         "status": "PREPARED_NOT_MEASURED",
         "diagnostic": preflight_only,
         "preflightOnly": preflight_only,
-        "path": "socketpair",
-        "serverBackend": "container",
+        "path": PACKET_PATH,
+        "serverBackend": "native-linux-vm",
         "ports": selected_ports,
         "acceptanceManifest": public,
         "acceptanceManifestSHA256": frozen["acceptance-manifest.json"],
@@ -685,7 +684,7 @@ def prepare(
             "status": "NOT_RUN",
             "scope": (
                 "user-authorized protocol transport reference; "
-                "separate from Mac socketpair backend"
+                "separate from the macOS Network Extension"
             ),
         },
     }

@@ -1,15 +1,20 @@
-"""Darwin Core-worker footprint acceptance, separate from wait4 RSS diagnostics."""
+"""Validate the Network Extension's final Mach footprint receipt."""
 
 from __future__ import annotations
 
 from .memory_policy import assess_memory
 
-FINAL_OBSERVATION_POINT = "after-core-stop-destroy-and-observer-join-before-exit-reply"
+FINAL_OBSERVATION_POINT = "after-core-stop-destroy-and-observer-join"
 TASK_VM_INFO_REV3_WORDS = 84
-SCOPE = (
-    "Core worker kernel lifetime through its final observation after Core "
-    "stop/destroy and observer join; excludes parent/client/origin/peer and "
-    "reply serialization/process exit tail; not whole-NE memory"
+PROCESS_SCOPE = "network-extension-process"
+MEMORY_COVERAGE = (
+    "initialization",
+    "active",
+    "drain",
+    "core-stop",
+    "core-destroy",
+    "observer-join",
+    "final-kernel-read",
 )
 
 
@@ -23,34 +28,32 @@ def _uint(value, *, positive=False):
     )
 
 
-def evaluate(core, *, qualified, applicable=True):
-    """Require a final self-observation bound to the actual reaped worker PID.
-
-    Missing/invalid footprint remains unknown. Neither RSS nor optional phase
-    snapshots can replace this evidence, including when old reports are read.
-    """
-    core = _mapping(core)
-    memory = _mapping(core.get("memory"))
-    shutdown = _mapping(core.get("shutdown"))
-    usage = _mapping(core.get("usage"))
+def evaluate(extension, *, qualified, applicable=True):
+    """Require a kernel lifetime peak from the full provider process."""
+    extension = _mapping(extension)
+    memory = _mapping(extension.get("memory"))
+    usage = _mapping(extension.get("usage"))
     pid, current, peak = (
-        core.get("pid"),
+        extension.get("pid"),
         memory.get("currentBytes"),
         memory.get("lifetimePeakBytes"),
     )
     words = memory.get("returnedWords")
+    coverage = memory.get("coverage")
     checks = {
         "schema": type(memory.get("schemaVersion")) is int
         and memory["schemaVersion"] == 1,
         "metric": memory.get("metric") == "physical_footprint"
         and memory.get("unit") == "bytes",
-        "workerIdentity": _uint(pid, positive=True)
+        "scope": memory.get("scope") == PROCESS_SCOPE,
+        "extensionIdentity": _uint(pid, positive=True)
         and memory.get("processID") == pid
         and type(memory.get("processID")) is int,
+        "coverage": isinstance(coverage, list)
+        and all(isinstance(phase, str) for phase in coverage)
+        and set(MEMORY_COVERAGE) <= set(coverage),
         "finalObservation": memory.get("finalObservation") is True
-        and memory.get("observationPoint") == FINAL_OBSERVATION_POINT
-        and memory.get("fullExecToReapObserved") is False,
-        "shutdownCopy": bool(memory) and memory == shutdown.get("processMemory"),
+        and memory.get("observationPoint") == FINAL_OBSERVATION_POINT,
         "machSuccess": type(memory.get("machStatus")) is int
         and memory["machStatus"] == 0,
         "fieldCoverage": type(words) is int and words >= TASK_VM_INFO_REV3_WORDS,
@@ -71,7 +74,7 @@ def evaluate(core, *, qualified, applicable=True):
             "peakBytes": peak,
             "currentBytes": current,
             "peakKind": "kernel_lifetime",
-            "scope": SCOPE,
+            "scope": PROCESS_SCOPE,
             "source": "TASK_VM_INFO.ledger_phys_footprint_peak",
             "processID": pid,
         },
@@ -88,7 +91,8 @@ def evaluate(core, *, qualified, applicable=True):
         "gateMet": assessment["gateMet"],
         "metric": "physical_footprint",
         "unit": "bytes",
-        "scope": SCOPE,
+        "scope": PROCESS_SCOPE,
+        "coverage": coverage if valid else None,
         "peakBytes": peak if valid else None,
         "currentBytes": current if valid else None,
         "limitBytes": assessment["limitBytes"],
@@ -99,6 +103,6 @@ def evaluate(core, *, qualified, applicable=True):
             "unit": "bytes",
             "diagnosticOnly": True,
             "peakBytes": rss if _uint(rss, positive=True) else None,
-            "scope": "Darwin wait4 exact Core worker exec-to-reap lifetime max RSS",
+            "scope": PROCESS_SCOPE,
         },
     }

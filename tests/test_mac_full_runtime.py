@@ -4,7 +4,6 @@ import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch, sentinel
 
 from container_benchmark import mac_full_runtime as subject
@@ -164,14 +163,20 @@ def observation_record():
         "preflightOnly": True,
         "driverProcess": {"processID": 100, "joined": True, "exit_code": 0},
         "driver": {
-            "childPid": 101,
-            "coreProcess": {"pid": 101},
-            "packetFixture": {
-                "socketpairBuffers": {"owned": True},
-                "packetsToCore": 20,
-                "packetsFromCore": 20,
+            "networkExtension": {
+                "pid": 101,
+                "freshWindow": True,
+                "joined": True,
+                "disconnected": True,
+                "forcedTermination": False,
             },
-            "resourcesOK": True,
+            "tun": {
+                "kind": "macos-ne-utun",
+                "interfaceName": "utun55",
+                "extensionPID": 101,
+                "ingressPackets": 20,
+                "egressPackets": 20,
+            },
             "client": {
                 "status": "PREFLIGHT_PASSED",
                 "owners": {"joined": True},
@@ -217,42 +222,6 @@ def attach_without_files(record, manifest, *, actual_sends=False):
 
 
 class MacFullRuntimeOwnerTests(unittest.TestCase):
-    def test_51_ports_reject_before_root_resolution_directory_or_origin(self):
-        profile = SimpleNamespace(
-            name="too-many",
-            backend="custom",
-            case={"node_overrides": {"ports": "25000-25050"}},
-        )
-        with (
-            patch.object(subject, "_run_root") as root,
-            patch.object(subject, "Path") as path,
-            patch.object(subject, "Origin") as origin,
-            patch.object(subject, "LinuxGuest") as guest,
-            patch.object(subject, "ServerGuest") as server,
-            self.assertRaisesRegex(ValueError, "exceeds 50"),
-        ):
-            subject.run_window(
-                "/unused/scratch",
-                "/unused/source",
-                profile,
-                "mixed",
-                image=sentinel.image,
-                assets="/unused/assets",
-                revision="a" * 40,
-                binary="/unused/driver",
-                binary_sha256="b" * 64,
-                build_record={},
-                origin_build={},
-                peer_artifacts="/unused/peers",
-            )
-        root.assert_not_called()
-        path.assert_not_called()
-        path.return_value.resolve.assert_not_called()
-        path.return_value.mkdir.assert_not_called()
-        origin.assert_not_called()
-        guest.assert_not_called()
-        server.assert_not_called()
-
     def test_origin_stop_failure_still_exits_exact_guest_with_original_exception(self):
         guest = MagicMock()
         guest.record = {"joined": False}
@@ -328,7 +297,13 @@ class MacFullAttachedObservationsTests(unittest.TestCase):
 
 class PrivateCleanupTests(unittest.TestCase):
     def test_conclusion_failure_or_live_vm_preserves_private_material(self):
-        for condition in ("live-vm", "live-reference", "persist-failed", "all-joined"):
+        for condition in (
+            "live-ne",
+            "live-vm",
+            "live-reference",
+            "persist-failed",
+            "all-joined",
+        ):
             with (
                 self.subTest(condition=condition),
                 tempfile.TemporaryDirectory() as directory,
@@ -348,6 +323,13 @@ class PrivateCleanupTests(unittest.TestCase):
                         "joined": True,
                         "processGroupEmpty": True,
                     },
+                    "driver": {
+                        "networkExtension": {
+                            "joined": condition != "live-ne",
+                            "disconnected": condition != "live-ne",
+                            "forcedTermination": False,
+                        },
+                    },
                     "peer": {"joined": True},
                     "dnsRelay": {"joined": True},
                     "referenceExecution": {
@@ -356,7 +338,7 @@ class PrivateCleanupTests(unittest.TestCase):
                     "diagnosticCheck": {"checks": {"finite": True}},
                 }
                 prepared = {
-                    "simulationProfile": "test",
+                    "workloadVersion": "test",
                     "acceptanceManifest": {"windowID": "direct::js"},
                 }
                 bound = {"actualExecutionContext": {}, "windowID": "direct::js"}

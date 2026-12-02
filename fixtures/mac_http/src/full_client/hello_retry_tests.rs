@@ -1,9 +1,8 @@
 //! Scripted I/O controls for the real Linux raw HELLO preparation operation.
 use super::*;
-#[cfg(all(test, target_os = "linux", feature = "linux-reference"))]
 mod memory_tests {
     use super::*;
-    use crate::socketpair::UdpDatagram;
+    use crate::udp_io::UdpDatagram;
     use std::{
         collections::{BTreeMap, BTreeSet, VecDeque},
         future::{Future, pending, poll_fn},

@@ -2,7 +2,7 @@
 use crate::{
     full_pacer::{Admission, Slot},
     generator_policy_observation::{FreshOwnedThreadRole, OwnedThreadStartReceipt, ThreadPolicy},
-    socketpair::{UdpIo, UdpSendScratch, UdpSender},
+    udp_io::{UdpIo, UdpSendScratch, UdpSender},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,22 +35,6 @@ const FINAL_ROUND_SLICE_WALL_LIMIT: Duration = Duration::from_micros(12);
 #[cfg(feature = "linux-reference")]
 #[path = "full_client/hello_retry.rs"]
 mod hello_retry;
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "full_udp_scratch_tests.rs"]
-mod scratch_path_tests;
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "full_udp_tail_idle_tests.rs"]
-mod tail_idle_tests;
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "full_udp_remote_fairness_tests.rs"]
-mod remote_fairness_tests;
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "full_udp_fixed_drain_tests.rs"]
-mod fixed_drain_controls;
 
 fn error(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
@@ -218,7 +202,7 @@ impl HelloCredit {
         &mut self,
         wire: &Wire,
         flows: &[Flow],
-        packet: &crate::socketpair::UdpDatagram,
+        packet: &crate::udp_io::UdpDatagram,
     ) -> io::Result<()> {
         let (kind, status, id, sequence) = wire.parse(&packet.payload).map_err(|cause| {
             self.invalid += 1;
@@ -539,21 +523,6 @@ impl SenderRow {
         row["ownedTransmitRegistration"] = json!(self.transmit_registered);
         row
     }
-}
-
-pub(crate) fn sender_job(
-    sender: UdpSender,
-    wire: Wire,
-    flow: Flow,
-    slots: mpsc::Receiver<Slot>,
-    admission: Arc<Admission>,
-    start: Instant,
-    active_end: Instant,
-    stop: CancellationToken,
-) -> SenderJob {
-    sender_job_planned(
-        sender, wire, flow, slots, admission, start, active_end, stop, None,
-    )
 }
 
 pub(crate) fn sender_job_planned(
@@ -1696,48 +1665,6 @@ mod sender_runtime_tests {
 }
 
 #[cfg(test)]
-#[cfg(target_os = "macos")]
-mod udp_ipc_test_support {
-    use super::*;
-    use std::os::unix::net::UnixDatagram;
-
-    const FRAME_BYTES: usize = 4 + 20 + 8 + PAYLOAD_BYTES;
-    pub(super) fn peers(fill: bool) -> io::Result<(UdpSender, UnixDatagram, usize, bool)> {
-        let (left, right) = UnixDatagram::pair()?;
-        left.set_nonblocking(true)?;
-        right.set_nonblocking(true)?;
-        let mut filled = 0;
-        let mut blocked = false;
-        if fill {
-            for _ in 0..4096 {
-                // Exactly match this real business frame's datagram length.
-                match left.send(&[0xfe; FRAME_BYTES]) {
-                    Ok(FRAME_BYTES) => filled += 1,
-                    Ok(_) => {
-                        return Err(io::Error::new(io::ErrorKind::WriteZero, "partial IPC fill"));
-                    }
-                    Err(error)
-                        if error.kind() == io::ErrorKind::WouldBlock
-                            || error.raw_os_error() == Some(libc::ENOBUFS) =>
-                    {
-                        blocked = true;
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        let peer = Arc::new(tokio::net::UnixDatagram::from_std(left)?);
-        Ok((
-            crate::socketpair::sender_for_registered_test_peer(peer),
-            right,
-            filled,
-            blocked,
-        ))
-    }
-}
-
-#[cfg(test)]
 mod tail_observation_tests {
     use super::*;
 
@@ -2154,9 +2081,9 @@ mod tests {
         }
     }
 
-    fn hello_ack(wire: &Wire, flow: &Flow, sequence: u32) -> crate::socketpair::UdpDatagram {
+    fn hello_ack(wire: &Wire, flow: &Flow, sequence: u32) -> crate::udp_io::UdpDatagram {
         let payload = wire.packet(4, flow.flow, sequence)[..HEADER_BYTES].to_vec();
-        crate::socketpair::UdpDatagram::new(flow.destination(sequence), flow.source(), payload)
+        crate::udp_io::UdpDatagram::new(flow.destination(sequence), flow.source(), payload)
     }
 
     #[test]
@@ -2209,139 +2136,5 @@ mod tests {
             .unwrap();
         assert_eq!(credit.acknowledged, 1);
         assert_eq!(credit.invalid, 3);
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod owned_transmit_registration_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // The parent reactor is never polled during actual sender execution.
-    // This test uses only existing business-job APIs, so it is old-API RED-capable.
-    #[test]
-    fn real_business_senders_recover_capacity_without_parent_reactor_progress() {
-        let parent = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (sender, receiver, filled, blocked) = {
-            let _entered = parent.enter();
-            super::udp_ipc_test_support::peers(true).unwrap()
-        };
-        let wire = Wire::new("owned-tx-reactor", &"ab".repeat(32)).unwrap();
-        let peer_wire = wire.clone();
-        let finished = Arc::new(AtomicBool::new(false));
-        let peer_finished = finished.clone();
-        let (release, gate) = std::sync::mpsc::sync_channel(1);
-        let peer = std::thread::spawn(move || -> io::Result<_> {
-            gate.recv_timeout(Duration::from_secs(2))
-                .map_err(|_| error("memory drain gate expired"))?;
-            let end = std::time::Instant::now() + Duration::from_secs(2);
-            let mut fill_records = 0;
-            let mut records = Vec::with_capacity(8);
-            let mut buffer = [0; 1600];
-            loop {
-                match receiver.recv(&mut buffer) {
-                    Ok(1232) if buffer[..1232].iter().all(|byte| *byte == 0xfe) => {
-                        fill_records += 1
-                    }
-                    Ok(1232) => {
-                        let packet = vole_netstack::parse_udp_packet_view(&buffer[4..1232])
-                            .ok_or_else(|| error("invalid memory business frame"))?;
-                        let (kind, flag, flow, sequence) = peer_wire.parse(packet.payload)?;
-                        if kind != 1 || flag != 0 || records.len() >= 8 {
-                            return Err(error("unexpected memory business record"));
-                        }
-                        records.push((packet.source, packet.destination, flow, sequence));
-                    }
-                    Ok(_) => return Err(error("unexpected memory frame size")),
-                    Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {
-                        if peer_finished.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if std::time::Instant::now() >= end {
-                            return Err(error("memory peer drain expired"));
-                        }
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(cause) => return Err(cause),
-                }
-            }
-            records.sort_unstable_by_key(|row| row.2);
-            Ok((receiver, fill_records, records))
-        });
-        let stop = CancellationToken::new();
-        let start = Instant::now() - Duration::from_millis(1);
-        let active_end = start + Duration::from_secs(2);
-        let mut jobs = Vec::with_capacity(8);
-        for flow in 48..56 {
-            let (publisher, slots) = mpsc::channel(64);
-            publisher
-                .try_send(Slot {
-                    sequence: 0,
-                    scheduled_ns: 0,
-                })
-                .unwrap();
-            drop(publisher);
-            let admission = Arc::new(Admission {
-                ready: AtomicBool::new(false),
-                terminal: AtomicBool::new(false),
-            });
-            jobs.push(sender_job(
-                sender.clone(),
-                wire.clone(),
-                Flow {
-                    flow,
-                    branch: if flow < 52 { "hit" } else { "miss" }.into(),
-                    direction: "up".into(),
-                    client_ipv4: Ipv4Addr::LOCALHOST,
-                    origin: Ipv4Addr::new(10, 0, 0, 2),
-                    base_port: 24000,
-                    destinations: 64,
-                },
-                slots,
-                admission,
-                start,
-                active_end,
-                stop.clone(),
-            ));
-        }
-        let group = SenderGroup::start(jobs, stop, ThreadPolicy::Inherit);
-        let released = release.send(());
-        let join_runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (rows, owner) = join_runtime.block_on(group.finish());
-        finished.store(true, Ordering::Release);
-        let peer_joined = peer.join();
-        drop(sender);
-        drop(join_runtime);
-        drop(parent);
-        // Both native IO owners and runtimes have joined/dropped before verdicts.
-        let (receiver, actual_fill, actual) = peer_joined.unwrap().unwrap();
-        drop(receiver);
-        assert!(released.is_ok() && blocked && filled > 0);
-        assert_eq!(actual_fill, filled);
-        assert_eq!(actual.len(), 8);
-        for (index, (source, destination, flow, sequence)) in actual.into_iter().enumerate() {
-            assert_eq!(flow, 48 + index);
-            assert_eq!(sequence, 0);
-            assert_eq!(
-                source,
-                SocketAddr::from((Ipv4Addr::LOCALHOST, 54000 + flow as u16))
-            );
-            assert_eq!(
-                destination,
-                SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 24000))
-            );
-        }
-        assert_eq!(owner["healthy"], true);
-        assert_eq!(owner["nativeThreadJoined"], true);
-        assert_eq!(rows.len(), 8);
-        assert!(rows.iter().all(|row| row["sentPackets"] == 1
-            && row["sendErrors"] == 0
-            && row["slotAccountingConserved"] == true));
     }
 }

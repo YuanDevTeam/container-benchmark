@@ -565,7 +565,24 @@ def run_window(
     return record
 
 
-def _planned_proxy_queue(modes, execution_round, *, preflight_only, start_at=None):
+def _window_ids(value):
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(not isinstance(item, str) for item in value)
+    ):
+        raise ValueError(
+            "--window-selection requires a nonempty JSON array of window IDs"
+        )
+    identifiers = set(value)
+    if len(identifiers) != len(value):
+        raise ValueError("--window-selection contains duplicate window IDs")
+    return identifiers
+
+
+def _planned_proxy_queue(
+    modes, execution_round, *, preflight_only, start_at=None, window_ids=None
+):
     plan = build_plan()
     if execution_round is not None and not 1 <= execution_round <= len(plan["rounds"]):
         raise ValueError(f"--round must be between 1 and {len(plan['rounds'])}")
@@ -576,6 +593,14 @@ def _planned_proxy_queue(modes, execution_round, *, preflight_only, start_at=Non
         and row["processingMode"] in modes
         and (execution_round is None or row["executionRound"] == execution_round)
     ]
+    if window_ids is not None:
+        available = {f"{profile}::{mode}" for profile, mode, _, _ in selected}
+        if unknown := window_ids - available:
+            raise ValueError(
+                "--window-selection includes windows outside the selected plan: "
+                + ", ".join(sorted(unknown))
+            )
+        selected = [row for row in selected if f"{row[0]}::{row[1]}" in window_ids]
     skipped = []
     if start_at is not None:
         for index, (profile, mode, _, _) in enumerate(selected):
@@ -710,7 +735,7 @@ def _run_queue(root, queue, summaries, execute):
                 summaries[-1] = summary
             save(root / "summary.json", summaries)
             print(json.dumps(summary), flush=True)
-            if invalid:
+            if invalid or (summary.get("httpRetry") or {}).get("repeated") is True:
                 return 1
             if first_attempt is not None or not summary["httpPrematureTerminations"]:
                 break
@@ -745,7 +770,9 @@ def main(argv=None):
     selection.add_argument("--first-round", action="store_true")
     selection.add_argument("--round", dest="execution_round", type=int)
     selection.add_argument("--all-rounds", action="store_true")
-    parser.add_argument("--start-at", metavar="PROFILE::MODE")
+    window_selection = parser.add_mutually_exclusive_group()
+    window_selection.add_argument("--start-at", metavar="PROFILE::MODE")
+    window_selection.add_argument("--window-selection", type=Path, metavar="PATH")
     parser.add_argument("--resume-from", type=Path)
     parser.add_argument("--peer-artifacts", type=Path)
     parser.add_argument("--reference-build", type=Path)
@@ -754,8 +781,8 @@ def main(argv=None):
     batch = args.first_round or args.execution_round is not None or args.all_rounds
     if args.resume_from is not None and not batch:
         parser.error("--resume-from requires --first-round, --round, or --all-rounds")
-    if args.start_at is not None and not batch:
-        parser.error("--start-at requires --first-round, --round, or --all-rounds")
+    if (args.start_at is not None or args.window_selection is not None) and not batch:
+        parser.error("--start-at and --window-selection require a batch selection")
     profiles = catalogue()
     modes = (args.mode,) if args.mode else ("js", "mixed")
     skipped_prefix = []
@@ -766,6 +793,9 @@ def main(argv=None):
                 1 if args.first_round else args.execution_round,
                 preflight_only=args.preflight_only,
                 start_at=args.start_at,
+                window_ids=_window_ids(_json(args.window_selection))
+                if args.window_selection is not None
+                else None,
             )
         except ValueError as error:
             parser.error(str(error))

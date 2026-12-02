@@ -260,8 +260,10 @@ def build_origin(root, image):
     return record
 
 
-def stage_peer_artifacts(source, destination, *, expected_inventory=None):
-    """Place the supplied peer inputs inside this window's guest mount."""
+def stage_peer_artifacts(
+    source, destination, *, expected_inventory=None, selected_names=None
+):
+    """Validate the supplied inventory and stage the selected guest inputs."""
     source = Path(source).resolve(strict=True)
     entries = []
     for path in source.iterdir():
@@ -272,10 +274,12 @@ def stage_peer_artifacts(source, destination, *, expected_inventory=None):
         entries.append(path)
     if not entries:
         raise ValueError("peer artifact inputs must not be empty")
-    if expected_inventory is not None and {path.name for path in entries} != set(
-        expected_inventory
-    ):
+    names = {path.name for path in entries}
+    if expected_inventory is not None and names != set(expected_inventory):
         raise ValueError("peer artifact inventory changed before staging")
+    selected = names if selected_names is None else set(selected_names)
+    if not selected or not selected <= names:
+        raise ValueError("peer artifact selection must name supplied input files")
     destination = Path(destination)
     destination.mkdir(mode=0o700)
     for path in sorted(entries):
@@ -285,10 +289,12 @@ def stage_peer_artifacts(source, destination, *, expected_inventory=None):
             else expected_inventory[path.name]
         )
         target = destination / path.name
-        # A relative link into a shared host cache escapes LinuxGuest's mount.
-        # Executables also need private inodes for the existing VirtioFS rule.
-        materialize_readonly_input(path, target)
-        if sha256(target) != expected or sha256(path) != expected:
+        should_stage = path.name in selected
+        if should_stage:
+            # Relative links into the shared cache escape LinuxGuest's mount.
+            # Executables need private inodes for the existing VirtioFS rule.
+            materialize_readonly_input(path, target)
+        if (should_stage and sha256(target) != expected) or sha256(path) != expected:
             raise ValueError("peer executable changed while staging")
 
 

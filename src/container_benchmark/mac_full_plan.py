@@ -220,7 +220,9 @@ def build_plan(profiles=None) -> dict:
     if not selected or len(set(names)) != len(names):
         raise ValueError("plan requires a nonempty unique profile selection")
     groups, manifests = [], []
-    for group_id, profiles_in_group in enumerate(profile_batches(selected), 1):
+    for group_id, profiles_in_group in enumerate(
+        profile_batches(selected, isolated_at_end=False), 1
+    ):
         group_windows = [
             manifest_for_profile(profile, mode, group_id=group_id)
             for profile in profiles_in_group

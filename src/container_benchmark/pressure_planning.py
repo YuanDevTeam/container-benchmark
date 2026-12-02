@@ -53,12 +53,14 @@ def protocol_family(profile: Profile) -> str:
     raise ValueError(f"missing pressure protocol for profile {profile.name!r}")
 
 
-def profile_batches(profiles: Iterable[Profile]) -> Iterator[list[Profile]]:
+def profile_batches(
+    profiles: Iterable[Profile], *, isolated_at_end: bool = True
+) -> Iterator[list[Profile]]:
     """Group by first protocol appearance and preserve each protocol's order.
 
     Validate the full selection before yielding. Each group contains at most ten
-    variants of one proxy protocol. Known preparation-sensitive profiles remain
-    singleton groups after all ordinary groups.
+    variants of one proxy protocol. Preparation-sensitive profiles remain
+    singleton groups at the end of the queue or of their own protocol.
     """
     families: dict[str, list[Profile]] = {}
     isolated = []
@@ -68,8 +70,13 @@ def profile_batches(profiles: Iterable[Profile]) -> Iterator[list[Profile]]:
             isolated.append(profile)
         else:
             family.append(profile)
-    for family in families.values():
+    for protocol, family in families.items():
         for offset in range(0, len(family), MAX_PROFILES_PER_GROUP):
             yield family[offset : offset + MAX_PROFILES_PER_GROUP]
-    for profile in isolated:
-        yield [profile]
+        if not isolated_at_end:
+            for profile in isolated:
+                if protocol_family(profile) == protocol:
+                    yield [profile]
+    if isolated_at_end:
+        for profile in isolated:
+            yield [profile]

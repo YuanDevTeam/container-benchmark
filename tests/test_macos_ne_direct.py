@@ -73,6 +73,44 @@ class NativeProxyQueueTests(unittest.TestCase):
                 ("js",), 1, preflight_only=False, start_at="vless-xhttp-reality::mixed"
             )
 
+    def test_window_selection_runs_only_requested_coordinates_with_preflights(self):
+        windows = [
+            row
+            for row in build_plan()["windows"]
+            if row["profileID"] != "direct" and row["executionRound"] == 1
+        ]
+        first = windows[1]
+        second = next(row for row in windows if row["groupID"] != first["groupID"])
+        selected = direct._window_ids([second["windowID"], first["windowID"]])
+        queue, skipped = direct._planned_proxy_queue(
+            ("js", "mixed"), 1, preflight_only=False, window_ids=selected
+        )
+        self.assertEqual(skipped, [])
+        self.assertEqual(
+            queue,
+            [
+                (preflight, row["profileID"], row["processingMode"], row["groupID"], 1)
+                for row in (first, second)
+                for preflight in (True, False)
+            ],
+        )
+
+    def test_window_selection_rejects_ambiguous_or_retired_windows(self):
+        for invalid in (None, {}, [], [42], ["direct::js"] * 2):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "--window-selection"),
+            ):
+                direct._window_ids(invalid)
+        for invalid in ("direct::js", "vless-v2ray-h2-plain::js", "vless::mixed"):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "outside the selected plan"),
+            ):
+                direct._planned_proxy_queue(
+                    ("js",), 1, preflight_only=False, window_ids={invalid}
+                )
+
     def test_resume_preserves_only_passes_with_exact_coordinates(self):
         queue, _ = direct._planned_proxy_queue(("js",), 1, preflight_only=False)
         first_preflight, first_pass, first_failure = queue[:3]
@@ -186,6 +224,70 @@ class NativeProxyQueueTests(unittest.TestCase):
                     source, root / "staged", expected_inventory=inventory
                 )
 
+    def test_staging_only_materializes_explicit_inputs(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            source = root / "official"
+            source.mkdir()
+            names = {"caddy", "mihomo", "xray", "peer-build.json", "tuic-server"}
+            for name in names:
+                (source / name).write_text(name)
+            inventory = proxy.artifact_inventory(source)
+            staged = root / "staged"
+            selected_names = names - {"tuic-server"}
+            direct.mac_full_runtime.stage_peer_artifacts(
+                source,
+                staged,
+                expected_inventory=inventory,
+                selected_names=selected_names,
+            )
+            self.assertEqual(
+                proxy.artifact_inventory(staged),
+                {name: inventory[name] for name in selected_names},
+            )
+
+            full = root / "full"
+            direct.mac_full_runtime.stage_peer_artifacts(
+                source, full, expected_inventory=inventory
+            )
+            self.assertEqual(proxy.artifact_inventory(full), inventory)
+
+    def test_staging_still_checks_unselected_artifacts(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            source = root / "official"
+            source.mkdir()
+            (source / "mihomo").write_text("selected")
+            unused = source / "tuic-server"
+            unused.write_text("unselected")
+            inventory = proxy.artifact_inventory(source)
+
+            def stage(destination):
+                direct.mac_full_runtime.stage_peer_artifacts(
+                    source,
+                    destination,
+                    expected_inventory=inventory,
+                    selected_names={"mihomo"},
+                )
+
+            (source / "additional").write_text("unexpected")
+            with self.assertRaisesRegex(ValueError, "inventory changed"):
+                stage(root / "extra")
+            (source / "additional").unlink()
+
+            unused.unlink()
+            unused.mkdir()
+            with self.assertRaisesRegex(ValueError, "regular input files"):
+                stage(root / "shape")
+            unused.rmdir()
+            unused.touch()
+            with self.assertRaisesRegex(ValueError, "bounded executable input size"):
+                stage(root / "size")
+
+            unused.write_text("changed digest")
+            with self.assertRaisesRegex(ValueError, "changed while staging"):
+                stage(root / "digest")
+
 
 class NativeHttpRetryTests(unittest.TestCase):
     js = (False, "test-proxy", "js", 2, 1)
@@ -274,14 +376,13 @@ class NativeHttpRetryTests(unittest.TestCase):
                 rows if performance_passed else [rows[1]],
             )
 
-    def test_repeated_termination_continues_same_round_and_stops_before_next(self):
+    def test_repeated_termination_stops_before_the_next_window(self):
         with tempfile.TemporaryDirectory() as directory, patch("builtins.print"):
             root = Path(directory)
             execute = Mock(
                 side_effect=[
                     self.measurement(terminal=True),
                     self.measurement(terminal=True),
-                    self.measurement(),
                 ]
             )
             rows = []
@@ -289,11 +390,11 @@ class NativeHttpRetryTests(unittest.TestCase):
             self.assertEqual(direct._run_queue(root, queue, rows, execute), 1)
             self.assertEqual(
                 [call.args[1] for call in execute.call_args_list],
-                [self.js, self.js, self.mixed],
+                [self.js, self.js],
             )
             self.assertIs(rows[0]["httpRetry"]["repeated"], True)
             self.assertFalse(rows[0]["formalGatePassed"])
-            self.assertTrue(rows[1]["formalGatePassed"])
+            self.assertEqual(len(rows), 1)
             next_execute = Mock(return_value=self.measurement())
             resumed = direct._resume_passes(rows, queue)
             resumed_root = root / "resumed"
@@ -303,7 +404,7 @@ class NativeHttpRetryTests(unittest.TestCase):
             )
             self.assertEqual(
                 [call.args[1] for call in next_execute.call_args_list],
-                [self.js, self.later],
+                [self.js, self.mixed, self.later],
             )
 
     def test_invalid_attempt_stops_without_more_retries_or_windows(self):

@@ -121,7 +121,10 @@ def serving(
     root = Path(root)
     samples = witnesses(assets, positive="www.qq.com")
     mac_full_runtime.stage_peer_artifacts(
-        peer_artifacts, root / "artifacts", expected_inventory=peer_artifact_inventory
+        peer_artifacts,
+        root / "artifacts",
+        expected_inventory=peer_artifact_inventory,
+        selected_names={Path(path).name for path in peer_executables},
     )
     with mac_full_peer.serving(
         root,

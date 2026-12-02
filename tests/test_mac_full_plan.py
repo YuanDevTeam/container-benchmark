@@ -31,9 +31,13 @@ class MacFullPlanTests(unittest.TestCase):
             [len(row["groupIDs"]) for row in plan["rounds"]], [5, 5, 5, 5, 5, 2]
         )
         self.assertEqual(
-            [len(row["windowIDs"]) for row in plan["rounds"]], [82, 100, 54, 70, 40, 4]
+            [len(row["windowIDs"]) for row in plan["rounds"]], [82, 100, 42, 68, 52, 6]
         )
-        self.assertEqual(plan["groups"][-1]["profileIDs"], ["vless-xray-xhttp-h3-smux"])
+        vless_groups = [
+            group for group in plan["groups"] if group["protocolFamily"] == "vless"
+        ]
+        self.assertEqual(vless_groups, plan["groups"][1 : 1 + len(vless_groups)])
+        self.assertEqual(vless_groups[-1]["profileIDs"], ["vless-xray-xhttp-h3-smux"])
         for group in plan["groups"]:
             self.assertLessEqual(len(group["profileIDs"]), 10)
         identifiers = [row["windowID"] for row in plan["windows"]]

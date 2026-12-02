@@ -3,7 +3,6 @@
 import contextlib
 import io
 import json
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -171,56 +170,6 @@ class InteropTests(unittest.TestCase):
         self.assertEqual(case, original)
         self.assertEqual(case["probe_options"]["udp_target"], "origin.fixture.invalid")
 
-    def test_daily_cache_does_not_refresh_today_and_rejects_corruption(self):
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch.object(lab, "CACHE", Path(directory)),
-        ):
-            prepare = Mock(
-                side_effect=lambda staging: (
-                    (staging / "binary").write_bytes(b"official"),
-                    {"identity": "latest"},
-                )[1]
-            )
-            cached, identity = lab.daily("example", prepare)
-            self.assertEqual(lab.daily("example", prepare)[1], identity)
-            self.assertEqual(prepare.call_count, 1)
-            (cached / "binary").write_bytes(b"corrupted")
-            lab.daily("example", prepare)
-            self.assertEqual(prepare.call_count, 2)
-
-    def test_daily_rust_check_reuses_an_archive_matching_the_new_official_manifest(
-        self,
-    ):
-        with tempfile.TemporaryDirectory() as directory:
-            cache = Path(directory)
-            (cache / "rust").mkdir()
-            archive = cache / "rust/rust.tar.xz"
-            with tarfile.open(archive, "w:xz") as package:
-                entry = tarfile.TarInfo("rust-1.99.0-" + lab.TARGET + "/install.sh")
-                entry.size = 3
-                package.addfile(entry, io.BytesIO(b"sdk"))
-            checksum = lab.sha256(archive)
-
-            def download(url, path, *, limit):
-                self.assertTrue(url.endswith("channel-rust-stable.toml"))
-                path.write_text(
-                    '[pkg.rust]\nversion = "1.99.0 stable"\n'
-                    f"[pkg.rust.target.{lab.TARGET}]\navailable = true\n"
-                    'xz_url = "https://static.rust-lang.org/dist/official.tar.xz"\n'
-                    f'xz_hash = "{checksum}"\n'
-                )
-
-            with (
-                patch.object(lab, "CACHE", cache),
-                patch.object(lab, "download", side_effect=download) as fetched,
-            ):
-                cached, identity = lab.official_rust()
-            self.assertEqual(fetched.call_count, 1)
-            self.assertEqual(identity["archive_sha256"], checksum)
-            self.assertEqual(lab.sha256(cached / "rust.tar.xz"), checksum)
-            self.assertEqual(identity["installer_files"], [entry.name])
-
     def test_capability_variants_are_current_and_ss_has_no_native_udp_fallback(self):
         cases = interop.cases(interop.PROTOCOLS)
         self.assertEqual(sum(bool(case.get("upgrade")) for case in cases), 6)
@@ -254,17 +203,6 @@ class InteropTests(unittest.TestCase):
             )["udp-relay-mode"],
             "quic",
         )
-
-    def test_cache_does_not_follow_symlink_or_relative_paths(self):
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch.object(lab, "CACHE", Path(directory)),
-        ):
-            entry = Path(directory) / "example"
-            entry.mkdir()
-            lab.save(entry / "identity.json", {"files": {"../outside": "a" * 64}})
-            with self.assertRaisesRegex(ValueError, "single-level"):
-                lab.daily("example", Mock())
 
     def test_safe_reasons_never_copy_native_error_or_credentials(self):
         self.assertEqual(

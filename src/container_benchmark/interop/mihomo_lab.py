@@ -9,10 +9,8 @@ import platform as platform
 import re
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import time
-import tomllib
 import urllib.request
 import uuid
 from datetime import datetime
@@ -108,102 +106,11 @@ def download(url, path, *, limit=768 * 1024**2):
         raise ValueError("official dependency download was empty")
 
 
-def daily(name, prepare):
-    """Check once per local calendar day; stale/partial artifacts never pass."""
-    CACHE.mkdir(parents=True, exist_ok=True)
-    if CACHE.is_symlink() or CACHE.parent.is_symlink():
-        raise ValueError("interop cache must not use a symlink")
-    directory = CACHE / name
-    metadata = directory / "identity.json"
-    if directory.is_symlink() or metadata.is_symlink():
-        raise ValueError("interop cache entry must not use a symlink")
-    today = datetime.now().astimezone().date().isoformat()
-    if metadata.is_file():
-        record = json.loads(metadata.read_text())
-        if not isinstance(record.get("files"), dict) or any(
-            Path(filename).name != filename or (directory / filename).is_symlink()
-            for filename in record["files"]
-        ):
-            raise ValueError("interop cached files must be regular single-level names")
-        if record.get("checked_day") == today and all(
-            (directory / filename).is_file()
-            and sha256(directory / filename) == checksum
-            for filename, checksum in record.get("files", {}).items()
-        ):
-            return directory, record
-    staging = Path(tempfile.mkdtemp(prefix="refresh-", dir=CACHE))
-    try:
-        record = prepare(staging)
-        record.update(
-            checked_day=today,
-            files={
-                path.name: sha256(path) for path in staging.iterdir() if path.is_file()
-            },
-        )
-        save(staging / "identity.json", record)
-        if directory.exists():
-            if directory.is_symlink() or directory.parent != CACHE:
-                raise ValueError("shared cache path is not owned")
-            shutil.rmtree(directory)
-        staging.replace(directory)
-        return directory, record
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
-
-
 def official_mihomo(root):
     """Use the canonical release cache shared with comparison clients."""
     from ..releases import prepare_binary
 
     return prepare_binary(Path(root) / "artifacts")["identity"]
-
-
-def official_rust():
-    def prepare(staging):
-        manifest = staging / "channel.toml"
-        download(
-            "https://static.rust-lang.org/dist/channel-rust-stable.toml",
-            manifest,
-            limit=4 * 1024**2,
-        )
-        data = tomllib.loads(manifest.read_text())
-        target = data["pkg"]["rust"]["target"][TARGET]
-        if target["available"] is not True or not target["xz_url"].startswith(
-            "https://static.rust-lang.org/dist/"
-        ):
-            raise ValueError("official Rust stable target unavailable")
-        archive = staging / "rust.tar.xz"
-        cached = CACHE / "rust/rust.tar.xz"
-        if (
-            cached.is_file()
-            and not cached.is_symlink()
-            and sha256(cached) == target["xz_hash"]
-        ):
-            shutil.copyfile(cached, archive)
-        else:
-            download(target["xz_url"], archive)
-        if sha256(archive) != target["xz_hash"]:
-            raise ValueError("official Rust archive checksum mismatch")
-        version = data["pkg"]["rust"]["version"].split()[0]
-        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-            raise ValueError("official Rust stable version is invalid")
-        with tarfile.open(archive, "r:xz") as package:
-            installer_files = [
-                member.name
-                for member in package.getmembers()
-                if member.isfile()
-                and Path(member.name).parent == Path(f"rust-{version}-{TARGET}")
-            ]
-        return {
-            "version": version,
-            "target": TARGET,
-            "archive_root": f"rust-{version}-{TARGET}",
-            "archive_sha256": target["xz_hash"],
-            "installer_files": installer_files,
-        }
-
-    return daily("rust-" + TARGET, prepare)
 
 
 def owned_network():

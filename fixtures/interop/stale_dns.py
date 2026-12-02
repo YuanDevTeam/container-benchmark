@@ -248,7 +248,8 @@ def management(oracle, udp, lock):
                 value = oracle.snapshot()
             self.reply(200, value)
 
-    return http.server.HTTPServer(("0.0.0.0", PORT), Handler)
+    address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
+    return http.server.HTTPServer((address, PORT), Handler)
 
 
 def main():
@@ -258,10 +259,10 @@ def main():
         raise RuntimeError("owned Linux stale DNS origin required")
     root = Path(sys.argv[1])
     fixture = _json(root / "stale-fixture.json")
-    oracle = Oracle(fixture["consumer"])
+    oracle = Oracle(fixture["source"])
     lock = threading.Lock()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
-        server.bind(("0.0.0.0", PORT))
+        server.bind((os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0"), PORT))
         server.settimeout(0.05)
         with management(oracle, server, lock) as control:
             threading.Thread(target=control.serve_forever, daemon=True).start()

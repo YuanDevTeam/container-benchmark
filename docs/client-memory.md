@@ -4,7 +4,7 @@
 
 | 客户端 | 政策 | owner与正式指标 |
 | --- | --- | --- |
-| macOS模拟 | `budget`，≤45MiB（47,185,920字节，含等值） | 独立Core worker的Mach `physical_footprint`内核lifetime峰 |
+| macOS 真机 NE | `budget`，≤45MiB（47,185,920字节，含等值） | 整个测试 NE 进程的 Mach `physical_footprint` 内核 lifetime 峰 |
 | iOS／tvOS真机 | 相同预算 | whole NE的footprint，不使用前台App或RSS替代 |
 | Linux | `informational`，无数值门槛 | 实际Core PID的RSS/HWM，保留来源、范围与缺失状态 |
 | Android（接口预留） | `informational` | Emulator guest的进程RSS/HWM、阶段PSS等，非宿主模拟器进程内存 |
@@ -25,7 +25,7 @@ Apple的Mach字段`phys_footprint`在报告中沿用`physical_footprint`名称�
 
 观测事实与政策分别保存。当前值、采样最大值、内核lifetime高水位保持独立，使用bytes并注明来源API、owner、实际观测覆盖和缺失原因；sampled max不能改名成kernel peak。多个进程的峰值之和不是同一时刻的客户端总峰值，RSS也可能重复计算共享页。
 
-Android／Windows的provider预留只返回显式未实现／不支持状态；本次不启动AVD、VM或容器，不承诺Wintun/WinRT VPN已具备容器能力。后续实现时必须先核验实际平台和真实TUN能力，再安排压力验证。
+Android／Windows 的内存 provider 在本分支只返回未实现／不支持状态。
 
 ## 报告与恢复
 

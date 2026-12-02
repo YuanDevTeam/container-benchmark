@@ -20,9 +20,20 @@ from .bench_tls import stage_tls
 from .geodata import contains_ip, selection_statistics, witnesses
 from .inputs import save, sha256, source_identity
 from .mac_driver import _private_text, _root, _save_private
-from .mac_full_plan import HTTP_FAMILIES, WORKLOAD_VERSION, digest, manifest_for_profile
+from .mac_full_plan import (
+    HTTP_FAMILIES,
+    LINUX_PACKET_PATH,
+    PACKET_PATH,
+    digest,
+    manifest_for_profile,
+)
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
-from .port_budget import validate_case_ports, validate_profiles_ports
+from .port_budget import (
+    masque_dns_port,
+    realm_fixed_ports,
+    validate_case_ports,
+    validate_profiles_ports,
+)
 
 BRANCHES = ("hit", "miss")
 DEFAULT_PORTS = {
@@ -30,15 +41,14 @@ DEFAULT_PORTS = {
     "plain": 28201,
     "tlsH1": 28202,
     "tlsH2": 28203,
-    "geoIPReject": 28204,
     "udpBase": 28300,
     "dns": 24004,
 }
 CONTROLLER_PORT = 29090
 GUEST_ROOT = "/run/benchmark/inputs"
-SCOPE = (
-    "macOS Core/socketpair simulated TUN with owned Linux origin/peer VMs; "
-    "separate from real-TUN, Network Extension and physical-device acceptance"
+SCOPE = "macOS packet tunnel Network Extension with owned Linux VM endpoints"
+NATIVE_HOP_ACK_PROFILES = frozenset(
+    {"hysteria2-native-hop", "hysteria2-native-hop-salamander"}
 )
 
 
@@ -62,7 +72,9 @@ def _branch_addresses(value):
     return dict.fromkeys(BRANCHES, _private_ipv4(value))
 
 
-def _realm_endpoint_roles(profile, node, feature_ports, expected_sources):
+def _realm_endpoint_roles(
+    profile, node, feature_ports, expected_sources, proxy_endpoint_ipv4
+):
     """Verify this owned Realm factory's fixed dependencies, never punch ports.
 
     Its primary server:port is deliberately unreachable. The independent
@@ -92,12 +104,10 @@ def _realm_endpoint_roles(profile, node, feature_ports, expected_sources):
     options = node.get("realm-opts")
     if not isinstance(options, dict) or options.get("enable") is not True:
         raise ValueError("Realm node requires its selected active control options")
-    base = case.get("pressure_aux_base", 36000)
-    # The complete profile preflight has already bounded this auxiliary base.
-    control, stun = base + 2, base + 3
-    peer = expected_sources["hit"]
+    control, stun = realm_fixed_ports(case)
+    peer = _private_ipv4(proxy_endpoint_ipv4 or expected_sources["hit"])
     if (
-        expected_sources["miss"] != peer
+        expected_sources["miss"] != expected_sources["hit"]
         or options.get("realm-id") != case["id"]
         or options.get("server-url") != f"https://{peer}:{control}"
         or options.get("stun-servers") != [f"{peer}:{stun}"]
@@ -108,10 +118,37 @@ def _realm_endpoint_roles(profile, node, feature_ports, expected_sources):
         "inactiveFallback": {"server": "203.0.113.250", "port": 1},
         # Ephemeral guest addresses belong to the hashed execution inputs.
         # Semantic scope identities retain their verified role and fixed port.
+        "businessListener": {"owner": "owned-peer", "port": case["port"]},
         "control": {"scheme": "https", "owner": "owned-peer", "port": control},
         "stun": [{"owner": "owned-peer", "port": stun}],
-        "fixedCandidateCoverage": "declared-listener-and-control-only",
+        "fixedCandidateCoverage": "declared-listener-control-and-stun",
         "negotiatedBusinessEndpoints": "REQUIRES_RUNTIME_PROOF",
+    }
+
+
+def _masque_dns_endpoint_roles(profile, node, source):
+    """Bind the selected node's one optional in-tunnel resolver."""
+    if profile.backend != "masque":
+        return None
+    case = profile.case or {}
+    if not case.get("node_dns"):
+        if "dns" in node or "remote-dns-resolve" in node:
+            raise ValueError("MASQUE node does not declare an owned resolver")
+        return None
+    port = masque_dns_port(case)
+    address = f"{_private_ipv4(source)}:{port}"
+    scheme = "udp" if case.get("connect_ip") else "tcp"
+    endpoint = address if scheme == "udp" else "tcp://" + address
+    if (
+        node.get("type") != "masque"
+        or node.get("port") != case["port"]
+        or node.get("remote-dns-resolve") is not True
+        or node.get("dns") != [endpoint]
+    ):
+        raise ValueError("MASQUE DNS differs from the owned peer resolver")
+    return {
+        "kind": "owned-masque-node-dns-v1",
+        "dns": {"scheme": scheme, "owner": "owned-peer", "port": port},
     }
 
 
@@ -174,7 +211,7 @@ def full_flows(public_manifest):
     return result
 
 
-def http_policy(mode, targets, flows, window_id):
+def http_policy(mode, targets, flows):
     """Two original-URL-selected body phases, using the existing native API.
 
     POST upload bodies are processed on request; GET download bodies on response.
@@ -183,12 +220,18 @@ def http_policy(mode, targets, flows, window_id):
     """
     if mode not in ("js", "mixed"):
         raise ValueError("full processing requires js or mixed")
-    authorities = []
+    origins = []
     for target in targets:
         scheme = "http" if target["family"] == "http-plain" else "https"
-        authorities.append(re.escape(f"{scheme}://{target['host']}:{target['port']}"))
-    prefix = "^(?:" + "|".join(authorities) + ")/v1/data/" + re.escape(window_id) + "/"
-    native, scripts = [], []
+        origins.append(f"{scheme}://{target['host']}:{target['port']}")
+    prefix = (
+        "^(?:"
+        + "|".join(map(re.escape, origins))
+        # The origin ledger validates the exact per-window nonce. Matching its
+        # shape here keeps the plugin bytes identical across platform runs.
+        + ")/v1/data/w[0-9a-f]{32}/"
+    )
+    rules = []
     for phase, direction, native_header, js_header in (
         ("request", "up", "X-Benchmark-Request-Native", "X-Benchmark-Request-JS"),
         ("response", "down", "X-Benchmark-Native", "X-Benchmark-JS"),
@@ -198,27 +241,7 @@ def http_policy(mode, targets, flows, window_id):
             for row in flows
             if row["family"] != "udp" and row["direction"] == direction
         ]
-        selector = {
-            "url": prefix + "(?:" + "|".join(identifiers) + ")/[0-9]+(?:\\?.*)?$",
-            "match": "regex",
-        }
-        if mode == "mixed":
-            native.extend(
-                [
-                    selector
-                    | {
-                        "action": phase + "-header-set",
-                        "header": native_header,
-                        "value": "native-v1",
-                    },
-                    selector
-                    | {
-                        "action": phase + "-body-replace",
-                        "search": "a",
-                        "replacement": "b",
-                    },
-                ]
-            )
+        selector = prefix + "(?:" + "|".join(identifiers) + ")/[0-9]+(?:\\?.*)?$"
         guard = ""
         if mode == "mixed":
             guard = (
@@ -246,30 +269,20 @@ def http_policy(mode, targets, flows, window_id):
             + json.dumps(witness)
             + ']}], body: {kind: "text", data: data}}; }'
         )
-        scripts.append(
-            selector
-            | {
-                "name": "owned-full-" + phase + "-transform",
-                "phase": phase,
-                "body": "text",
-                "source": source,
+        actions = {"js": {"body": "text", "source": source}}
+        if mode == "mixed":
+            actions["headers"] = [{"set": {native_header: "native-v1"}}]
+            actions["body"] = [{"replace": {"search": "a", "replacement": "b"}}]
+        rules.append(
+            {
+                "id": "owned-full-" + phase + "-transform",
+                "match": {"url-regex": selector},
+                phase: actions,
             }
         )
     return {
-        "http-ports": sorted(
-            {row["port"] for row in targets if row["family"] == "http-plain"}
-        ),
-        "rewrite": {"enabled": bool(native), "rules": native},
-        "http-scripts": {"enabled": True, "scripts": scripts},
-        "mitm": {
-            "enabled": True,
-            "domains": [
-                {"pattern": name} for name in sorted({row["host"] for row in targets})
-            ],
-            "ports": sorted(
-                {row["port"] for row in targets if row["family"] != "http-plain"}
-            ),
-        },
+        "name": "Vole Full Pressure",
+        "targets": [{"origins": origins, "rules": rules}],
     }
 
 
@@ -284,10 +297,18 @@ def prepare(
     origin_ipv4,
     expected_origin_source_ipv4,
     proxy_node=None,
+    proxy_endpoint_ipv4=None,
     dns_upstream,
+    dns_socket_priority=None,
+    controller_port=CONTROLLER_PORT,
     ports=None,
     guest_root=GUEST_ROOT,
     preflight_only=False,
+    group_id=1,
+    native_hop_ack_witness=False,
+    packet_path=PACKET_PATH,
+    linux_dns_source_ipv4=None,
+    weak_network=False,
 ):
     """Freeze one fresh full window; resource execution belongs to its caller."""
     # The complete profile budget is checked before even validating a destination
@@ -295,16 +316,39 @@ def prepare(
     profile_ports = validate_profiles_ports([profile])[profile.name]
     if type(preflight_only) is not bool:
         raise ValueError("preflight_only must be an explicit boolean")
-    public = manifest_for_profile(profile, mode)
+    if type(native_hop_ack_witness) is not bool or (
+        native_hop_ack_witness
+        and (
+            preflight_only
+            or packet_path != PACKET_PATH
+            or profile.backend != "hysteria2"
+            or profile.name not in NATIVE_HOP_ACK_PROFILES
+        )
+    ):
+        raise ValueError(
+            "native-hop ACK witness requires a formal macOS HY2 hop window"
+        )
+    if type(controller_port) is not int or not 1024 <= controller_port <= 65535:
+        raise ValueError("controller requires a private nonprivileged loopback port")
+    public = manifest_for_profile(
+        profile,
+        mode,
+        group_id=group_id,
+        packet_path=packet_path,
+        weak_network=weak_network,
+    )
     flows = full_flows(public)
     origins = _branch_addresses(origin_ipv4)
     expected_sources = _branch_addresses(expected_origin_source_ipv4)
+    linux = packet_path == LINUX_PACKET_PATH
+    if linux != (linux_dns_source_ipv4 is not None):
+        raise ValueError("Linux DNS requires the exact owned client source IPv4")
     if not isinstance(dns_upstream, (tuple, list)) or len(dns_upstream) != 2:
-        raise ValueError("DNS requires an explicit owned relay endpoint")
+        raise ValueError("DNS requires an explicit owned transport endpoint")
     dns_host, dns_port = dns_upstream
     dns_host = _private_ipv4(dns_host)
     if type(dns_port) is not int or not 1 <= dns_port <= 65535:
-        raise ValueError("DNS relay port must be in 1..65535")
+        raise ValueError("DNS transport port must be in 1..65535")
     if guest_root != GUEST_ROOT or str(PurePosixPath(guest_root)) != guest_root:
         raise ValueError(
             "guest inputs must use the explicit /run/benchmark/inputs mount"
@@ -314,7 +358,7 @@ def prepare(
     if (profile.name == "direct") != (proxy_node is None):
         raise ValueError("each proxy profile requires its actual staged node")
     node_ports = ()
-    realm_roles = None
+    endpoint_roles = None
     if proxy_node is not None:
         if (
             not isinstance(proxy_node, dict)
@@ -323,11 +367,15 @@ def prepare(
         ):
             raise ValueError("staged proxy node requires its actual name")
         node_ports = validate_case_ports(proxy_node)
-        realm_roles = _realm_endpoint_roles(
-            profile, proxy_node, node_ports, expected_sources
+        endpoint_roles = _realm_endpoint_roles(
+            profile, proxy_node, node_ports, expected_sources, proxy_endpoint_ipv4
         )
-        if realm_roles is not None:
-            node_ports = (realm_roles["control"]["port"],)
+        if endpoint_roles is not None:
+            node_ports = (
+                endpoint_roles["businessListener"]["port"],
+                endpoint_roles["control"]["port"],
+                endpoint_roles["stun"][0]["port"],
+            )
         elif "port" in proxy_node:
             port = proxy_node["port"]
             if (
@@ -338,11 +386,21 @@ def prepare(
                 raise ValueError("staged node requires a concrete primary port")
             if port:
                 node_ports = (*node_ports, port)
+        if profile.backend == "masque":
+            if expected_sources["hit"] != expected_sources["miss"]:
+                raise ValueError("MASQUE requires a common owned peer resolver")
+            endpoint_roles = _masque_dns_endpoint_roles(
+                profile, proxy_node, expected_sources["hit"]
+            )
+            if endpoint_roles is not None:
+                node_ports = (*node_ports, endpoint_roles["dns"]["port"])
         if not node_ports or not set(node_ports) <= set(profile_ports):
             raise ValueError(
                 "actual proxy candidates differ from the pre-resource preflight"
             )
     selected_ports = _ports(ports, (*profile_ports, *node_ports))
+    if linux and (dns_host, dns_port) != (origins["hit"], selected_ports["dns"]):
+        raise ValueError("Linux pressure DNS must use its owned CN origin")
     root = _root(root, new=True)
     source_record = source_identity(Path(source))
     benchmark_record = source_identity(BENCHMARK_ROOT)
@@ -366,7 +424,9 @@ def prepare(
         raise ValueError("owned origin IPv4 must be outside the full CN GeoIP category")
     names = {"hit": geo["domain_positive"], "miss": geo["domain_negative"]}
     run_id, driver_window_id = uuid.uuid4().hex, "w" + uuid.uuid4().hex
+    dns_nonce = hashlib.sha256((run_id + driver_window_id).encode()).hexdigest()[:16]
     window_token = secrets.token_hex(32)
+    controller_token = secrets.token_hex(32)
     tokens = {branch: secrets.token_hex(32) for branch in BRANCHES}
     if origins["hit"] == origins["miss"]:
         tokens["miss"] = tokens["hit"]
@@ -427,6 +487,7 @@ def prepare(
             "prepare_route_hold_ms": 250,
             "output_dir": "/run/benchmark/origin-" + branch + "-result",
             "ready_file": "/run/benchmark/origin-" + branch + "-ready.json",
+            **({"weak_network": True} if weak_network else {}),
         }
         path = root / "origins" / (branch + ".json")
         _save_private(path, origin_config)
@@ -454,6 +515,15 @@ def prepare(
         # The fixture validates this answer but never sends business to this IP.
         "pressure_address": "192.0.2.254",
     }
+    if dns_socket_priority is not None:
+        dns_config["socket_priority"] = dns_socket_priority
+    if linux:
+        dns_config["pressure_receipt"] = {
+            "run_id": run_id,
+            "nonce": dns_nonce,
+            "source_ipv4": _private_ipv4(linux_dns_source_ipv4),
+            "result_path": "/run/benchmark/dns-origin-result.json",
+        }
     _save_private(root / "dns-origin.json", dns_config)
     _save_private(root / "dns-config.json", dns_config)
     compound = {
@@ -462,20 +532,25 @@ def prepare(
         "h1Port": selected_ports["tlsH1"],
         "h2Port": selected_ports["tlsH2"],
         "dnsServerPort": selected_ports["dns"],
-        "dnsQPS": 1000,
-        "dnsNonce": hashlib.sha256((run_id + driver_window_id).encode()).hexdigest()[
-            :16
-        ],
-        "geoIPRejectIPv4": geo["ip_positive"][4],
-        "geoIPRejectPort": selected_ports["geoIPReject"],
+        "dnsQPS": public["workload"]["dns"]["qps"],
+        "dnsNonce": dns_nonce,
         "dnsExpectedIPv4": "192.0.2.254",
     }
     carrier = {
-        "kind": "mac-owned-dns-udp-relay-v1",
+        "kind": "linux-owned-dns-origin-v1" if linux else "mac-owned-dns-udp-relay-v1",
         "frontAddress": [dns_host, dns_port],
         "backendAddress": [origins["hit"], selected_ports["dns"]],
-        "fixtureSHA256": sha256(FIXTURE_ROOT / "workload/dns_relay.py"),
-        "scope": "owned relay to explicitly configured isolated DNS owner",
+        **(
+            {"sourceIPv4": dns_config["pressure_receipt"]["source_ipv4"]}
+            if linux
+            else {}
+        ),
+        "fixtureSHA256": sha256(
+            FIXTURE_ROOT / "workload" / ("dns_origin.py" if linux else "dns_relay.py")
+        ),
+        "scope": "direct DNS to the isolated CN origin owner"
+        if linux
+        else "owned relay to explicitly configured isolated DNS owner",
     }
     manifest = {
         "schemaVersion": 1,
@@ -488,20 +563,27 @@ def prepare(
         "operation": "pressure",
         "kind": "text",
         "transport": "http-https-udp-full",
-        "simulationProfile": WORKLOAD_VERSION,
-        "path": "socketpair",
-        "serverBackend": "container",
-        "offeredMbps": 1000,
+        "workloadVersion": public["workloadVersion"],
+        **({"weakNetwork": public["weakNetwork"]} if weak_network else {}),
+        "path": packet_path,
+        **(
+            {"executionDriver": "linux-vole"}
+            if packet_path == LINUX_PACKET_PATH
+            else {}
+        ),
+        "serverBackend": "native-linux-vm",
+        "offeredMbps": public["workload"]["rateMbps"],
         "flows": 64,
         "bodyBytes": 65536,
-        "seconds": 60,
-        "drainSeconds": 10,
+        "seconds": public["workload"]["activeSeconds"],
+        "drainSeconds": public["workload"]["drainSeconds"],
         "diagnostic": preflight_only,
         "preflightOnly": preflight_only,
+        **({"nativeHopAckWitness": True} if native_hop_ack_witness else {}),
         "mitmEnabled": True,
-        "generatorThreadPolicy": "user-interactive",
-        "generatorTimerBackend": "darwin-critical",
-        "generatorTimerScheduling": "time-constraint",
+        "generatorThreadPolicy": "inherit",
+        "generatorTimerBackend": "ordinary",
+        "generatorTimerScheduling": "qos",
         "generatorDnsRuntime": "dedicated",
         "targets": targets,
         "fullFlows": flows,
@@ -533,13 +615,16 @@ def prepare(
         "coreConfigFile": str(root / "core-config.json"),
         "outputFile": str(root / "driver-result.json"),
         "measurementBarrierFile": str(root / "measurement-barrier.json"),
-        "fixtureClientIPv4": "127.0.0.1",
+        "fixtureClientIPv4": "198.18.0.2",
         "acceptanceManifestFile": str(root / "acceptance-manifest.json"),
+        "controllerPort": controller_port,
+        "controllerToken": controller_token,
     }
     node_name = proxy_node["name"] if proxy_node is not None else "DIRECT"
     config = {
         "log-level": "silent",
-        "external-controller": f"127.0.0.1:{CONTROLLER_PORT}",
+        "external-controller": f"127.0.0.1:{controller_port}",
+        "secret": controller_token,
         "geodata-mode": True,
         "geo-auto-update": False,
         "ipv6": False,
@@ -576,7 +661,6 @@ def prepare(
         "tun": {
             "enable": True,
             "mtu": 1500,
-            "file-descriptor": 0,
             "auto-route": False,
             "auto-detect-interface": False,
             "dns-hijack": ["198.18.0.1:53"],
@@ -596,14 +680,16 @@ def prepare(
     if proxy_node is not None:
         config["proxies"] = [deepcopy(proxy_node)]
         manifest["proxyNodeName"] = node_name
+    plugin = json.dumps(http_policy(mode, targets, flows))
     _save_private(
         root / "core-config.json",
         {
             "config": config,
-            "httpConfig": http_policy(mode, targets, flows, driver_window_id),
+            "httpPluginYaml": plugin,
             "dataDir": str(root),
             "httpContext": {
-                "baseDir": str(root),
+                "mitmEnabled": True,
+                "rewriteEnabled": True,
                 "ca": {
                     "certificate": _private_text(root / "tls/mitm-ca.pem"),
                     "privateKey": _private_text(root / "tls/mitm-ca.key"),
@@ -623,8 +709,10 @@ def prepare(
     prepared = {
         "schemaVersion": 1,
         "runID": run_id,
-        "scope": SCOPE,
-        "simulationProfile": WORKLOAD_VERSION,
+        "scope": "Linux Vole CLI with real TUN and owned Linux VM endpoints"
+        if packet_path == LINUX_PACKET_PATH
+        else SCOPE,
+        "workloadVersion": public["workloadVersion"],
         "source": source_record,
         "benchmarkSource": benchmark_record,
         "profileID": profile.name,
@@ -634,8 +722,8 @@ def prepare(
         "status": "PREPARED_NOT_MEASURED",
         "diagnostic": preflight_only,
         "preflightOnly": preflight_only,
-        "path": "socketpair",
-        "serverBackend": "container",
+        "path": packet_path,
+        "serverBackend": "native-linux-vm",
         "ports": selected_ports,
         "acceptanceManifest": public,
         "acceptanceManifestSHA256": frozen["acceptance-manifest.json"],
@@ -665,11 +753,12 @@ def prepare(
         "inputMount": {"hostRoot": str(root), "guestRoot": guest_root},
         "frozenInputs": frozen,
         "inputsSHA256": digest(frozen),
+        "httpPluginSHA256": hashlib.sha256(plugin.encode()).hexdigest(),
         "proxyPorts": {
             "declaredCandidates": list(profile_ports),
             "actualCandidates": sorted(set(node_ports)),
             "maximumCandidatePorts": 50,
-            **({"endpointRoles": realm_roles} if realm_roles is not None else {}),
+            **({"endpointRoles": endpoint_roles} if endpoint_roles is not None else {}),
         },
         "geoData": {
             "revision": revision,
@@ -685,6 +774,11 @@ def prepare(
         "dnsBackend": {
             "kind": "owned-full-dns-origin-v1",
             "fixtureSHA256": sha256(FIXTURE_ROOT / "workload/dns_origin.py"),
+            **(
+                {"socketPriority": dns_socket_priority}
+                if dns_socket_priority is not None
+                else {}
+            ),
         },
         "buildIdentityStatus": "PENDING_EXPLICIT_BINARY_AND_BUILD_RECORD",
         "runtimeRequirements": {
@@ -694,7 +788,7 @@ def prepare(
             else "UNAVAILABLE_SHARED_ORIGIN_IPV4",
             "controllerCNAndOtherRoutes": "REQUIRES_RUNTIME_PROOF",
             "activeOriginReceiptsAndStopJoin": "REQUIRES_RUNTIME_PROOF",
-            "ttcPolicyAndEventPeriod": "REQUIRES_NATIVE_OWNER_RECEIPTS",
+            "pacingOwnerLifecycle": "REQUIRES_NATIVE_OWNER_RECEIPTS",
         },
         "reference": {
             "backend": "linux",
@@ -703,7 +797,7 @@ def prepare(
             "status": "NOT_RUN",
             "scope": (
                 "user-authorized protocol transport reference; "
-                "separate from Mac socketpair backend"
+                "separate from the macOS Network Extension"
             ),
         },
     }

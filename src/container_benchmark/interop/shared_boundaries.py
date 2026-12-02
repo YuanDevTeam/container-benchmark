@@ -17,6 +17,7 @@ import sys
 import time
 from pathlib import Path
 
+from ..server_vm import watch_server_files
 from . import mihomo_interop as reference
 from . import security_wrappers as security
 from .hysteria2_interop import _client_identity
@@ -322,7 +323,7 @@ def carrier_observation(probe, fixture, firewall, record):
             ),
             (
                 "controlled_carrier",
-                lambda: carrier_witness(fixture["peer"], fixture["consumer"]),
+                lambda: carrier_witness(fixture["peer"], fixture["source"]),
             ),
         ):
             try:
@@ -436,12 +437,15 @@ def guest(root):
                                 )
                                 if case.get("carrier"):
                                     record["controlled_carrier"] = carrier_witness(
-                                        fixture["peer"], fixture["consumer"]
+                                        fixture["peer"], fixture["source"]
                                     )
                                 if case.get("common_security"):
                                     deadline = time.monotonic() + 3
                                     while True:
-                                        cover = _json(root / "shared-cover.json")
+                                        try:
+                                            cover = _json(root / "shared-cover.json")
+                                        except FileNotFoundError:
+                                            cover = {"accepted": 0}
                                         if cover["accepted"] > 0 and cover[
                                             "certificate_sha256"
                                         ] == [identity["sha256"]]:
@@ -480,6 +484,7 @@ def guest(root):
 
 
 def run(source, binary, output, selected):
+    from ..server_vm_source import interop_source
     from .mihomo_lab import (
         Guest,
         Session,
@@ -529,6 +534,9 @@ def run(source, binary, output, selected):
                         "origin": origin.ipv4,
                         "peer": peer.ipv4,
                         "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, peer, report)
+                        if any(case.get("carrier") for case in selected)
+                        else None,
                         "pin": pin,
                     },
                 )
@@ -560,11 +568,18 @@ def run(source, binary, output, selected):
                     )
                 for port in (24500, 24501):
                     reference._wait_tcp(origin.ipv4, port)
-                deadline = time.monotonic() + 30
-                while not (root / "peer/ready").is_file():
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("shared-boundary official peer readiness")
-                    time.sleep(0.05)
+                with watch_server_files(peer, "peer/ready", "peer/status.json"):
+                    deadline = time.monotonic() + 30
+                    while not (root / "peer/ready").is_file():
+                        if (
+                            root / "peer/status.json"
+                        ).is_file() or time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                "shared-boundary official peer readiness"
+                            )
+                        time.sleep(0.05)
+                if any(case.get("common_security") for case in selected):
+                    stack.enter_context(watch_server_files(origin, "shared-cover.json"))
                 consumer.execute(
                     [
                         "env",

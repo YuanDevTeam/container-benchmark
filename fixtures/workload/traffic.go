@@ -1922,12 +1922,18 @@ func serveFlow(control net.Conn) {
 	var err error
 	var port int
 	var udpPreparation *udpPrepareState
+	local := control.LocalAddr().(*net.TCPAddr)
+	var originIP net.IP
+	var originZone string
+	if os.Getenv("BENCHMARK_ORIGIN_IPV4") != "" || os.Getenv("BENCHMARK_ORIGIN_IPV6") != "" {
+		originIP, originZone = local.IP, local.Zone
+	}
 	if r.Transport == "tcp" {
-		network, bind := "tcp4", "0.0.0.0:0"
-		if control.LocalAddr().(*net.TCPAddr).IP.To4() == nil {
-			network, bind = "tcp6", "[::]:0"
+		network := "tcp4"
+		if local.IP.To4() == nil {
+			network = "tcp6"
 		}
-		listener, err = net.Listen(network, bind)
+		listener, err = net.ListenTCP(network, &net.TCPAddr{IP: originIP, Zone: originZone})
 		if err != nil {
 			return
 		}
@@ -1936,17 +1942,17 @@ func serveFlow(control net.Conn) {
 		port = listener.Addr().(*net.TCPAddr).Port
 	} else {
 		network := "udp4"
-		if control.LocalAddr().(*net.TCPAddr).IP.To4() == nil {
+		if local.IP.To4() == nil {
 			network = "udp6"
 		}
-		udp, err = net.ListenUDP(network, &net.UDPAddr{})
+		udp, err = net.ListenUDP(network, &net.UDPAddr{IP: originIP, Zone: originZone})
 		if err != nil {
 			return
 		}
 		defer udp.Close()
 		port = udp.LocalAddr().(*net.UDPAddr).Port
 		for index := 1; index < r.UDPDestinations; index++ {
-			extra, err := net.ListenUDP(network, &net.UDPAddr{})
+			extra, err := net.ListenUDP(network, &net.UDPAddr{IP: originIP, Zone: originZone})
 			if err != nil {
 				return
 			}
@@ -2062,18 +2068,38 @@ func origin() error {
 	if err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp", ":24003")
-	if err != nil {
-		return err
+	ipv4, ipv6 := os.Getenv("BENCHMARK_ORIGIN_IPV4"), os.Getenv("BENCHMARK_ORIGIN_IPV6")
+	bindings := []string{ipv4}
+	if ipv6 != "" {
+		if ipv4 == "" {
+			bindings = []string{ipv6}
+		} else {
+			bindings = append(bindings, ipv6)
+		}
 	}
-	defer listener.Close()
-	for {
-		conn, err := listener.Accept()
+	listeners := make([]net.Listener, 0, len(bindings))
+	for _, host := range bindings {
+		listener, err := net.Listen("tcp", net.JoinHostPort(host, "24003"))
 		if err != nil {
 			return err
 		}
-		go serveFlow(conn)
+		defer listener.Close()
+		listeners = append(listeners, listener)
 	}
+	failed := make(chan error, len(listeners))
+	for _, listener := range listeners {
+		go func() {
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					failed <- err
+					return
+				}
+				go serveFlow(conn)
+			}
+		}()
+	}
+	return <-failed
 }
 
 func kernelDNSQuestion(name, expected string) ([]byte, []byte, error) {

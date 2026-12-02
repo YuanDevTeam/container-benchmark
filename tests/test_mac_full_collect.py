@@ -12,10 +12,16 @@ from container_benchmark.mac_full_collect import (
 )
 from container_benchmark.mac_full_inputs import full_flows
 from container_benchmark.mac_full_plan import (
+    LINUX_PACKET_PATH,
     MEMORY_LIMIT_BYTES,
+    PACKET_PATH,
     manifest_for_profile,
 )
-from container_benchmark.mac_memory import FINAL_OBSERVATION_POINT
+from container_benchmark.mac_memory import (
+    FINAL_OBSERVATION_POINT,
+    MEMORY_COVERAGE,
+    PROCESS_SCOPE,
+)
 from container_benchmark.pressure_catalog import Profile
 
 
@@ -177,6 +183,7 @@ def fixture():
     client = {
         "windowID": "w-test",
         "formalWindow": True,
+        "preflightOnly": False,
         "httpFlows": client_rows,
         "originReceipts": receipts,
         "evidence": {"httpCells": native_cells},
@@ -206,7 +213,7 @@ def fixture():
     record = {
         "preparation": prepared,
         "candidatePorts": [],
-        "driver": {"client": client, "windowID": "w-test", "diagnostic": False},
+        "driver": {"client": client, "windowID": "w-test"},
         "origins": origins,
         "peer": {"status": "NOT_APPLICABLE", "joined": True},
         "build": {"verified": True, "diagnosticOnly": False, "record": deepcopy(build)},
@@ -214,9 +221,8 @@ def fixture():
             "platform": "Darwin",
             "architecture": "arm64",
             "hostIdentity": {"os": "owned-Darwin"},
-            "socketpairFormat": "AF_INET-BE-prefix4",
             "environmentIdentity": {"runtime": "frozen"},
-            "queueIdentity": {"socketBuffers": 2097152},
+            "queueIdentity": {"mtu": 1500},
         },
         "inputVerification": {"before": True, "after": True},
         "portPreflightBeforeResources": True,
@@ -224,7 +230,274 @@ def fixture():
     return public, driver_manifest, record, build
 
 
+def drifting_clock(client, drift_ns):
+    start_ns = 8_000_000_000
+    active_end_ns = start_ns + 60_000_000_000
+    drain_end_ns = active_end_ns + 10_000_000_000
+    client["clockWindow"] = {
+        "activeStartNS": start_ns,
+        "activeEndNS": active_end_ns,
+        "drainEndNS": drain_end_ns,
+    }
+    client["originStart"] = []
+    for index, row in enumerate(client["originReceipts"], 1):
+        origin_offset = index * 2_000_000_000
+        row["clock"].update(
+            offsetLowerNS=origin_offset - 100,
+            offsetUpperNS=origin_offset + 100,
+            afterOffsetLowerNS=origin_offset + drift_ns - 100,
+            afterOffsetUpperNS=origin_offset + drift_ns + 100,
+        )
+        deadlines = {
+            "start_mono_ns": start_ns + origin_offset,
+            "active_end_mono_ns": active_end_ns + origin_offset,
+            "seal_mono_ns": drain_end_ns + origin_offset,
+        }
+        row["receipt"]["receipt"].update(
+            deadlines, sealed_at_mono_ns=deadlines["seal_mono_ns"] + 50_000
+        )
+        client["originStart"].append({"cnBranch": row["cnBranch"], "start": deadlines})
+        row["clockBoundaries"] = {}
+        for phase, scheduled, boundary in (
+            ("start", start_ns, deadlines["start_mono_ns"]),
+            ("activeEnd", active_end_ns, deadlines["active_end_mono_ns"]),
+            ("drainEnd", drain_end_ns, deadlines["seal_mono_ns"]),
+        ):
+            elapsed = scheduled - start_ns
+            center = scheduled - drift_ns * elapsed // (drain_end_ns - start_ns)
+            row["clockBoundaries"][phase] = {
+                "scheduledNS": scheduled,
+                "originMonoNS": boundary,
+                "samples": [
+                    {
+                        "localBeforeNS": center - 200_000,
+                        "localAfterNS": center - 100_000,
+                        "remoteReceiveMonoNS": boundary - 150_000,
+                        "remoteSendMonoNS": boundary - 149_000,
+                    },
+                    {
+                        "localBeforeNS": center + 100_000,
+                        "localAfterNS": center + 200_000,
+                        "remoteReceiveMonoNS": boundary + 149_000,
+                        "remoteSendMonoNS": boundary + 150_000,
+                    },
+                ],
+            }
+
+
 class MacFullCollectTests(unittest.TestCase):
+    def test_clock_boundary_proof_accepts_positive_and_negative_drift(self):
+        for drift in (-29_000_000, 21_000_000):
+            with self.subTest(drift=drift):
+                public, manifest, record, _ = fixture()
+                client = record["driver"]["client"]
+                drifting_clock(client, drift)
+                evidence = collect(public, manifest, record)
+                proof = evidence["clockBoundaries"]
+                self.assertTrue(evidence["input"]["clockMappingValid"])
+                self.assertEqual(set(proof["origins"]), {"hit", "miss"})
+                self.assertEqual(proof["maxErrorNS"], abs(drift) + 200_000)
+                ending = proof["origins"]["miss"]["drainEnd"]
+                self.assertEqual(ending["method"], "causal")
+                self.assertEqual(
+                    ending["lowerNS"],
+                    client["clockWindow"]["drainEndNS"] - drift - 200_000,
+                )
+                self.assertEqual(ending["upperNS"] - ending["lowerNS"], 400_000)
+
+    def test_complete_boundary_proof_accepts_missing_and_partial_tail_samples(self):
+        public, manifest, record, _ = fixture()
+        client = record["driver"]["client"]
+        drifting_clock(client, 21_000_000)
+        missing, partial = (origin["clock"] for origin in client["originReceipts"])
+        for field in (
+            "afterOffsetLowerNS",
+            "afterOffsetUpperNS",
+            "afterWindowSampleCount",
+            "afterWindowComplete",
+        ):
+            del missing[field]
+        missing["sampleCount"] = 7
+        partial.update(
+            sampleCount=10, afterWindowSampleCount=3, afterWindowComplete=False
+        )
+        evidence = collect(public, manifest, record)
+        self.assertTrue(evidence["input"]["clockMappingValid"])
+        self.assertEqual(evidence["clockBoundaries"]["maxErrorNS"], 21_200_000)
+
+    def test_common_offset_and_live_probe_bound_one_missing_side(self):
+        public, manifest, record, _ = fixture()
+        client = record["driver"]["client"]
+        drifting_clock(client, 0)
+        for index, origin in enumerate(client["originReceipts"]):
+            edge = origin["clockBoundaries"]["start"]
+            edge["samples"] = edge["samples"][index : index + 1]
+            offset = edge["originMonoNS"] - edge["scheduledNS"]
+            origin["clock"].update(
+                offsetLowerNS=offset - 100_000,
+                offsetUpperNS=offset + 100_000,
+                afterOffsetLowerNS=offset - 60_000,
+                afterOffsetUpperNS=offset + 25_000,
+            )
+        evidence = collect(public, manifest, record)
+        self.assertTrue(evidence["input"]["clockMappingValid"])
+        scheduled = client["clockWindow"]["activeStartNS"]
+        for origin, upper in zip(
+            client["originReceipts"], (49_000, 50_000), strict=True
+        ):
+            edge = evidence["clockBoundaries"]["origins"][origin["cnBranch"]]["start"]
+            self.assertEqual(edge["method"], "common-offset")
+            self.assertEqual(edge["lowerNS"], scheduled - 25_000)
+            self.assertEqual(edge["upperNS"], scheduled + upper)
+
+    def test_common_offset_requires_complete_calibration_and_matching_near_probe(self):
+        for defect in (
+            "partial tail",
+            "unmatched probe",
+            "stale probe",
+            "no direct side",
+        ):
+            with self.subTest(defect=defect):
+                public, manifest, record, _ = fixture()
+                client = record["driver"]["client"]
+                drifting_clock(client, 0)
+                origin = client["originReceipts"][0]
+                edge = origin["clockBoundaries"]["start"]
+                edge["samples"].pop()
+                sample = edge["samples"][0]
+                if defect == "partial tail":
+                    origin["clock"].update(afterWindowComplete=False)
+                elif defect == "unmatched probe":
+                    sample["remoteReceiveMonoNS"] -= 1_000_000
+                    sample["remoteSendMonoNS"] -= 1_000_000
+                elif defect == "stale probe":
+                    for key in sample:
+                        sample[key] -= 63_000_000
+                else:
+                    sample["remoteReceiveMonoNS"] = edge["originMonoNS"] - 500
+                    sample["remoteSendMonoNS"] = edge["originMonoNS"] + 500
+                    sample["localBeforeNS"] = edge["scheduledNS"] - 50_000
+                    sample["localAfterNS"] = edge["scheduledNS"] + 50_000
+                evidence = collect(public, manifest, record)
+                self.assertFalse(evidence["input"]["clockMappingValid"])
+                self.assertNotIn("clockBoundaries", evidence)
+
+    def test_clock_boundary_proof_rejects_incomplete_or_inconsistent_evidence(self):
+        for defect in (
+            "sample",
+            "round trip",
+            "bracket",
+            "deadline",
+            "setup",
+            "outside margin",
+        ):
+            with self.subTest(defect=defect):
+                public, manifest, record, _ = fixture()
+                client = record["driver"]["client"]
+                drifting_clock(
+                    client, 63_000_000 if defect == "outside margin" else 21_000_000
+                )
+                origin = client["originReceipts"][0]
+                samples = origin["clockBoundaries"]["activeEnd"]["samples"]
+                if defect == "sample":
+                    samples[0]["localBeforeNS"] = samples[0]["localAfterNS"] + 1
+                elif defect == "round trip":
+                    samples[0]["remoteReceiveMonoNS"] -= 1_000_000
+                elif defect == "bracket":
+                    samples.pop()
+                elif defect == "deadline":
+                    client["originStart"][0]["start"]["active_end_mono_ns"] += 1
+                elif defect == "setup":
+                    origin["clock"]["setupSampleCount"] = 6
+                evidence = collect(public, manifest, record)
+                self.assertFalse(evidence["input"]["clockMappingValid"])
+                self.assertNotIn("clockBoundaries", evidence)
+
+    def test_new_clock_receipts_cannot_fall_back_to_the_legacy_gate(self):
+        public, manifest, record, _ = fixture()
+        self.assertTrue(collect(public, manifest, record)["input"]["clockMappingValid"])
+        client = record["driver"]["client"]
+        for origin in client["originReceipts"]:
+            origin["clock"].update(afterOffsetLowerNS=None, afterOffsetUpperNS=None)
+        self.assertTrue(collect(public, manifest, record)["input"]["clockMappingValid"])
+
+        incomplete_legacy = deepcopy(record)
+        incomplete_legacy["driver"]["client"]["originReceipts"][0]["clock"].update(
+            sampleCount=13, afterWindowSampleCount=6, afterWindowComplete=False
+        )
+        self.assertFalse(
+            collect(public, manifest, incomplete_legacy)["input"]["clockMappingValid"]
+        )
+
+        drifting_clock(client, 21_000_000)
+        del client["clockWindow"]
+        for declared in ("tail", "boundaries"):
+            with self.subTest(declared=declared):
+                downgraded = deepcopy(record)
+                for origin in downgraded["driver"]["client"]["originReceipts"]:
+                    if declared == "tail":
+                        del origin["clockBoundaries"]
+                    else:
+                        origin["clock"].update(
+                            afterOffsetLowerNS=None, afterOffsetUpperNS=None
+                        )
+                self.assertFalse(
+                    collect(public, manifest, downgraded)["input"]["clockMappingValid"]
+                )
+
+    def test_native_pacing_and_signal_receipts_match_formal_ne(self):
+        public, manifest, record, build = fixture()
+        driver = record["driver"]
+        driver["nativeIO"] = {"signalTaskJoined": True, "joined": True}
+        driver["coreLifecycle"] = {"stopOK": True, "destroyOK": True}
+        driver["networkExtension"] = {
+            "joined": True,
+            "disconnected": True,
+            "forcedTermination": False,
+        }
+        record["driverProcess"] = dict.fromkeys(
+            ("joined", "processGroupEmpty", "outputReaderJoined"), True
+        )
+        record["routing"] = {"joined": True}
+        client = driver["client"]
+        for key, role in (("pacing", "business"), ("dns", "dns")):
+            client[key] = {
+                "pacingTimer": {"backend": "ordinary", "healthy": True},
+            }
+            receipt = {
+                "schemaVersion": 1,
+                "kind": "qos",
+                "ownerRole": role,
+                "healthy": True,
+                "cleanupReturned": True,
+                "nativePolicyRequested": False,
+                "selfPortAcquired": False,
+            }
+            if key == "dns":
+                client[key]["pacingTimer"]["threadScheduling"] = receipt
+            else:
+                client[key].update(batchLimit=16, threadScheduling=receipt)
+        client["dns"]["runtimeOwner"] = {"kind": "dedicated"} | dict.fromkeys(
+            (
+                "threadCreated",
+                "runtimeCreated",
+                "resultReceived",
+                "nativeThreadJoined",
+                "runtimeDropped",
+                "healthy",
+            ),
+            True,
+        )
+        bound = bind_window(public, record["preparation"], build, "8" * 64, record)
+        evidence = collect(bound, manifest, record)
+        self.assertIs(evidence["input"]["ownerReceiptsValid"], True)
+        self.assertIs(evidence["lifecycle"]["allOwnersJoined"], True)
+        client["dns"]["pacingTimer"]["threadScheduling"]["nativePolicyRequested"] = True
+        driver["nativeIO"]["signalTaskJoined"] = False
+        evidence = collect(bound, manifest, record)
+        self.assertIs(evidence["input"]["ownerReceiptsValid"], False)
+        self.assertIs(evidence["lifecycle"]["allOwnersJoined"], False)
+
     @staticmethod
     def add_partial_boundary(record):
         row = next(
@@ -289,7 +562,7 @@ class MacFullCollectTests(unittest.TestCase):
         # Missing scheduling/readback evidence cannot inherit the good bodies.
         self.assertNotIn("ownerReceiptsValid", evidence["input"])
 
-    def test_exact_worker_kernel_memory_is_required_and_cpu_uses_actual_duration(self):
+    def test_exact_extension_kernel_memory_and_bidirectional_utun_are_required(self):
         public, manifest, record, _ = fixture()
         memory = {
             "schemaVersion": 1,
@@ -305,18 +578,25 @@ class MacFullCollectTests(unittest.TestCase):
             "returnedWords": 84,
             "finalObservation": True,
             "observationPoint": FINAL_OBSERVATION_POINT,
-            "fullExecToReapObserved": False,
+            "scope": PROCESS_SCOPE,
+            "coverage": list(MEMORY_COVERAGE),
         }
-        record["driver"]["coreProcess"] = {
+        record["driver"]["networkExtension"] = {
             "pid": 4242,
             "memory": memory,
-            "shutdown": {"processMemory": deepcopy(memory)},
             "usage": {
                 "userCPUMicros": 2000000,
                 "systemCPUMicros": 1000000,
                 "maxRSSBytes": 100 * 1024**2,
             },
             "actualWallSeconds": 75,
+        }
+        record["driver"]["tun"] = {
+            "kind": PACKET_PATH,
+            "interfaceName": "utun7",
+            "extensionPID": 4242,
+            "ingressPackets": 100,
+            "egressPackets": 99,
         }
         record["driver"]["parentSelfResources"] = {
             "userCPUMicros": 1000000,
@@ -325,17 +605,94 @@ class MacFullCollectTests(unittest.TestCase):
         record["driverProcess"] = {"elapsed_seconds": 80}
         evidence = collect(public, manifest, record)
         self.assertEqual(evidence["memory"]["peakBytes"], MEMORY_LIMIT_BYTES)
-        self.assertEqual(evidence["cpuReference"]["coreWorker"]["totalCPUSeconds"], 3)
+        self.assertTrue(evidence["identity"]["nativeTunVerified"])
+        self.assertEqual(evidence["identity"]["packetPath"], PACKET_PATH)
         self.assertEqual(
-            evidence["cpuReference"]["coreWorker"]["averagePercentOfOneCPU"], 4
+            evidence["cpuReference"]["networkExtension"]["totalCPUSeconds"], 3
+        )
+        self.assertEqual(
+            evidence["cpuReference"]["networkExtension"]["averagePercentOfOneCPU"], 4
         )
         self.assertEqual(
             evidence["cpuReference"]["generatorParent"]["averagePercentOfOneCPU"], 3.75
         )
-        record["driver"]["coreProcess"]["pid"] = 4243
+        record["driver"]["tun"]["egressPackets"] = 0
+        self.assertFalse(
+            collect(public, manifest, record)["identity"]["nativeTunVerified"]
+        )
+        record["driver"]["tun"]["egressPackets"] = 99
+        record["driver"]["networkExtension"]["pid"] = 4243
         invalid = collect(public, manifest, record)
         self.assertFalse(invalid["memory"]["available"])
         self.assertNotIn("peakBytes", invalid["memory"])
+        self.assertFalse(invalid["identity"]["nativeTunVerified"])
+
+    def test_linux_receipts_require_borrowed_tun_and_strict_vole_execution(self):
+        _, manifest, record, _ = fixture()
+        profile = Profile("direct", "direct", modes=("tcp",))
+        public = manifest_for_profile(profile, "js", packet_path=LINUX_PACKET_PATH)
+        core_sha, generator_sha = "1" * 64, "2" * 64
+        public["identity"] = {"coreBinarySHA256": core_sha}
+        client = record["driver"].pop("client")
+        client.update(processingMode="js", referenceClient=None, status="MEASURED")
+        wrapper = {
+            "executionDriver": "linux-vole",
+            "client": "vole",
+            "packetPath": LINUX_PACKET_PATH,
+            "processingMode": "js",
+            "driver": deepcopy(client),
+        }
+        guest = {
+            "driver": client,
+            "workload": wrapper,
+            "client": {"pid": 4321},
+            "execution": {
+                "client": "vole",
+                "packetPath": LINUX_PACKET_PATH,
+                "coreSHA256": core_sha,
+                "driverSHA256": generator_sha,
+                "inputsVerified": True,
+                "ready": True,
+                "borrowedTunFDVerified": True,
+                "borrowedTunFD": {"fd": 3, "pid": 4242, "verified": True},
+                "coreProcess": {"pid": 4242, "executableDeviceInode": "7:12"},
+                "driverProcess": {"pid": 4321, "executableDeviceInode": "7:13"},
+            },
+            "tun": {
+                "kind": LINUX_PACKET_PATH,
+                "fd_before": {"iff_flags_actual": 0x1001},
+                "packet_deltas": dict.fromkeys(
+                    ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes"), 1
+                ),
+                "host_tun_preserved": True,
+                "routes_preserved": True,
+                "traffic_seen": True,
+            },
+            "memory": {
+                "pid": 4242,
+                "identity": {"start": 312, "executable_device_inode": "7:12"},
+                "samples": 80,
+                "memory_available": True,
+                "proc_vm_hwm_peak_bytes": 100 * 1024**2,
+                "sampled_current_max_bytes": 90 * 1024**2,
+            },
+        }
+        record.update(linuxGuest=guest, linuxGeneratorSHA256=generator_sha)
+        evidence = collect(public, manifest, record)
+        self.assertEqual(evidence["identity"]["packetPath"], LINUX_PACKET_PATH)
+        self.assertTrue(evidence["identity"]["nativeTunVerified"])
+        self.assertTrue(evidence["identity"]["nativeExecutionVerified"])
+        self.assertTrue(evidence["identity"]["freshLinuxProcess"])
+        self.assertEqual(evidence["memory"]["scope"], "linux-core-process")
+        self.assertEqual(evidence["memory"]["peakBytes"], 100 * 1024**2)
+        guest["execution"]["borrowedTunFDVerified"] = False
+        forged = collect(public, manifest, record)
+        self.assertFalse(forged["identity"]["nativeTunVerified"])
+        self.assertNotIn("packetPath", forged["identity"])
+        guest["execution"]["borrowedTunFDVerified"] = True
+        client["referenceClient"] = wrapper["driver"]["referenceClient"] = "mihomo"
+        forged = collect(public, manifest, record)
+        self.assertFalse(forged["identity"]["nativeExecutionVerified"])
 
     def test_public_export_excludes_dynamic_tokens_keys_and_raw_runtime(self):
         public, manifest, record, build = fixture()

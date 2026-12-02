@@ -163,7 +163,7 @@ def guest(root):
                 udp = held.enter_context(
                     probe.udp_connect(fixture["origin"], tun=tun, timeout=3)
                 )
-                witness = ipaddress.ip_address(fixture["consumer"]).packed
+                witness = ipaddress.ip_address(fixture["source"]).packed
                 controller.exchange(probe, tcp, udp, witness)
                 require_dns(tun, "203.0.113.10")
                 for case, status, change in (
@@ -279,6 +279,7 @@ def guest(root):
 
 
 def run(source, binary, output):
+    from ..server_vm_source import interop_source
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
 
     report = {
@@ -313,7 +314,11 @@ def run(source, binary, output):
                     install_tools(instance)
                 save(
                     root / "config-fixture.json",
-                    {"origin": origin.ipv4, "consumer": consumer.ipv4},
+                    {
+                        "origin": origin.ipv4,
+                        "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, origin, report),
+                    },
                 )
                 origin.execute(
                     [

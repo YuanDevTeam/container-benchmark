@@ -182,7 +182,14 @@ def _validate_reference_h2_graph(metadata, selection):
 
 
 def build_reference(
-    root, image, *, source, shared_source=None, mac_build_record=None, lockfile=None
+    root,
+    image,
+    *,
+    source,
+    shared_source=None,
+    mac_build_record=None,
+    lockfile=None,
+    driver_feature="linux-reference",
 ):
     """Build the common client in one joined 5-CPU/16-GiB prepared-image guest.
 
@@ -193,6 +200,10 @@ def build_reference(
     from .interop.native_peer_releases import _check_binary
     from .linux_builder import LinuxGuest, install_tools
 
+    if driver_feature not in ("linux-reference", "linux-vole") or (
+        driver_feature == "linux-vole" and mac_build_record is not None
+    ):
+        raise ValueError("select the raw reference or strict Vole client build")
     shared_source = Path(shared_source or FIXTURE_ROOT / "mac_http/src").resolve(
         strict=True
     )
@@ -264,7 +275,7 @@ def build_reference(
                 "--locked",
                 "--release",
                 "--features",
-                "linux-reference",
+                driver_feature,
                 "--manifest-path",
                 "/run/benchmark/reference/Cargo.toml",
             ],
@@ -279,7 +290,7 @@ def build_reference(
                 "--locked",
                 "--release",
                 "--features",
-                "linux-reference",
+                driver_feature,
                 "--manifest-path",
                 "/run/benchmark/reference/Cargo.toml",
             ],
@@ -327,14 +338,23 @@ def build_reference(
         "builderJoinedBeforeLoad": True,
         "unitTestsPassedBeforeRelease": True,
         "unitTestLogSHA256": sha256(root / "test.log"),
-        "profile": "release opt3 thin-LTO codegen1 unwind; linux-reference feature",
+        "profile": f"release opt3 thin-LTO codegen1 unwind; {driver_feature} feature",
         "sameCommonWorkloadSource": True,
         "sameDependencyGraphAsMac": "REQUIRES_BUILD_GRAPH_COMPARISON",
-        "differences": DIFFERENCES,
+        **(
+            {"differences": DIFFERENCES}
+            if driver_feature == "linux-reference"
+            else {"executionDriver": driver_feature}
+        ),
     }
     if mac_build_record is not None:
         record = bind_mac_build(record, mac_build_record)
-    save(root / "reference-build.json", record)
+    record_name = (
+        "reference-build.json"
+        if driver_feature == "linux-reference"
+        else "vole-driver-build.json"
+    )
+    save(root / record_name, record)
     return record
 
 
@@ -371,7 +391,7 @@ def prepare_reference(
     """
     if (
         manifest.get("mode") not in ("js", "mixed")
-        or manifest.get("simulationProfile") != WORKLOAD_VERSION
+        or manifest.get("workloadVersion") != WORKLOAD_VERSION
     ):
         raise ValueError("reference requires a frozen new-scope js/mixed Mac manifest")
     if manifest.get("referenceClient") is not None:
@@ -440,6 +460,7 @@ def prepare_reference(
         raise ValueError("reference origin CA must be bounded public material")
     shutil.copyfile(origin_ca, root / "origin-ca.pem")
     value = deepcopy(manifest)
+    value.pop("nativeHopAckWitness", None)
     original_mode = value["mode"]
     original_window = value["windowID"]
     declared_server_runs = {
@@ -1034,10 +1055,13 @@ def _required_routes(manifest):
     }
 
 
-def _controller_connections():
+def _controller_connections(*, authorization=None):
     connection = http.client.HTTPConnection(CONTROLLER, timeout=0.5)
     try:
-        connection.request("GET", "/connections", headers={"Connection": "close"})
+        headers = {"Connection": "close"}
+        if authorization is not None:
+            headers["Authorization"] = authorization
+        connection.request("GET", "/connections", headers=headers)
         response = connection.getresponse()
         raw = response.read(4 * 1024 * 1024 + 1)
         if response.status != 200 or len(raw) > 4 * 1024 * 1024:
@@ -1054,8 +1078,10 @@ def _controller_connections():
         connection.close()
 
 
-def _observe_routes(manifest, process, launch_monotonic_ns):
+def _observe_routes(manifest, process, launch_monotonic_ns, *, fetch_connections=None):
     """Keep early witnesses, then supplement only behind native preparation."""
+    if fetch_connections is None:
+        fetch_connections = _controller_connections
     wait_cutoff = launch_monotonic_ns + ROUTING_WAIT_NS
     early_cutoff = launch_monotonic_ns + 5_000_000_000
     result = {
@@ -1090,7 +1116,7 @@ def _observe_routes(manifest, process, launch_monotonic_ns):
         }
         document = {}
         try:
-            document = _controller_connections()
+            document = fetch_connections()
             query["success"] = True
         except (OSError, ValueError, http.client.HTTPException) as error:
             query.update(success=False, errorKind=type(error).__name__)
@@ -1497,7 +1523,7 @@ def _measurement_facts(wrapper, manifest):
         "referenceMatchesPreparedInput": identity is not None
         and manifest.get("mode") == "off"
         and manifest.get("referenceClient") == "mihomo"
-        and manifest.get("simulationProfile") == WORKLOAD_VERSION
+        and manifest.get("workloadVersion") == WORKLOAD_VERSION
         and manifest.get("path") == "linux-real-tun"
         and wrapper.get("referenceDriverRunID") == identity["runID"]
         and driver.get("windowID") == identity["windowID"]

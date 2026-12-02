@@ -217,6 +217,7 @@ class LinuxGuest:
         self.peer = ContainerPeer(self.lab, self.root, role)
         self.record = self.peer.record
         self.record["published_ports"] = list(self.publish_ports)
+        self.record["launchAttempted"] = False
         self.log_dir = self.root / "containers" / self.peer.name
         self.log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -275,6 +276,7 @@ class LinuxGuest:
                     "--mount",
                     f"type=bind,source={native_cache},target={NATIVE_CACHE_PATH}",
                 ]
+            self.record["launchAttempted"] = True
             command(
                 "run",
                 "--detach",
@@ -517,7 +519,11 @@ def _configure_hostname(guest):
 def install_tools(guest, *, toolchain=True):
     """Verify preinstalled dependencies and the per-guest hostname."""
     from .prepared_image import verify_prepared_guest
+    from .server_vm import ServerGuest
 
+    if isinstance(guest, ServerGuest):
+        guest.check_tools(toolchain=toolchain)
+        return
     verify_prepared_guest(guest, guest.log_dir / "prepared-image-check.log")
     _configure_hostname(guest)
     guest.execute(

@@ -113,19 +113,23 @@ class HttpBodyExperienceTests(unittest.TestCase):
     def test_rules_select_business_direction_without_rewriting_control_ack(self):
         for mode in ("body-h1", "body-h2"):
             value = body.policy(mode)
-            self.assertEqual(value["http-ports"], [])
+            target = value["targets"][0]
+            self.assertEqual(
+                set(target["origins"]),
+                {
+                    f"https://{name}:{body.shape(mode)[1]}"
+                    for name in ("a.test", "b.test", "opaque.test")
+                },
+            )
             self.assertNotIn("ca", json.dumps(value))
-            rules = value["rewrite"]["rules"]
-            self.assertEqual(len(rules), 10)
-            for rule in rules:
-                if "-body-" in rule["action"]:
-                    self.assertIn("/before/", rule["url"])
+            for phase, suffix in (("request", "up"), ("response", "down")):
+                rules = [
+                    rule for rule in target["rules"] if "body" in rule.get(phase, {})
+                ]
+                self.assertEqual(len(rules), 2)
+                for rule in rules:
                     self.assertTrue(
-                        rule["url"].endswith(
-                            "/up/"
-                            if rule["action"].startswith("request-")
-                            else "/down/"
-                        )
+                        rule["match"]["url-regex"].endswith(f"/before/{suffix}/")
                     )
             if mode == "body-h1":
                 self.assertEqual(body.encoding(mode, 0, 0), "identity")

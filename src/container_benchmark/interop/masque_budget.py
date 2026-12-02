@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ..inputs import sha256, source_identity
+from ..server_vm_source import direct_source
 
 PREFIX = "VOLE_TEST_QUIC_BUDGET "
 SAMPLE = re.compile(r"sample pmtu=(\d+) udp=(\d+) datagram=(\d+)")
@@ -266,7 +267,10 @@ def peer_limited_probe(consumer, peer, root, port, command, log):
         peer.execute(["nft", *arguments], output, timeout=10)
         return SimpleNamespace(stdout=output.read_text())
 
-    limiter = OuterLimit(consumer.ipv4, peer.ipv4, port, run=peer_nft)
+    source, proof = direct_source(consumer, (peer,))
+    limiter = OuterLimit(source, peer.ipv4, port, run=peer_nft)
+    if proof is not None:
+        limiter.record["source_proof"] = proof
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="masque-budget-probe")
     pending = worker.submit(consumer.execute, command, log, timeout=150)
     try:

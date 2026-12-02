@@ -18,7 +18,7 @@ done = threading.Event()
 for signum in (signal.SIGTERM, signal.SIGINT):
     signal.signal(signum, lambda *_: done.set())
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
-    server.bind(("0.0.0.0", 24553))
+    server.bind((os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0"), 24553))
     server.settimeout(0.2)
     while not done.is_set():
         try:

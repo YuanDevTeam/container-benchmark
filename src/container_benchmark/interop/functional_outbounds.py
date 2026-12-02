@@ -315,7 +315,7 @@ def guest(root):
                             )
                         else:
                             record["observed"] = egress._business(
-                                probe, tun, fixture["origin"], fixture["consumer"], True
+                                probe, tun, fixture["origin"], fixture["source"], True
                             )
                         after_origin, after_dns = (
                             probe.origin_stats(fixture["origin"]),
@@ -404,8 +404,9 @@ def dns_origin(root):
                 return
 
     with contextlib.ExitStack() as stack:
+        address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
         servers = [
-            stack.enter_context(kind(("0.0.0.0", DNS_ORIGIN_PORT), handler))
+            stack.enter_context(kind((address, DNS_ORIGIN_PORT), handler))
             for kind, handler in (
                 (socketserver.ThreadingTCPServer, TCP),
                 (socketserver.ThreadingUDPServer, UDP),
@@ -419,6 +420,7 @@ def dns_origin(root):
 
 
 def run(source, binary, output, selected=None):
+    from ..server_vm_source import interop_source
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
 
     requested = selected or [case["id"] for case in cases()]
@@ -465,6 +467,7 @@ def run(source, binary, output, selected=None):
                     {
                         "origin": origin.ipv4,
                         "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, origin, report),
                         "cases": requested,
                     },
                 )

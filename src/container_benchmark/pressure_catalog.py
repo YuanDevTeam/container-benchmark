@@ -58,20 +58,17 @@ def catalogue():
             case = official_mieru_pressure_case(case)
         tcp_only = case.get("probe_options", {}).get("tcp_only") is True
         raw_vmess = case["protocol"] == "vmess"
-        single_target_vless = case["protocol"] == "vless" and case["backend"] == "v2ray"
         result[case["id"]] = Profile(
             case["id"],
             case["backend"],
             deepcopy(case),
             modes=("tcp",) if tcp_only else BUSINESS_MODES,
             cores=("vole", "mihomo"),
-            udp_destinations=1 if raw_vmess or single_target_vless else 64,
+            udp_destinations=1 if raw_vmess else 64,
             note=(
                 "Raw VMess fixes one target per source association; both clients "
                 "use one destination per socket at the same offered load."
                 if raw_vmess
-                else "VLESS none uses XUDP in both clients; one target is preserved."
-                if single_target_vless
                 else ""
             ),
         )

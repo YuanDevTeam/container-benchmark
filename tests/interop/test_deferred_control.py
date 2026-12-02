@@ -87,9 +87,14 @@ class DeferredControlTests(unittest.TestCase):
             object(),
             {},
             probe,
-            {"origin": "192.0.2.1", "consumer": "192.0.2.2"},
+            {
+                "origin": "192.0.2.1",
+                "consumer": "192.0.2.2",
+                "source": "192.0.2.3",
+            },
             {},
         )
+        self.assertEqual(witness.witness, bytes((192, 0, 2, 3)))
         witness.udp_ports.add(10001)
         self.assertIs(witness.udp(), fresh)
         reused.close.assert_called_once()

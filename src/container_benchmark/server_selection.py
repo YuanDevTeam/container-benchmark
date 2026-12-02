@@ -108,7 +108,7 @@ def selection(case, backend):
             "SS2022 multi-user EIH identity keys",
             MIHOMO_SOURCE + "listener/inbound/shadowsocks.go",
         )
-    elif protocol in ("vmess", "vless") and variant in (
+    elif protocol == "vmess" and variant in (
         "h2-plain",
         "h2-tls",
         "ws-ed-header",
@@ -118,14 +118,8 @@ def selection(case, backend):
         missing(
             "mihomo",
             "legacy H2 or configurable WS early-data header/path",
-            MIHOMO_SOURCE + "listener/inbound/" + protocol + ".go",
+            MIHOMO_SOURCE + "listener/inbound/vmess.go",
         )
-        if protocol == "vless":
-            missing(
-                "xray",
-                "removed legacy H2 / custom WS early-data header/path",
-                "https://github.com/XTLS/Xray-core/tree/7da5dae6/transport/internet",
-            )
     elif protocol in ("vmess", "vless") and variant == "http-cover":
         server = "v2ray" if protocol == "vmess" else "xray"
         missing(

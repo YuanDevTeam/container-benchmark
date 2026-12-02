@@ -1,4 +1,4 @@
-"""Collect public Mac full evidence from actual, independent owners only.
+"""Collect public compound evidence from actual, independent owners only.
 
 This module performs no I/O. Preparation describes intent; absent runtime
 observations remain None, and neither process exit nor a status label grants a
@@ -11,23 +11,29 @@ import hashlib
 import re
 from copy import deepcopy
 
-from .mac_full_acceptance import MEMORY_COVERAGE
 from .mac_full_plan import (
     ACTIVE_SECONDS,
     BUILD_IDENTITY_FIELDS,
     COMPARISON_CONTEXT_FIELDS,
+    DRAIN_SECONDS,
     HTTP_FAMILIES,
+    LINUX_PACKET_PATH,
+    PACKET_PATH,
     UDP_PAYLOAD_BYTES,
-    WORKLOAD_VERSION,
     digest,
     is_sha256,
-    uses_actual_sends,
-    uses_current_acceptance,
     valid_comparison_context,
     validate_manifest,
 )
 from .mac_memory import evaluate as evaluate_memory
-from .mac_timer_scheduling import snapshot_valid
+
+_CLOCK_EDGES = (
+    ("start", "activeStartNS", "start_mono_ns"),
+    ("activeEnd", "activeEndNS", "active_end_mono_ns"),
+    ("drainEnd", "drainEndNS", "seal_mono_ns"),
+)
+# One subdivision of the frozen 16-slots-per-second offer schedule.
+_CLOCK_EDGE_MARGIN_NS = 1_000_000_000 // 16
 
 
 def _mapping(value):
@@ -63,6 +69,76 @@ def _eq(observed, expected):
         if observed is None
         else type(observed) is type(expected) and observed == expected
     )
+
+
+def native_tun_verified(tun, extension_pid):
+    tun = _mapping(tun)
+    if not tun:
+        return None
+    interface = tun.get("interfaceName")
+    counts = [tun.get(key) for key in ("ingressPackets", "egressPackets")]
+    return _all(
+        [
+            _eq(tun.get("kind"), PACKET_PATH),
+            isinstance(interface, str)
+            and re.fullmatch(r"utun[0-9]+", interface) is not None,
+            _count(extension_pid) and extension_pid > 0,
+            _eq(tun.get("extensionPID"), extension_pid),
+            all(_count(value) and value > 0 for value in counts),
+        ]
+    )
+
+
+def _linux_tun_verified(tun, execution, pid):
+    if not tun:
+        return None
+    flags = _mapping(tun.get("fd_before")).get("iff_flags_actual")
+    counters = _mapping(tun.get("packet_deltas"))
+    borrowed = _mapping(execution.get("borrowedTunFD"))
+    fd = borrowed.get("fd")
+    return _all(
+        [
+            _eq(tun.get("kind"), LINUX_PACKET_PATH),
+            _flag(execution.get("borrowedTunFDVerified")),
+            _flag(borrowed.get("verified")),
+            _eq(borrowed.get("pid"), pid),
+            _count(fd) and fd > 2 if fd is not None else None,
+            _flag(tun.get("host_tun_preserved")),
+            _flag(tun.get("routes_preserved")),
+            _flag(tun.get("traffic_seen")),
+            # IFF_TUN | IFF_NO_PI with neither TAP nor a multi-queue fd.
+            flags & 0x110F == 0x1001 if _count(flags) else None,
+            *[
+                _count(counters[key]) and counters[key] > 0 if key in counters else None
+                for key in ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes")
+            ],
+        ]
+    )
+
+
+def _linux_memory(process):
+    hwm = process.get("proc_vm_hwm_peak_bytes")
+    sampled = process.get("sampled_current_max_bytes")
+    peak_kind, peak = (
+        ("kernel_lifetime", hwm)
+        if _count(hwm) and hwm > 0
+        else ("sampled_max", sampled)
+    )
+    available = process.get("memory_available") is True and _count(peak) and peak > 0
+    return {
+        "available": available,
+        "metric": "rss",
+        "unit": "bytes",
+        "peakKind": peak_kind if available else None,
+        "peakBytes": peak if available else None,
+        "currentBytes": _mapping(process.get("last_sample")).get("rss")
+        if available
+        else None,
+        "scope": "linux-core-process",
+        "pid": process.get("pid"),
+        "rssSampledMaxBytes": sampled,
+        "observationWindow": process.get("observation_window"),
+    }
 
 
 def _http_admission(row):
@@ -359,12 +435,17 @@ def semantic_inputs(planmanifest, prepared, build_record):
     return {
         "schemaVersion": 1,
         "meaning": "public-semantic-workload-inputs-v1",
-        "workloadVersion": WORKLOAD_VERSION,
+        "workloadVersion": planmanifest["workloadVersion"],
         "profileID": planmanifest["profileID"],
         "profile": _public(planmanifest["profile"]),
         "profileSHA256": digest(planmanifest["profile"]),
         "processing": deepcopy(planmanifest["processing"]),
         "processingMode": planmanifest["processingMode"],
+        **(
+            {"httpPluginSHA256": prepared["httpPluginSHA256"]}
+            if prepared.get("httpPluginSHA256") is not None
+            else {}
+        ),
         "workload": deepcopy(planmanifest["workload"]),
         "geoData": _public(prepared.get("geoData")),
         "ports": deepcopy(prepared.get("ports")),
@@ -385,11 +466,11 @@ def semantic_inputs(planmanifest, prepared, build_record):
     }
 
 
-def bind_window(planmanifest, prepared, build_record, driverbinaryhash, run_record):
+def bind_window(planmanifest, prepared, build_record, core_binary_sha256, run_record):
     """Return a fresh bound public manifest, preserving exact per-run hashes."""
     validate_manifest(planmanifest)
-    if not is_sha256(driverbinaryhash):
-        raise ValueError("actual Mac driver SHA256 is required")
+    if not is_sha256(core_binary_sha256):
+        raise ValueError("actual client Core SHA256 is required")
     prepared, run_record = _mapping(prepared), _mapping(run_record)
     build = _mapping(build_record.get("record", build_record))
     semantic = semantic_inputs(planmanifest, prepared, build_record)
@@ -398,7 +479,7 @@ def bind_window(planmanifest, prepared, build_record, driverbinaryhash, run_reco
         "coreSourceSHA256": digest(prepared["source"])
         if prepared.get("source")
         else None,
-        "coreBinarySHA256": driverbinaryhash,
+        "coreBinarySHA256": core_binary_sha256,
         "benchmarkSHA256": digest(prepared["benchmarkSource"])
         if prepared.get("benchmarkSource")
         else None,
@@ -407,16 +488,22 @@ def bind_window(planmanifest, prepared, build_record, driverbinaryhash, run_reco
     result["identity"] = identity
     environment = _mapping(run_record.get("environment"))
     supplied = _mapping(run_record.get("comparisonContext"))
-    driver = _mapping(run_record.get("driver"))
-    packet = _mapping(driver.get("packetFixture"))
+    driver = _mapping(
+        run_record.get(
+            "linuxGuest"
+            if planmanifest["packetPath"] == LINUX_PACKET_PATH
+            else "driver"
+        )
+    )
+    tun = _mapping(driver.get("tun"))
     target = build.get("target")
     architecture = environment.get("architecture")
     if architecture is None and isinstance(target, str):
         architecture = (
             "arm64"
-            if target.startswith("aarch64-apple-")
+            if target.startswith(("aarch64-apple-", "aarch64-unknown-linux-"))
             else "x86_64"
-            if target.startswith("x86_64-apple-")
+            if target.startswith(("x86_64-apple-", "x86_64-unknown-linux-"))
             else None
         )
     peer = _mapping(run_record.get("peer"))
@@ -431,7 +518,7 @@ def bind_window(planmanifest, prepared, build_record, driverbinaryhash, run_reco
     context = {
         "hostIdentity": environment.get("hostIdentity"),
         "architecture": architecture,
-        "socketpairFormat": environment.get("socketpairFormat"),
+        "tunKind": tun.get("kind"),
         "generatorSHA256": digest(fixture_sources) if fixture_sources else None,
         "protocolDefinitionSHA256": digest(planmanifest["profile"]),
         "peerIdentity": _dependency_identity(peer_environment.get("server"))
@@ -449,24 +536,22 @@ def bind_window(planmanifest, prepared, build_record, driverbinaryhash, run_reco
             "backend": _public(prepared.get("dnsBackend")),
             "pressureClientSHA256": fixture_sources.get("src/compound_dns.rs"),
             "businessClientSHA256": fixture_sources.get("src/full_client/dns.rs"),
-            "queries": 60000,
-            "qps": 1000,
+            "queries": planmanifest["workload"]["dns"]["uniqueQueries"],
+            "qps": planmanifest["workload"]["dns"]["qps"],
             "timeoutNS": 2_000_000_000,
             "answerIPv4": "192.0.2.254",
             "names": "unique per-window nonce and sequence; no business target reuse",
         },
         "geodataIdentity": _public(prepared.get("geoData")),
         "addressFamily": 4,
-        "queueIdentity": environment.get(
-            "queueIdentity", packet.get("socketpairBuffers")
-        ),
+        "queueIdentity": environment.get("queueIdentity"),
         "environmentIdentity": environment.get("environmentIdentity"),
     }
     context.update(
         {
             key: _public(value)
             for key, value in supplied.items()
-            if key in COMPARISON_CONTEXT_FIELDS
+            if key in COMPARISON_CONTEXT_FIELDS and key != "tunKind"
         }
     )
     result["comparisonContext"] = context
@@ -478,6 +563,7 @@ def bind_window(planmanifest, prepared, build_record, driverbinaryhash, run_reco
     result["bindingStatus"] = (
         "COMPLETE"
         if all(is_sha256(identity.get(key)) for key in BUILD_IDENTITY_FIELDS)
+        and context["tunKind"] == planmanifest["packetPath"]
         and valid_comparison_context(context)
         else "INCOMPLETE"
     )
@@ -551,9 +637,7 @@ def _origin_udp_source_errors(origins, driver_manifest):
     return result
 
 
-def _actual_origin_receipt_valid(
-    receipt, source_errors, expected_down, *, allow_boundary_completion=False
-):
+def _actual_origin_receipt_valid(receipt, source_errors, expected_down):
     valid = _flag(receipt.get("valid"))
     if valid is not False:
         return valid
@@ -568,7 +652,6 @@ def _actual_origin_receipt_valid(
         or not all(isinstance(error, str) for error in errors)
         or not source_errors
         or set(errors) != set(source_errors)
-        or (boundary in errors and not allow_boundary_completion)
     ):
         return False
     crossed = boundary in errors
@@ -631,7 +714,7 @@ def _actual_origin_receipt_valid(
     return set(errors) == confirmed
 
 
-def _pacing_window_valid(pacing, *, owner_receipts_checked=False):
+def _pacing_window_valid(pacing):
     queues = [
         row.get("queueFull")
         for row in _rows(pacing.get("flows"))
@@ -642,13 +725,6 @@ def _pacing_window_valid(pacing, *, owner_receipts_checked=False):
     return (
         pacing.get("joined") is True
         and pacing.get("errors") == []
-        and (
-            owner_receipts_checked
-            or (
-                _mapping(pacing.get("threadScheduling")).get("healthy") is True
-                and _mapping(pacing.get("pacingTimer")).get("healthy") is True
-            )
-        )
         and len(queues) == 64
         and all(_count(value) for value in queues)
         and _eq(pacing.get("channelErrors"), sum(queues)) is True
@@ -668,38 +744,6 @@ def _udp_sender_receipts_valid(sender_rows, expected_up):
             for row in senders
         )
         and {row["flow"] for row in senders} == expected_up
-    )
-
-
-def _udp_sends_within_active_window(sender_rows, expected_up, origins):
-    if not _udp_sender_receipts_valid(sender_rows, expected_up):
-        return False
-    for row in _rows(sender_rows):
-        sent = row.get("sentPackets")
-        last = row.get("lastSent")
-        if "lastSent" not in row:
-            return False
-        if sent == 0:
-            if last is not None:
-                return False
-            continue
-        # One sequential sender owns each flow. Its last successful completion
-        # bounds the earlier completion timestamps on that flow.
-        timing = _mapping(last)
-        stamps = [
-            timing.get(key)
-            for key in ("scheduledNS", "sendBeginElapsedNS", "sendCompletionElapsedNS")
-        ]
-        if not all(_count(value) for value in stamps) or not (
-            stamps[0] <= stamps[1] <= stamps[2] < ACTIVE_SECONDS * 1_000_000_000
-        ):
-            return False
-    return set(origins) == {"hit", "miss"} and all(
-        receipt.get("sealed") is True
-        and isinstance(receipt.get("errors"), list)
-        and all(isinstance(error, str) for error in receipt["errors"])
-        and "udp_down_write_crossed_active_end" not in receipt["errors"]
-        for receipt in origins.values()
     )
 
 
@@ -769,29 +813,206 @@ def _origins(client, driver_manifest):
     return result, _all([shape, *checks])
 
 
+def _common_clock_offset(clock):
+    if (
+        _eq(clock.get("setupSampleCount"), 7) is not True
+        or clock.get("setupComplete") is not True
+        or _eq(clock.get("afterWindowSampleCount"), 7) is not True
+        or clock.get("afterWindowComplete") is not True
+        or _eq(clock.get("sampleCount"), 14) is not True
+    ):
+        return None
+    setup_lower, setup_upper, tail_lower, tail_upper = (
+        clock.get(key)
+        for key in (
+            "offsetLowerNS",
+            "offsetUpperNS",
+            "afterOffsetLowerNS",
+            "afterOffsetUpperNS",
+        )
+    )
+    if not all(
+        type(value) is int
+        for value in (setup_lower, setup_upper, tail_lower, tail_upper)
+    ):
+        return None
+    lower, upper = max(setup_lower, tail_lower), min(setup_upper, tail_upper)
+    return (lower, upper) if lower <= upper else None
+
+
+def _clock_edge(observation, scheduled, boundary, common_offset):
+    observation = _mapping(observation)
+    if (
+        _eq(observation.get("scheduledNS"), scheduled) is not True
+        or _eq(observation.get("originMonoNS"), boundary) is not True
+    ):
+        return None
+    min_edge = scheduled - _CLOCK_EDGE_MARGIN_NS
+    max_edge = scheduled + _CLOCK_EDGE_MARGIN_NS
+    lower, upper = None, None
+    near_offsets = []
+    previous_after, previous_send = 0, 0
+    for sample in _rows(observation.get("samples")):
+        sample = _mapping(sample)
+        before, after, receive, send = (
+            sample.get(key)
+            for key in (
+                "localBeforeNS",
+                "localAfterNS",
+                "remoteReceiveMonoNS",
+                "remoteSendMonoNS",
+            )
+        )
+        if (
+            not all(_count(value) for value in (before, after, receive, send))
+            or not (
+                previous_after <= before <= after and previous_send <= receive <= send
+            )
+            or send - receive > after - before
+        ):
+            return None
+        previous_after, previous_send = after, send
+        # Causality bounds the origin event without a constant clock offset.
+        if send <= boundary:
+            lower = before if lower is None else max(lower, before)
+        if receive >= boundary:
+            upper = after if upper is None else min(upper, after)
+        if min_edge <= before <= after <= max_edge:
+            near_offsets.append((send - after, receive - before))
+    method = "causal"
+    if lower is None or upper is None:
+        if (
+            (lower is None and upper is None)
+            or common_offset is None
+            or not near_offsets
+        ):
+            return None
+        # Supply the missing side only with a common offset corroborated at this edge.
+        offsets = [common_offset, *near_offsets]
+        offset_lower = max(start for start, _ in offsets)
+        offset_upper = min(end for _, end in offsets)
+        mapped_lower, mapped_upper = boundary - offset_upper, boundary - offset_lower
+        lower = mapped_lower if lower is None else max(lower, mapped_lower)
+        upper = mapped_upper if upper is None else min(upper, mapped_upper)
+        method = "common-offset"
+    if not min_edge <= lower <= upper <= max_edge:
+        return None
+    return {
+        "scheduledNS": scheduled,
+        "originMonoNS": boundary,
+        "lowerNS": lower,
+        "upperNS": upper,
+        "method": method,
+    }
+
+
+def _clock_window_boundaries(client, origins):
+    window = _mapping(client.get("clockWindow"))
+    start, active_end, drain_end = (window.get(key) for _, key, _ in _CLOCK_EDGES)
+    if not all(_count(value) for value in (start, active_end, drain_end)) or (
+        active_end - start != ACTIVE_SECONDS * 10**9
+        or drain_end - active_end != DRAIN_SECONDS * 10**9
+    ):
+        return None
+    starts = [_mapping(row) for row in _rows(client.get("originStart"))]
+    if len(starts) != 2:
+        return None
+    started = {
+        row.get("cnBranch"): _mapping(row.get("start"))
+        for row in starts
+        if row.get("cnBranch") in ("hit", "miss")
+    }
+    if set(started) != {"hit", "miss"}:
+        return None
+    proof = {}
+    max_error = 0
+    for origin in origins:
+        origin = _mapping(origin)
+        branch = origin.get("cnBranch")
+        if branch not in ("hit", "miss") or branch in proof:
+            return None
+        receipt = _mapping(_mapping(origin.get("receipt")).get("receipt"))
+        receipt_start, receipt_end, receipt_drain = (
+            receipt.get(key) for _, _, key in _CLOCK_EDGES
+        )
+        sealed_at = receipt.get("sealed_at_mono_ns")
+        if (
+            receipt.get("sealed") is not True
+            or not all(
+                _count(value)
+                for value in (receipt_start, receipt_end, receipt_drain, sealed_at)
+            )
+            or receipt_end - receipt_start != ACTIVE_SECONDS * 10**9
+            or receipt_drain - receipt_end != DRAIN_SECONDS * 10**9
+            or sealed_at < receipt_drain
+        ):
+            return None
+        observed = _mapping(origin.get("clockBoundaries"))
+        common_offset = _common_clock_offset(_mapping(origin.get("clock")))
+        edges = {}
+        for edge, local_key, origin_key in _CLOCK_EDGES:
+            boundary = receipt[origin_key]
+            if _eq(started[branch].get(origin_key), boundary) is not True:
+                return None
+            bound = _clock_edge(
+                observed.get(edge), window[local_key], boundary, common_offset
+            )
+            if bound is None:
+                return None
+            edges[edge] = bound
+            max_error = max(
+                max_error,
+                abs(bound["lowerNS"] - bound["scheduledNS"]),
+                abs(bound["upperNS"] - bound["scheduledNS"]),
+            )
+        proof[branch] = edges
+    return {"origins": proof, "maxErrorNS": max_error}
+
+
 def _clock(client):
     origins = _rows(client.get("originReceipts"))
+    has_clock_window = "clockWindow" in client
     checks = []
-    for origin in origins:
+    requires_clock_window = False
+    for row in origins:
+        origin = _mapping(row)
         clock = _mapping(origin.get("clock"))
+        requires_clock_window |= (
+            "clockBoundaries" in origin
+            or clock.get("afterOffsetLowerNS") is not None
+            or clock.get("afterOffsetUpperNS") is not None
+        )
         lower, upper = clock.get("offsetLowerNS"), clock.get("offsetUpperNS")
         bounded = lower <= upper if type(lower) is int and type(upper) is int else None
-        samples = clock.get("sampleCount")
         checks.extend(
             (
                 _flag(clock.get("available")),
-                samples == 14 if _count(samples) else None,
                 _eq(clock.get("setupSampleCount"), 7),
                 _flag(clock.get("setupComplete")),
-                _eq(clock.get("afterWindowSampleCount"), 7),
-                _flag(clock.get("afterWindowComplete")),
                 bounded,
                 _count(clock.get("uncertaintyNS"))
                 if "uncertaintyNS" in clock
                 else None,
             )
         )
-    return _all([len(origins) == 2 if "originReceipts" in client else None, *checks])
+        if not has_clock_window:
+            samples = clock.get("sampleCount")
+            checks.extend(
+                (
+                    samples == 14 if _count(samples) else None,
+                    _eq(clock.get("afterWindowSampleCount"), 7),
+                    _flag(clock.get("afterWindowComplete")),
+                )
+            )
+    complete = _all(
+        [len(origins) == 2 if "originReceipts" in client else None, *checks]
+    )
+    if not has_clock_window:
+        return (False if requires_clock_window else complete), None
+    if complete is not True:
+        return False, None
+    boundaries = _clock_window_boundaries(client, origins)
+    return boundaries is not None, boundaries
 
 
 def _joined_cleanup(cleanup, *, allow_truncated_logs=False):
@@ -817,84 +1038,21 @@ def _joined_cleanup(cleanup, *, allow_truncated_logs=False):
     return _all(checks) if processes else None
 
 
-def _owner_receipt(receipt, role, period):
+def _owner_receipt(receipt, role):
     receipt = _mapping(receipt)
     if not receipt:
         return None
-    checks = [
-        _eq(receipt.get("schemaVersion"), 1),
-        _eq(receipt.get("kind"), "time-constraint"),
-        _eq(receipt.get("ownerRole"), role),
-    ]
-    checks += [
-        _flag(receipt.get(key))
-        for key in (
-            "healthy",
-            "cleanupReturned",
-            "nativePolicyRequested",
-            "selfPortAcquired",
-            "setterAttempted",
-            "baselineOK",
-            "applyReadbackOK",
-            "endReadbackOK",
-            "resetReadbackOK",
-            "finishThreadMatchesCreator",
-        )
-    ]
-    checks += [
-        _eq(receipt.get(key), 0)
-        for key in (
-            "creatorThreadIDReturnCode",
-            "finishThreadIDReturnCode",
-            "setReturnCode",
-            "resetReturnCode",
-            "deallocateReturnCode",
-        )
-    ]
-    creator, finisher = (
-        receipt.get("creatorNativeThreadID"),
-        receipt.get("finishNativeThreadID"),
+    return _all(
+        [
+            _eq(receipt.get("schemaVersion"), 1),
+            _eq(receipt.get("kind"), "qos"),
+            _eq(receipt.get("ownerRole"), role),
+            _flag(receipt.get("healthy")),
+            _flag(receipt.get("cleanupReturned")),
+            _eq(receipt.get("nativePolicyRequested"), False),
+            _eq(receipt.get("selfPortAcquired"), False),
+        ]
     )
-    checks.append(
-        creator == finisher and creator > 0
-        if type(creator) is int and type(finisher) is int
-        else None
-    )
-    checks += [
-        _eq(receipt.get(key), value)
-        for key, value in (
-            ("periodNanoseconds", period),
-            ("computationNanoseconds", 50000),
-            ("constraintNanoseconds", 100000),
-        )
-    ]
-    timebase = _mapping(receipt.get("timebase"))
-    numer, denom = timebase.get("numer"), timebase.get("denom")
-    if type(numer) is int and numer > 0 and type(denom) is int and denom > 0:
-        wanted = {
-            key: (value * denom + numer - 1) // numer
-            for key, value in (
-                ("period", period),
-                ("computation", 50000),
-                ("constraint", 100000),
-            )
-        }
-        wanted["preemptible"] = 1
-        checks.append(_eq(timebase.get("returnCode"), 0))
-        checks.extend(
-            snapshot_valid(receipt.get(key), wanted, ordinary=ordinary)
-            if key in receipt
-            else None
-            for key, ordinary in (
-                ("baseline", True),
-                ("applied", False),
-                ("policyBeforeReset", False),
-                ("reset", True),
-            )
-        )
-    else:
-        checks.append(None)
-    return _all(checks)
 
 
 def _cpu(usage, wall):
@@ -916,15 +1074,53 @@ def _cpu(usage, wall):
 
 def hop_business_evidence(peer, driver_manifest, public_manifest):
     """Use the actual joined application's window proof, keeping UNKNOWN intact."""
+    from .mac_native_hop import CORE_FEATURE, PEER_COUNTER_BASIS, PROFILES, SOURCE
+
     business = _mapping(peer.get("hopBusiness"))
     if not business or (
         business.get("status") == "UNKNOWN"
         and business.get("businessAcrossHops") is None
     ):
         return None
+    source = business.get("source")
+    if driver_manifest.get("nativeHopAckWitness") is True and source != SOURCE:
+        return None
+    if source == SOURCE:
+        profile = public_manifest.get("profileID")
+        candidates = {str(port) for port in PROFILES.get(profile, ())}
+        proofs = _rows(business.get("generationProofs"))
+        qualified = []
+        for proof in proofs:
+            proof = _mapping(proof)
+            by_port = _mapping(proof.get("acceptedSamplesByPort"))
+            keys = {str(port) for port in by_port}
+            qualified.append(
+                _count(proof.get("generation"))
+                and proof["generation"] > 0
+                and 2 <= len(keys) == len(by_port)
+                and keys <= candidates
+                and all(_count(count) and count > 0 for count in by_port.values())
+            )
+        source_verified = all(
+            (
+                bool(candidates),
+                driver_manifest.get("nativeHopAckWitness") is True,
+                business.get("profileID")
+                == profile
+                == driver_manifest.get("profileID"),
+                business.get("processingMode")
+                == public_manifest.get("processingMode")
+                == driver_manifest.get("mode"),
+                business.get("coreFeature") == CORE_FEATURE,
+                business.get("peerCounterBasis") == PEER_COUNTER_BASIS,
+                bool(qualified) and all(qualified),
+            )
+        )
+    else:
+        source_verified = _eq(source, "owned-server-application-port-accounting-v1")
     return _all(
         [
-            _eq(business.get("source"), "owned-server-application-port-accounting-v1"),
+            source_verified,
             _eq(business.get("runID"), driver_manifest.get("runID")),
             _eq(business.get("windowID"), driver_manifest.get("windowID")),
             _eq(business.get("acceptanceWindowID"), public_manifest.get("windowID")),
@@ -938,12 +1134,17 @@ def hop_business_evidence(peer, driver_manifest, public_manifest):
 def collect(public_manifest, driver_manifest, run_record):
     """Return independent evidence without opening files or trusting PASS text."""
     validate_manifest(public_manifest)
-    actual_sends = uses_actual_sends(public_manifest)
-    current = uses_current_acceptance(public_manifest)
     driver_manifest, run_record = _mapping(driver_manifest), _mapping(run_record)
     prepared = _mapping(run_record.get("preparation"))
-    driver = _mapping(run_record.get("driver"))
-    client = _mapping(driver.get("client"))
+    linux = public_manifest["packetPath"] == LINUX_PACKET_PATH
+    if linux:
+        from .mac_full_linux_reference import _routing_checks
+
+        driver = _mapping(run_record.get("linuxGuest"))
+        client = _mapping(driver.get("driver"))
+    else:
+        driver = _mapping(run_record.get("driver"))
+        client = _mapping(driver.get("client"))
     native = _mapping(client.get("evidence"))
     evidence = {
         key: _public(deepcopy(native.get(key, {})))
@@ -959,7 +1160,9 @@ def collect(public_manifest, driver_manifest, run_record):
             # Full successful send counts cannot rescue an original source
             # write that returned at/after active_end. Never manufacture True.
             evidence["input"]["udpSupplyValid"] = False
-    clocks = _clock(client)
+    clocks, clock_boundaries = _clock(client)
+    if clock_boundaries is not None:
+        evidence["clockBoundaries"] = clock_boundaries
     rows = [_mapping(row) for row in _rows(client.get("httpFlows"))]
     expected_flows = [_mapping(row) for row in _rows(driver_manifest.get("fullFlows"))]
     origin_flows = {}
@@ -1114,10 +1317,7 @@ def collect(public_manifest, driver_manifest, run_record):
                             and row.get("cnBranch") == branch
                             and _count(row.get("flow"))
                         },
-                        allow_boundary_completion=current,
                     )
-                    if actual_sends
-                    else _flag(receipt.get("valid"))
                     for branch, receipt in origins.items()
                 ],
             ]
@@ -1132,9 +1332,9 @@ def collect(public_manifest, driver_manifest, run_record):
         ),
     )
     pacing, dns = _mapping(client.get("pacing")), _mapping(client.get("dns"))
-    business_owner = _owner_receipt(pacing.get("threadScheduling"), "business", 200000)
+    business_owner = _owner_receipt(pacing.get("threadScheduling"), "business")
     dns_owner = _owner_receipt(
-        _mapping(dns.get("pacingTimer")).get("threadScheduling"), "dns", 1000000
+        _mapping(dns.get("pacingTimer")).get("threadScheduling"), "dns"
     )
     dns_runtime = _mapping(dns.get("runtimeOwner"))
     runtime_valid = _all(
@@ -1153,17 +1353,13 @@ def collect(public_manifest, driver_manifest, run_record):
             ],
         ]
     )
-    evidence["ttc"] = {
+    evidence["pacingOwners"] = {
         "available": bool(pacing or dns),
         "businessOwner": business_owner,
         "dnsOwner": dns_owner,
         "dedicatedDNSRuntime": runtime_valid,
-        "businessPeriodNanoseconds": _mapping(pacing.get("threadScheduling")).get(
-            "periodNanoseconds"
-        ),
         "businessBatchLimit": pacing.get("batchLimit"),
-        "nativeReadbacksRequired": True,
-        "nominalNotHardCPUCap": True,
+        "scheduling": "qos",
     }
     evidence["input"]["ownerReceiptsValid"] = _all(
         [
@@ -1171,18 +1367,21 @@ def collect(public_manifest, driver_manifest, run_record):
             dns_owner,
             runtime_valid,
             _eq(pacing.get("batchLimit"), 16),
+            _eq(_mapping(pacing.get("pacingTimer")).get("backend"), "ordinary"),
             _flag(_mapping(pacing.get("pacingTimer")).get("healthy")),
+            _eq(_mapping(dns.get("pacingTimer")).get("backend"), "ordinary"),
+            _flag(_mapping(dns.get("pacingTimer")).get("healthy")),
         ]
     )
     evidence["input"]["clockMappingValid"] = clocks
     evidence["input"]["available"] = _all(
         [
             _flag(evidence["input"].get("available")),
-            _eq(driver.get("diagnostic"), False),
+            _eq(client.get("preflightOnly"), False),
             _eq(client.get("formalWindow"), True),
         ]
     )
-    if actual_sends:
+    if udp_applies:
         expected_up = {
             row.get("flow")
             for row in expected_flows
@@ -1190,28 +1389,13 @@ def collect(public_manifest, driver_manifest, run_record):
             and row.get("direction") == "up"
             and _count(row.get("flow"))
         }
-        if current and udp_applies:
-            evidence["input"]["udpSenderReceiptsValid"] = _udp_sender_receipts_valid(
-                client.get("udpSendFlows"), expected_up
-            )
-        if pacing:
-            evidence["input"]["pacingWindowValid"] = _pacing_window_valid(
-                pacing, owner_receipts_checked=current
-            )
-        if dns:
-            evidence["input"]["sentWithinActiveWindow"] = (
-                _count(dns.get("sent"))
-                and _eq(dns.get("active_sent"), dns["sent"]) is True
-                and (
-                    not udp_applies
-                    or _udp_sends_within_active_window(
-                        client.get("udpSendFlows"),
-                        expected_up,
-                        origins,
-                    )
-                )
-            )
-            _observe_actual_dns(evidence["dns"], dns)
+        evidence["input"]["udpSenderReceiptsValid"] = _udp_sender_receipts_valid(
+            client.get("udpSendFlows"), expected_up
+        )
+    if pacing:
+        evidence["input"]["pacingWindowValid"] = _pacing_window_valid(pacing)
+    if dns:
+        _observe_actual_dns(evidence["dns"], dns)
     relay = _mapping(run_record.get("dnsRelay"))
     direct_route = _mapping(run_record.get("dnsRouteObservation"))
     evidence["dns"]["directRouteVerified"] = _all(
@@ -1219,11 +1403,11 @@ def collect(public_manifest, driver_manifest, run_record):
             _flag(direct_route.get("throughCore")),
             _flag(direct_route.get("directSelected")),
             _flag(direct_route.get("pressureNamesOnly")),
-            _flag(relay.get("joined")),
-            _flag(relay.get("healthy")),
+            _flag(relay.get("joined")) if relay else True,
+            _flag(relay.get("healthy")) if relay else True,
         ]
     )
-    routing = _mapping(run_record.get("routing"))
+    routing = _mapping(driver.get("routing") if linux else run_record.get("routing"))
     targets = _rows(driver_manifest.get("targets"))
     witnessed = set()
     udp_definitions = {
@@ -1340,15 +1524,25 @@ def collect(public_manifest, driver_manifest, run_record):
         "activeStartUnixNS": active_start,
         "uncertaintyNS": uncertainty,
     }
-    if not actual_sends and "seenSHA256" in dns:
-        evidence["dns"]["available"] = _all(
-            [
-                _flag(evidence["dns"].get("available")),
-                _eq(
-                    dns.get("seenSHA256"),
-                    hashlib.sha256(bytes([255]) * 7500).hexdigest(),
+    if linux and routing:
+        checks = _routing_checks(driver, driver_manifest)
+        evidence["cnRouting"]["bothBranchWitnesses"] = checks["actualCNAndOtherRouting"]
+        evidence["cnRouting"]["actualRouting"] = _all(checks.values())
+        evidence["cnRouting"]["witnessedTargets"] = routing.get("actualWitnesses")
+        evidence["controller"].update(
+            idleThroughoutActive=checks["controllerIdleBeforeActive"],
+            requiredWitnesses=routing.get("requiredWitnesses"),
+            actualWitnesses=routing.get("actualWitnesses"),
+            activeStartUnixNS=client.get("activeStartUnixNS"),
+            uncertaintyNS=client.get("activeStartUncertaintyNS"),
+            lastQueryFinishedUnixNS=max(
+                (
+                    value
+                    for query in _rows(routing.get("queries"))
+                    if _count(value := _mapping(query).get("finishedUnixNS"))
                 ),
-            ]
+                default=None,
+            ),
         )
     peer = _mapping(run_record.get("peer"))
     snapshots = _mapping(peer.get("snapshots"))
@@ -1360,7 +1554,7 @@ def collect(public_manifest, driver_manifest, run_record):
                 peer_joined,
                 _joined_cleanup(
                     _mapping(peer.get("environment")).get("server_cleanup"),
-                    allow_truncated_logs=current,
+                    allow_truncated_logs=True,
                 ),
             ]
         )
@@ -1380,8 +1574,6 @@ def collect(public_manifest, driver_manifest, run_record):
             ]
         )
     )
-    if not current and not direct:
-        peer_healthy = _all([peer_healthy, peer_joined])
     origin_binary_identity = _all(
         is_sha256(
             _mapping(_mapping(run_record.get("origins")).get(branch)).get(
@@ -1443,27 +1635,33 @@ def collect(public_manifest, driver_manifest, run_record):
         if hopping
         else None,
     }
-    core = _mapping(driver.get("coreProcess"))
-    memory = evaluate_memory(core, qualified=False)
+    if hopping and driver_manifest.get("nativeHopAckWitness") is True:
+        from .mac_native_hop import SOURCE
+
+        proof = _mapping(peer.get("hopBusiness"))
+        if proof.get("source") == SOURCE:
+            evidence["ports"]["nativeHopWitness"] = _public(deepcopy(proof))
+    extension = _mapping(driver.get("networkExtension"))
+    memory = evaluate_memory(extension, qualified=False)
     available = (
-        memory.get("evidenceAvailable") if core.get("memory") is not None else None
+        memory.get("evidenceAvailable") if extension.get("memory") is not None else None
     )
     evidence["memory"] = {
         "available": available,
         "metric": "physical_footprint" if available is True else None,
         "peakKind": "kernel_lifetime" if available is True else None,
         "source": "mach-kernel" if available is True else None,
-        "coreWorkerOnly": available,
-        "workerPID": core.get("pid"),
+        "scope": memory.get("scope") if available is True else None,
+        "extensionPID": extension.get("pid"),
         "peakBytes": memory.get("peakBytes"),
         "currentBytes": memory.get("currentBytes"),
-        "coverage": list(MEMORY_COVERAGE) if available is True else None,
-        "rssReferenceBytes": _mapping(core.get("usage")).get("maxRSSBytes"),
+        "coverage": memory.get("coverage"),
+        "rssReferenceBytes": memory["resident"].get("peakBytes"),
         "validationChecks": memory.get("checks"),
     }
     lifecycle = _mapping(driver.get("coreLifecycle"))
     process = _mapping(run_record.get("driverProcess"))
-    packet = _mapping(driver.get("packetFixture"))
+    tun = _mapping(driver.get("tun"))
     origin_records = _mapping(run_record.get("origins"))
     origin_joins = _all(
         _all(
@@ -1476,19 +1674,17 @@ def collect(public_manifest, driver_manifest, run_record):
                 ),
                 _joined_cleanup(
                     _mapping(origin_records.get(branch)).get("serverCleanup"),
-                    allow_truncated_logs=current,
+                    allow_truncated_logs=True,
                 ),
             ]
         )
         for branch in ("hit", "miss")
     )
-    normal_core = _all(
+    normal_extension = _all(
         [
-            _flag(core.get("joined")),
-            _eq(core.get("exitCode"), 0),
-            _eq(core.get("forcedTermination"), False),
-            _eq(core.get("stderrReadError"), False),
-            _flag(core.get("controlExitAcknowledged")),
+            _flag(extension.get("joined")),
+            _flag(extension.get("disconnected")),
+            _eq(extension.get("forcedTermination"), False),
         ]
     )
     group = _mapping(process.get("processGroupCleanup"))
@@ -1506,50 +1702,115 @@ def collect(public_manifest, driver_manifest, run_record):
         "normalStop": _all(
             [
                 _flag(lifecycle.get("stopOK")),
-                _flag(_mapping(core.get("shutdown")).get("cleanupStopOK")),
+                _flag(_mapping(extension.get("shutdown")).get("cleanupStopOK")),
             ]
         ),
         "coreDestroyed": _all(
             [
                 _flag(lifecycle.get("destroyOK")),
-                _flag(_mapping(core.get("shutdown")).get("cleanupDestroyOK")),
+                _flag(_mapping(extension.get("shutdown")).get("cleanupDestroyOK")),
             ]
         ),
-        "observerJoined": _flag(_mapping(core.get("memory")).get("finalObservation")),
+        "observerJoined": _flag(
+            _mapping(extension.get("memory")).get("finalObservation")
+        ),
         "allOwnersJoined": _all(
             [
-                normal_core,
+                normal_extension,
                 _flag(process.get("joined")),
                 _flag(process.get("processGroupEmpty")),
                 _flag(process.get("outputReaderJoined")),
-                _flag(driver.get("signalWatcherJoined")),
-                _flag(packet.get("txJoined")),
-                _flag(packet.get("rxJoined")),
-                _flag(_mapping(packet.get("clientNetstack")).get("joined")),
+                _flag(_mapping(driver.get("nativeIO")).get("signalTaskJoined")),
+                _flag(_mapping(driver.get("nativeIO")).get("joined")),
                 _flag(_mapping(client.get("owners")).get("joined")),
                 connection_drivers,
                 _flag(routing.get("joined")),
-                _flag(relay.get("joined")),
+                _flag(relay.get("joined")) if relay else True,
                 origin_joins,
-                peer_joined if current else peer_healthy,
+                peer_joined,
             ]
         ),
         "noForcedKill": _all(
             [
-                _eq(core.get("forcedTermination"), False),
-                _eq(relay.get("forcedTermination"), False),
+                _eq(extension.get("forcedTermination"), False),
+                _eq(relay.get("forcedTermination"), False) if relay else True,
                 _eq(group.get("killRequested"), False),
             ]
         ),
         "noAbnormalExit": _all(
             [
-                normal_core,
+                normal_extension,
                 _eq(process.get("exit_code"), 0),
                 _eq(driver.get("executionOK"), True),
-                _eq(packet.get("bridgeFailures"), 0),
             ]
         ),
     }
+    if linux:
+        process = _mapping(driver.get("memory"))
+        evidence["memory"] = _linux_memory(process)
+        cleanup = _mapping(driver.get("cleanup"))
+        dns_origin = _mapping(run_record.get("linuxDNSOrigin"))
+        normal_stop = _all(
+            [
+                _flag(process.get("sigint_requested")),
+                process.get("exited_before_close", False) is False,
+                _flag(cleanup.get("coreSIGINT")),
+            ]
+        )
+        evidence["lifecycle"] = {
+            "available": bool(driver),
+            "normalStop": normal_stop,
+            "coreExited": _all(
+                [_eq(process.get("exit_code"), 0), _flag(cleanup.get("coreExit0"))]
+            ),
+            "observerJoined": _flag(process.get("cleanup")),
+            "allOwnersJoined": _all(
+                [
+                    _flag(run_record.get("linuxGuestJoined")),
+                    _flag(process.get("cleanup")),
+                    *[
+                        _flag(cleanup.get(key))
+                        for key in (
+                            "coreJoined",
+                            "coreGroupEmpty",
+                            "clientJoined",
+                            "clientGroupEmpty",
+                            "nativeIOJoined",
+                            "nativePreparationCleaned",
+                            "realTunCleaned",
+                        )
+                    ],
+                    _flag(tun.get("cleanup")),
+                    _flag(_mapping(client.get("owners")).get("joined")),
+                    connection_drivers,
+                    _flag(routing.get("joined")),
+                    _flag(dns_origin.get("stoppedByOwner")),
+                    _flag(dns_origin.get("normalExit")),
+                    origin_joins,
+                    peer_joined,
+                ]
+            ),
+            "noForcedKill": _all(
+                [
+                    _eq(process.get("forced_signals"), []),
+                    *[
+                        _flag(cleanup.get(key))
+                        for key in (
+                            "noForcedSignals",
+                            "noForcedCoreGroupCleanup",
+                            "noForcedClientGroupCleanup",
+                        )
+                    ],
+                ]
+            ),
+            "noAbnormalExit": _all(
+                [
+                    _eq(process.get("status"), "PASS"),
+                    _flag(cleanup.get("coreExit0")),
+                    _flag(cleanup.get("clientExit0")),
+                ]
+            ),
+        }
     if public_manifest["coverage"]["visionUpstreamTLS13Required"]:
         https_remote = [
             row
@@ -1587,23 +1848,21 @@ def collect(public_manifest, driver_manifest, run_record):
     build = _mapping(run_record.get("build"))
     build_eligibility = _build_eligibility(build)
     observed_identity = _mapping(run_record.get("identityVerification"))
+    execution = _mapping(driver.get("execution"))
+    native_tun = (
+        _linux_tun_verified(tun, execution, process.get("pid"))
+        if linux
+        else native_tun_verified(tun, extension.get("pid"))
+    )
     evidence["identity"] = {
         "available": bool(build),
         **deepcopy(public_manifest.get("identity", {})),
-        "workerPID": core.get("pid"),
+        "extensionPID": extension.get("pid"),
         "platform": "Darwin"
         if _mapping(run_record.get("environment")).get("platform") == "Darwin"
         else None,
-        "packetPath": public_manifest["packetPath"]
-        if _all(
-            [
-                _flag(packet.get("txJoined")),
-                _flag(packet.get("rxJoined")),
-                _eq(packet.get("bridgeFailures"), 0),
-            ]
-        )
-        is True
-        else None,
+        "packetPath": PACKET_PATH if native_tun is True else None,
+        "nativeTunVerified": native_tun,
         "windowID": public_manifest["windowID"]
         if isinstance(driver_manifest.get("windowID"), str)
         and driver.get("windowID") == driver_manifest.get("windowID")
@@ -1612,24 +1871,105 @@ def collect(public_manifest, driver_manifest, run_record):
         "comparisonContext": deepcopy(public_manifest.get("comparisonContext"))
         if valid_comparison_context(public_manifest.get("comparisonContext"))
         else None,
-        "freshWorker": _flag(observed_identity.get("freshWorker")),
+        "freshExtension": _flag(observed_identity.get("freshExtension")),
         "buildVerified": _flag(build.get("verified")),
         "productionBuild": build_eligibility["productionBuild"],
         "buildEligibility": build_eligibility,
     }
+    if linux:
+        wrapper = _mapping(driver.get("workload"))
+        process_identity = _mapping(process.get("identity"))
+        frozen = _mapping(public_manifest.get("identity"))
+        generator_sha = run_record.get("linuxGeneratorSHA256")
+        pid = process.get("pid")
+        start = process_identity.get("start")
+        image = process_identity.get("executable_device_inode")
+        core_owner = _mapping(execution.get("coreProcess"))
+        generator_owner = _mapping(execution.get("driverProcess"))
+        generator_pid = generator_owner.get("pid")
+        generator_image = generator_owner.get("executableDeviceInode")
+        evidence["identity"].update(
+            platform="Linux"
+            if execution.get("packetPath") == LINUX_PACKET_PATH
+            else None,
+            packetPath=LINUX_PACKET_PATH if native_tun is True else None,
+            corePID=pid,
+            windowID=public_manifest["windowID"]
+            if isinstance(driver_manifest.get("runID"), str)
+            and driver.get("runID") == driver_manifest["runID"]
+            and isinstance(driver_manifest.get("windowID"), str)
+            and driver.get("windowID")
+            == client.get("windowID")
+            == driver_manifest["windowID"]
+            else None,
+            freshLinuxProcess=_all(
+                [
+                    _flag(execution.get("ready")),
+                    _count(pid) and pid > 0,
+                    _count(start) and start > 0,
+                    isinstance(image, str)
+                    and re.fullmatch(r"\d+:\d+", image) is not None,
+                    _eq(core_owner.get("pid"), pid),
+                    _eq(core_owner.get("executableDeviceInode"), image),
+                    _count(process.get("samples")) and process["samples"] > 0,
+                ]
+            ),
+            nativeExecutionVerified=_all(
+                [
+                    _eq(execution.get("client"), "vole"),
+                    _flag(execution.get("inputsVerified")),
+                    _eq(wrapper.get("executionDriver"), "linux-vole"),
+                    _eq(wrapper.get("client"), "vole"),
+                    _eq(wrapper.get("packetPath"), LINUX_PACKET_PATH),
+                    _eq(
+                        wrapper.get("processingMode"), public_manifest["processingMode"]
+                    ),
+                    _eq(
+                        client.get("processingMode"), public_manifest["processingMode"]
+                    ),
+                    _eq(client.get("status"), "MEASURED"),
+                    "referenceClient" in client and client["referenceClient"] is None,
+                    "referenceMeasurementPolicy" not in client,
+                    "referenceMeasurementPolicy" not in wrapper,
+                    _eq(wrapper.get("driver"), client),
+                    _count(generator_pid) and generator_pid > 0,
+                    _eq(_mapping(driver.get("client")).get("pid"), generator_pid),
+                    isinstance(generator_image, str)
+                    and re.fullmatch(r"\d+:\d+", generator_image) is not None,
+                    _eq(execution.get("coreSHA256"), frozen["coreBinarySHA256"])
+                    if is_sha256(frozen.get("coreBinarySHA256"))
+                    else None,
+                    _eq(execution.get("driverSHA256"), generator_sha)
+                    if is_sha256(generator_sha)
+                    else None,
+                ]
+            ),
+        )
     if (
         build.get("verified") is not True
         or _mapping(run_record.get("inputVerification")).get("after") is not True
     ):
         evidence["identity"]["available"] = None
-        evidence["identity"]["freshWorker"] = None
+        evidence["identity"]["freshExtension"] = None
     evidence["cpuReference"] = {
-        "coreWorker": _cpu(core.get("usage"), core.get("actualWallSeconds")),
+        "networkExtension": _cpu(
+            extension.get("usage"), extension.get("actualWallSeconds")
+        ),
         "generatorParent": _cpu(
             driver.get("parentSelfResources"), process.get("elapsed_seconds")
         ),
         "separateScopes": True,
     }
+    if linux:
+        evidence["cpuReference"] = {
+            "linuxCore": {
+                "userCPUSeconds": process.get("user_seconds"),
+                "systemCPUSeconds": process.get("system_seconds"),
+                "source": "owned-child-wait4",
+                "referenceOnly": True,
+            },
+            "separateScopes": True,
+        }
     evidence["audit"] = {
         "schemaVersion": 1,
         "driverWindowID": driver_manifest.get("windowID"),

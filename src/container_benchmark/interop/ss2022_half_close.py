@@ -18,6 +18,7 @@ from pathlib import Path
 
 from ..guest_architecture import musl_target
 from ..releases import latest_release, release_asset
+from ..server_vm import watch_server_files
 from . import mihomo_interop as reference
 from . import ss_rust_interop
 from .mihomo_lab import (
@@ -612,6 +613,9 @@ def run(source, binary, output, selected, clients):
                 )
                 for port in (24500, 24501, 24503):
                     reference._wait_tcp(origin.ipv4, port)
+                stack.enter_context(
+                    watch_server_files(peer, "peer/ready", "peer/status.json")
+                )
                 peer.execute(
                     [
                         "/bin/sh",
@@ -641,6 +645,18 @@ def run(source, binary, output, selected, clients):
                     for client in clients
                     for case in selected
                 ]
+                stack.enter_context(
+                    watch_server_files(
+                        peer,
+                        "peer/observer.complete",
+                        *(
+                            f"results/peer-{prefix}{case['id']}.json"
+                            for case in fixture_cases
+                            for prefix in ("ready-", "frozen-", "")
+                        ),
+                        push=("active-half-close.json", "peer/observer.stop"),
+                    )
+                )
                 peer.execute(
                     [
                         "/bin/sh",

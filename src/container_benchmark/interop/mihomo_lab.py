@@ -9,10 +9,8 @@ import platform as platform
 import re
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import time
-import tomllib
 import urllib.request
 import uuid
 from datetime import datetime
@@ -45,6 +43,31 @@ PURPOSE = "container-benchmark-interop"
 TARGET = rust_target()
 PACKAGES = DEPENDENCY_PACKAGES
 BASELINE_CAPABILITIES = ("SYS_MODULE",)
+_PROTOCOL_BACKENDS = (
+    "mihomo",
+    "shadowsocks-rust",
+    "xray",
+    "hysteria2",
+    "tuic",
+    "v2ray",
+    "caddy",
+    "trusttunnel",
+    "mieru",
+    "masque",
+    "ech",
+)
+_CONSUMER_ROLES = {"consumer", *(name + "-consumer" for name in _PROTOCOL_BACKENDS)}
+_BUILDER_ROLES = {"builder", "masque-builder", "transparency-builder"}
+_SERVER_ROLES = {
+    "origin",
+    "peer",
+    "network-peer",
+    "ss-plugin-peer",
+    "icmp-peer",
+    "quic-witness-peer",
+    "retirement-origin",
+    *(name + suffix for name in _PROTOCOL_BACKENDS for suffix in ("-origin", "-peer")),
+}
 
 
 def save(path, value):
@@ -83,102 +106,11 @@ def download(url, path, *, limit=768 * 1024**2):
         raise ValueError("official dependency download was empty")
 
 
-def daily(name, prepare):
-    """Check once per local calendar day; stale/partial artifacts never pass."""
-    CACHE.mkdir(parents=True, exist_ok=True)
-    if CACHE.is_symlink() or CACHE.parent.is_symlink():
-        raise ValueError("interop cache must not use a symlink")
-    directory = CACHE / name
-    metadata = directory / "identity.json"
-    if directory.is_symlink() or metadata.is_symlink():
-        raise ValueError("interop cache entry must not use a symlink")
-    today = datetime.now().astimezone().date().isoformat()
-    if metadata.is_file():
-        record = json.loads(metadata.read_text())
-        if not isinstance(record.get("files"), dict) or any(
-            Path(filename).name != filename or (directory / filename).is_symlink()
-            for filename in record["files"]
-        ):
-            raise ValueError("interop cached files must be regular single-level names")
-        if record.get("checked_day") == today and all(
-            (directory / filename).is_file()
-            and sha256(directory / filename) == checksum
-            for filename, checksum in record.get("files", {}).items()
-        ):
-            return directory, record
-    staging = Path(tempfile.mkdtemp(prefix="refresh-", dir=CACHE))
-    try:
-        record = prepare(staging)
-        record.update(
-            checked_day=today,
-            files={
-                path.name: sha256(path) for path in staging.iterdir() if path.is_file()
-            },
-        )
-        save(staging / "identity.json", record)
-        if directory.exists():
-            if directory.is_symlink() or directory.parent != CACHE:
-                raise ValueError("shared cache path is not owned")
-            shutil.rmtree(directory)
-        staging.replace(directory)
-        return directory, record
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
-
-
 def official_mihomo(root):
     """Use the canonical release cache shared with comparison clients."""
     from ..releases import prepare_binary
 
     return prepare_binary(Path(root) / "artifacts")["identity"]
-
-
-def official_rust():
-    def prepare(staging):
-        manifest = staging / "channel.toml"
-        download(
-            "https://static.rust-lang.org/dist/channel-rust-stable.toml",
-            manifest,
-            limit=4 * 1024**2,
-        )
-        data = tomllib.loads(manifest.read_text())
-        target = data["pkg"]["rust"]["target"][TARGET]
-        if target["available"] is not True or not target["xz_url"].startswith(
-            "https://static.rust-lang.org/dist/"
-        ):
-            raise ValueError("official Rust stable target unavailable")
-        archive = staging / "rust.tar.xz"
-        cached = CACHE / "rust/rust.tar.xz"
-        if (
-            cached.is_file()
-            and not cached.is_symlink()
-            and sha256(cached) == target["xz_hash"]
-        ):
-            shutil.copyfile(cached, archive)
-        else:
-            download(target["xz_url"], archive)
-        if sha256(archive) != target["xz_hash"]:
-            raise ValueError("official Rust archive checksum mismatch")
-        version = data["pkg"]["rust"]["version"].split()[0]
-        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-            raise ValueError("official Rust stable version is invalid")
-        with tarfile.open(archive, "r:xz") as package:
-            installer_files = [
-                member.name
-                for member in package.getmembers()
-                if member.isfile()
-                and Path(member.name).parent == Path(f"rust-{version}-{TARGET}")
-            ]
-        return {
-            "version": version,
-            "target": TARGET,
-            "archive_root": f"rust-{version}-{TARGET}",
-            "archive_sha256": target["xz_hash"],
-            "installer_files": installer_files,
-        }
-
-    return daily("rust-" + TARGET, prepare)
 
 
 def owned_network():
@@ -193,7 +125,77 @@ def owned_network():
         raise RuntimeError("owned Mihomo NAT network required")
 
 
-class Guest:
+def Guest(
+    session,
+    image,
+    role,
+    *,
+    cache=None,
+    source=False,
+    capabilities=(),
+    drop_capabilities=(),
+):
+    """Choose an owned compute backend without changing the interop consumer."""
+    capabilities = tuple(capabilities)
+    drop_capabilities = tuple(drop_capabilities)
+    tun_consumer = role in _CONSUMER_ROLES
+    limited_peer = role in {"icmp-peer", "quic-witness-peer"}
+    allowed_drops = (
+        {"NET_RAW"} if tun_consumer else {"SYS_ADMIN"} if limited_peer else set()
+    )
+    if (
+        set(drop_capabilities) - allowed_drops
+        or set(drop_capabilities) & set(capabilities)
+        or (limited_peer and set(capabilities) != {"NET_ADMIN", "NET_RAW"})
+        or set(capabilities) - {"NET_ADMIN", "SYS_ADMIN", "NET_RAW"}
+        or (
+            "NET_RAW" in capabilities
+            and (not (tun_consumer or limited_peer) or "NET_ADMIN" not in capabilities)
+        )
+        or (
+            "SYS_ADMIN" in capabilities
+            and (
+                not (
+                    role in {"masque-peer", "ss-plugin-peer", "network-peer"}
+                    or tun_consumer
+                )
+                or "NET_ADMIN" not in capabilities
+            )
+        )
+    ):
+        raise ValueError("unsupported interop container capability")
+    if source and role not in _BUILDER_ROLES:
+        raise ValueError("interop Vole source is only available to a builder")
+    if tun_consumer or role in _BUILDER_ROLES or role == "core":
+        return _ContainerGuest(
+            session,
+            image,
+            role,
+            cache=cache,
+            source=source,
+            capabilities=capabilities,
+            drop_capabilities=drop_capabilities,
+        )
+    if role not in _SERVER_ROLES and re.fullmatch(r"pmtu-origin-[0-9]+", role) is None:
+        raise ValueError("unsupported interop guest role")
+
+    from ..server_vm import ServerGuest
+
+    guest = ServerGuest(
+        session.work,
+        image,
+        role=role,
+        cache=cache,
+        layout="interop",
+        session=session,
+        capabilities=capabilities,
+        drop_capabilities=drop_capabilities,
+    )
+    session.guests.append(guest)
+    return guest
+
+
+class _ContainerGuest:
     def __init__(
         self,
         session,
@@ -209,58 +211,8 @@ class Guest:
         self.name = f"vole-interop-{session.run_id}-{role}"
         self.cache, self.source = cache, source
         self.resource_arguments, self.memory_bytes = allocation(role, source=source)
-        self.capabilities = tuple(capabilities)
-        self.drop_capabilities = tuple(drop_capabilities)
-        tun_consumer = role == "consumer" or role in {
-            backend + "-consumer"
-            for backend in (
-                "mihomo",
-                "shadowsocks-rust",
-                "xray",
-                "hysteria2",
-                "tuic",
-                "v2ray",
-                "caddy",
-                "trusttunnel",
-                "mieru",
-                "masque",
-                "ech",
-            )
-        }
-        allowed_drops = (
-            {"NET_RAW"}
-            if tun_consumer
-            else (
-                {"SYS_ADMIN"} if role in {"icmp-peer", "quic-witness-peer"} else set()
-            )
-        )
-        if (
-            set(self.drop_capabilities) - allowed_drops
-            or set(self.drop_capabilities) & set(self.capabilities)
-            or (
-                role in {"icmp-peer", "quic-witness-peer"}
-                and set(self.capabilities) != {"NET_ADMIN", "NET_RAW"}
-            )
-            or set(self.capabilities) - {"NET_ADMIN", "SYS_ADMIN", "NET_RAW"}
-            or (
-                "NET_RAW" in self.capabilities
-                and (
-                    not (tun_consumer or role in {"icmp-peer", "quic-witness-peer"})
-                    or "NET_ADMIN" not in self.capabilities
-                )
-            )
-            or (
-                "SYS_ADMIN" in self.capabilities
-                and (
-                    not (
-                        role in {"masque-peer", "ss-plugin-peer", "network-peer"}
-                        or tun_consumer
-                    )
-                    or "NET_ADMIN" not in self.capabilities
-                )
-            )
-        ):
-            raise ValueError("unsupported interop container capability")
+        self.capabilities = capabilities
+        self.drop_capabilities = drop_capabilities
         self.record = {
             "role": role,
             "name": self.name,
@@ -499,6 +451,11 @@ def prepare_tools(session, *, extra_packages=()):
 
 def install_tools(guest, *, rust=None):
     """Verify preinstalled tools; each guest keeps its image filesystem intact."""
+    from ..server_vm import ServerGuest
+
+    if isinstance(guest, ServerGuest):
+        guest.check_tools(toolchain=False)
+        return
     verify_prepared_guest(guest, guest.root / (guest.name + "-tools-preflight.log"))
     if rust:
         if rust.get("target") != TARGET:
@@ -547,7 +504,7 @@ class Session:
             try:
                 guest.stop()
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                failures.append("owned container cleanup failed")
+                failures.append("owned interop guest cleanup failed")
         summary = self.work / "summary.md"
         try:
             text = (

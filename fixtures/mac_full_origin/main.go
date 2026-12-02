@@ -1,4 +1,4 @@
-// Standalone owned-container HTTP/HTTPS/UDP origin for the Mac socketpair lab.
+// Owned HTTP/HTTPS/UDP origin for Mac full-workload pressure.
 package main
 
 import (

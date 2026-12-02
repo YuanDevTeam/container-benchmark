@@ -8,17 +8,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import uuid
 from copy import deepcopy
 from pathlib import Path
 
-from .inputs import save, sha256, source_identity
+from .inputs import save
 from .mac_full_acceptance import assess_window
 from .mac_full_checkpoint import (
     read_checkpoint,
     reject_migrated_checkpoint,
-    verify_retained_reports,
     write_checkpoint,
 )
 from .mac_full_collect import public_record
@@ -30,7 +28,6 @@ from .mac_full_plan import (
     is_sha256,
 )
 from .mac_full_rounds import CandidateLedger, RoundLedger
-from .paths import BENCHMARK_ROOT
 
 
 def _mapping(value):
@@ -61,6 +58,9 @@ def _owner_blockers(record):
     owners = {
         key: _mapping(record.get(key)) for key in ("driverProcess", "peer", "dnsRelay")
     }
+    owners["networkExtension"] = _mapping(
+        _mapping(record.get("driver")).get("networkExtension")
+    )
     owners.update(
         {
             "origin-" + str(key): _mapping(value)
@@ -130,10 +130,9 @@ def _fatal_measurement_reasons(record, assessment):
     if lifecycle.get("noForcedKill") is False:
         reasons.append("forced-termination")
     process = _mapping(record.get("driverProcess"))
-    core = _mapping(_mapping(record.get("driver")).get("coreProcess"))
-    for receipt, key in ((process, "exit_code"), (core, "exitCode")):
-        if type(receipt.get(key)) is int and receipt[key] != 0:
-            reasons.append("abnormal-client-exit")
+    core = _mapping(_mapping(record.get("driver")).get("networkExtension"))
+    if type(process.get("exit_code")) is int and process["exit_code"] != 0:
+        reasons.append("abnormal-generator-exit")
     if core.get("forcedTermination") is True:
         reasons.append("forced-client-termination")
     peer = _mapping(record.get("peer"))
@@ -199,23 +198,6 @@ def _same_planned_coordinates(original, saved):
     return len(plain) == len(bound) and all(
         all(left.get(key) == right.get(key) for key in fields)
         for left, right in zip(plain, bound, strict=True)
-    )
-
-
-def _execution_build_identity(path, build, source, benchmark):
-    """Reuse keeps the identity of the actual compilation, not its Python owner."""
-    from .mac_http_build import REUSE_BUILD_KIND, verify_reuse_build
-
-    record_hash = sha256(Path(path))
-    if build.get("kind") == REUSE_BUILD_KIND:
-        verified = verify_reuse_build(path, source, expected_benchmark=benchmark)
-        if verified != build:
-            raise ValueError("reused build changed during campaign verification")
-        record_hash = verified["originalBuildRecordSHA256"]
-    elif build.get("kind") is not None:
-        raise ValueError("unknown campaign build provenance kind")
-    return digest(
-        {"binarySHA256": build["binarySHA256"], "buildRecordSHA256": record_hash}
     )
 
 
@@ -1010,7 +992,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--list", action="store_true")
-    action.add_argument("--run", action="store_true")
     action.add_argument(
         "--checkpoint-action",
         choices=(
@@ -1022,31 +1003,10 @@ def main(argv=None):
         ),
     )
     parser.add_argument("--action-record")
-    parser.add_argument("--root")
-    parser.add_argument("--source")
-    parser.add_argument("--assets")
-    parser.add_argument("--revision")
-    parser.add_argument("--image")
-    parser.add_argument("--binary")
-    parser.add_argument("--binary-sha", "--binary-sha256", dest="binary_sha")
-    parser.add_argument("--build-record")
-    parser.add_argument("--origin-build")
-    parser.add_argument("--peer-artifacts")
     parser.add_argument("--output")
     parser.add_argument("--checkpoint")
     parser.add_argument("--profiles", nargs="+")
-    parser.add_argument("--window-ids", nargs="+")
-    parser.add_argument("--preflight-only", action="store_true")
-    parser.add_argument("--advance-round", action="store_true")
-    parser.add_argument("--candidate-record")
-    parser.add_argument("--reference-on-failure", action="store_true")
-    parser.add_argument("--reference-build")
     args = parser.parse_args(argv)
-    if args.window_ids is not None:
-        if not args.run:
-            parser.error("--window-ids selects current --run windows only")
-        if args.advance_round:
-            parser.error("--window-ids cannot be combined with --advance-round")
     from .pressure_catalog import catalogue
 
     profiles = catalogue()
@@ -1102,215 +1062,6 @@ def main(argv=None):
         write_checkpoint(checkpoint_path, campaign.snapshot())
         print(json.dumps(result, indent=2))
         return 0
-    required = (
-        "root",
-        "source",
-        "assets",
-        "revision",
-        "image",
-        "binary",
-        "binary_sha",
-        "build_record",
-        "origin_build",
-        "peer_artifacts",
-    )
-    missing = [
-        "--" + key.replace("_", "-") for key in required if not getattr(args, key)
-    ]
-    if missing:
-        parser.error("--run requires " + ", ".join(missing))
-    if args.reference_on_failure != bool(args.reference_build):
-        parser.error(
-            "--reference-on-failure and --reference-build must be supplied together"
-        )
-    if (
-        not is_sha256(args.binary_sha)
-        or re.fullmatch(r"[0-9a-f]{40}", args.revision) is None
-    ):
-        parser.error("exact binary SHA256 and official GeoData revision required")
-    source = Path(args.source.removeprefix("vole=")).resolve(strict=True)
-    root = Path(args.root).absolute()
-    work = (BENCHMARK_ROOT / ".work").absolute()
-    if (
-        root == work
-        or not root.is_relative_to(work)
-        or ".." in root.parts
-        or any(path.is_symlink() for path in (root, *root.parents))
-    ):
-        parser.error("campaign scratch must remain inside an exact owned .work child")
-    binary = Path(args.binary).resolve(strict=True)
-    if sha256(binary) != args.binary_sha:
-        raise ValueError("frozen Mac driver binary changed")
-    build_record = _read_json(args.build_record)
-    origin_build = _read_json(args.origin_build)
-    if (
-        not is_sha256(origin_build.get("binarySHA256"))
-        or sha256(Path(origin_build["binaryPath"])) != origin_build["binarySHA256"]
-        or origin_build.get("builderJoinedBeforeLoad") is not True
-    ):
-        raise ValueError("source-frozen joined origin build required")
-    peer_artifacts = Path(args.peer_artifacts).resolve(strict=True)
-    if not peer_artifacts.is_dir():
-        raise ValueError("explicit prepared peer artifacts directory required")
-    artifact_hashes = {}
-    for path in sorted(peer_artifacts.rglob("*")):
-        if path.is_symlink():
-            raise ValueError("peer artifacts must be exact regular owned files")
-        if path.is_file():
-            artifact_hashes[path.relative_to(peer_artifacts).as_posix()] = sha256(path)
-    assets = Path(args.assets).resolve(strict=True)
-    asset_hashes = {
-        name: sha256(assets / name) for name in ("geosite.dat", "geoip.dat")
-    }
-
-    def probe():
-        return {
-            "core": source_identity(source),
-            "benchmark": source_identity(BENCHMARK_ROOT),
-        }
-
-    frozen = probe()
-    if any(identity.get("dirty") is not False for identity in frozen.values()):
-        raise ValueError(
-            "freeze clean Core and benchmark sources before campaign execution"
-        )
-    if (
-        build_record.get("source") != frozen["core"]
-        or build_record.get("benchmarkSource") != frozen["benchmark"]
-        or build_record.get("binarySHA256") != args.binary_sha
-        or build_record.get("joined") is not True
-    ):
-        raise ValueError("source-linked driver build differs from campaign freeze")
-    configuration = {
-        "binarySHA256": args.binary_sha,
-        "buildRecordSHA256": sha256(Path(args.build_record)),
-        "originBuildSHA256": sha256(Path(args.origin_build)),
-        "peerArtifacts": artifact_hashes,
-        "geodata": asset_hashes,
-        "revision": args.revision,
-        "image": args.image,
-    }
-    reference_build = None
-    if args.reference_on_failure:
-        from .mac_full_runtime import _reference_build
-
-        reference_build = _reference_build(
-            _read_json(args.reference_build), build_record
-        )
-        configuration.update(
-            referenceOnFailure=True,
-            referenceBuildRecordSHA256=sha256(Path(args.reference_build)),
-            referenceBinarySHA256=reference_build["binarySHA256"],
-            referenceSharedSourcesSHA256=reference_build["sharedSourcesSHA256"],
-            referenceH2SourceSHA256=digest(reference_build["h2Source"]),
-        )
-    build_identity = _execution_build_identity(
-        args.build_record, build_record, source, frozen["benchmark"]
-    )
-    output = (
-        Path(args.output).absolute()
-        if args.output
-        else BENCHMARK_ROOT / "conclusions" / ("mac-full-" + root.name)
-    )
-    checkpoint_path = (
-        Path(args.checkpoint) if args.checkpoint else output / "checkpoint.json"
-    )
-    checkpoint = (
-        read_checkpoint(checkpoint_path, output) if checkpoint_path.exists() else None
-    )
-    if args.candidate_record:
-        if checkpoint is None:
-            raise ValueError("an explicit candidate continues an existing checkpoint")
-        candidate = _read_json(args.candidate_record)
-        campaign = Campaign(
-            plan,
-            build_identity=checkpoint["ledger"]["currentBuildIdentity"],
-            source_freeze=checkpoint["sourceFreeze"],
-            run_configuration=checkpoint["runConfiguration"],
-            checkpoint=checkpoint,
-        )
-        campaign.begin_candidate(
-            build_identity=build_identity,
-            source_freeze=frozen,
-            run_configuration=configuration,
-            candidate_id=candidate["candidateID"],
-            change_sha256=candidate["changeSHA256"],
-            reason=candidate["reason"],
-            shared=candidate.get("shared", True),
-            affected_window_ids=candidate.get("affectedWindowIDs"),
-            protected_regressions=candidate.get("protectedRegressions"),
-        )
-    else:
-        campaign = Campaign(
-            plan,
-            build_identity=build_identity,
-            source_freeze=frozen,
-            run_configuration=configuration,
-            checkpoint=checkpoint,
-        )
-    # Reject bad selection before output creation, persistence or runtime entry.
-    campaign._validate_window_selection(
-        args.window_ids, advance_round=args.advance_round
-    )
-    output.mkdir(parents=True, exist_ok=True)
-
-    def checkpoint_writer(value):
-        # The report directory is explicit; it need not contain the checkpoint.
-        verify_retained_reports(value, output)
-        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        write_checkpoint(checkpoint_path, value)
-
-    def report_writer(run_id, value):
-        save(output / ("report-" + hashlib_safe_id(run_id) + ".json"), value)
-
-    from .mac_full_runtime import run_window
-
-    result = campaign.run_current_round(
-        run_window,
-        profiles,
-        root=root,
-        source=source,
-        runtime_options={
-            "image": args.image,
-            "assets": assets,
-            "revision": args.revision,
-            "binary": binary,
-            "binary_sha256": args.binary_sha,
-            "build_record": args.build_record,
-            "origin_build": origin_build,
-            "peer_artifacts": peer_artifacts,
-            "reference_on_failure": args.reference_on_failure,
-            "reference_build": reference_build,
-        },
-        source_probe=probe,
-        checkpoint_writer=checkpoint_writer,
-        report_writer=report_writer,
-        preflight_only=args.preflight_only,
-        advance_round=args.advance_round,
-        selected_window_ids=args.window_ids,
-    )
-    summary = {
-        "schemaVersion": 1,
-        "workloadVersion": WORKLOAD_VERSION,
-        "status": result["status"],
-        "executionRound": campaign.ledger.state["executionRound"],
-        "counts": plan["counts"],
-        "nextRoundAllowed": campaign.ledger.state["nextRoundAllowed"],
-        "optimizationTasks": campaign.ledger.state["optimizationTasks"],
-        "pendingRegression": campaign.ledger.state["pendingRegression"],
-        "finalQualification": result.get("finalQualification"),
-        "scope": (
-            "Mac socketpair simulation; finite P0 is diagnostic; "
-            "changed execution builds require regression"
-        ),
-    }
-    save(output / "summary.json", summary)
-    print(json.dumps(summary, indent=2))
-    return (
-        0
-        if result["status"] in ("ROUND_PASSED", "DIAGNOSTIC_COMPLETE_NOT_FORMAL")
-        else 1
-    )
 
 
 def hashlib_safe_id(value):

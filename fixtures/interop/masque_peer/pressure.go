@@ -49,7 +49,7 @@ func (c config) targetIPs() (map[netip.Addr]bool, error) {
 		if err != nil || parseErr != nil || portErr != nil || portNumber == 0 || ip.Is4() != origin.Is4() ||
 			(len(c.PressureTargets) == 0 && port != "24553") ||
 			(len(c.PressureTargets) == 0 && ip != origin) ||
-			(len(c.PressureTargets) > 0 && host != c.PeerIP) {
+			(len(c.PressureTargets) > 0 && host != c.sourceIP()) {
 			return nil, errors.New("dns-origin")
 		}
 		if _, exists := targets[ip]; !exists {

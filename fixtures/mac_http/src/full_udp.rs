@@ -2,7 +2,7 @@
 use crate::{
     full_pacer::{Admission, Slot},
     generator_policy_observation::{FreshOwnedThreadRole, OwnedThreadStartReceipt, ThreadPolicy},
-    socketpair::{UdpIo, UdpSendScratch, UdpSender},
+    udp_io::{UdpIo, UdpSendScratch, UdpSender, monotonic_ns},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -12,7 +12,10 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -35,22 +38,6 @@ const FINAL_ROUND_SLICE_WALL_LIMIT: Duration = Duration::from_micros(12);
 #[cfg(feature = "linux-reference")]
 #[path = "full_client/hello_retry.rs"]
 mod hello_retry;
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "full_udp_scratch_tests.rs"]
-mod scratch_path_tests;
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "full_udp_tail_idle_tests.rs"]
-mod tail_idle_tests;
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "full_udp_remote_fairness_tests.rs"]
-mod remote_fairness_tests;
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "full_udp_fixed_drain_tests.rs"]
-mod fixed_drain_controls;
 
 fn error(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
@@ -76,6 +63,102 @@ impl Flow {
             self.origin,
             self.base_port + (sequence % u32::from(self.destinations)) as u16,
         ))
+    }
+}
+
+// A 60-second window has fewer than 98,304 packets per upload flow. Sample
+// every 128th packet, staggering the four proxied upload flows.
+const HOP_SAMPLE_STRIDE: u32 = 128;
+const HOP_SAMPLES_PER_FLOW: usize = 768;
+
+#[derive(Default)]
+struct HopSample {
+    send_ns: AtomicU64,
+    ack_ns: AtomicU64,
+    ack_in_active: AtomicBool,
+}
+
+struct HopFlowSamples {
+    flow: usize,
+    source: SocketAddr,
+    offset: u32,
+    samples: Box<[HopSample]>,
+}
+
+pub(crate) struct NativeHopWitness {
+    flows: Vec<HopFlowSamples>,
+    timestamp_errors: AtomicU64,
+}
+
+impl NativeHopWitness {
+    pub(crate) fn new(flows: &[Flow]) -> Self {
+        Self {
+            flows: flows
+                .iter()
+                .filter(|flow| flow.branch == "miss" && flow.direction == "up")
+                .enumerate()
+                .map(|(index, flow)| HopFlowSamples {
+                    flow: flow.flow,
+                    source: flow.source(),
+                    offset: index as u32 * HOP_SAMPLE_STRIDE / 4,
+                    samples: (0..HOP_SAMPLES_PER_FLOW)
+                        .map(|_| HopSample::default())
+                        .collect(),
+                })
+                .collect(),
+            timestamp_errors: AtomicU64::new(0),
+        }
+    }
+
+    fn sample(&self, flow: usize, sequence: u32) -> Option<&HopSample> {
+        let flow = self.flows.iter().find(|row| row.flow == flow)?;
+        let sequence = sequence.checked_sub(flow.offset)?;
+        if sequence % HOP_SAMPLE_STRIDE != 0 {
+            return None;
+        }
+        flow.samples.get((sequence / HOP_SAMPLE_STRIDE) as usize)
+    }
+
+    fn record_timestamp(&self, field: &AtomicU64, time: Option<u64>) {
+        if let Some(ns) = time.filter(|ns| *ns != 0) {
+            // Each field has one writer. Preserve the earliest validated ACK.
+            let _ = field.compare_exchange(0, ns, Ordering::Relaxed, Ordering::Relaxed);
+        } else {
+            self.timestamp_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn receipt(&self, observer_joined: bool) -> Value {
+        // Active membership comes from the existing local sender/receiver
+        // boundaries. The timestamps and Core path events share the Mac clock.
+        let samples = self
+            .flows
+            .iter()
+            .flat_map(|flow| {
+                flow.samples
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, sample)| {
+                        let send = sample.send_ns.load(Ordering::Relaxed);
+                        let ack = sample.ack_ns.load(Ordering::Relaxed);
+                        (send != 0).then(|| {
+                            json!({
+                                "source": flow.source.to_string(), "flow": flow.flow,
+                                "sequence": index as u32 * HOP_SAMPLE_STRIDE + flow.offset,
+                                "sendNS": send, "ackNS": (ack != 0).then_some(ack),
+                                "sendInActive": true,
+                                "ackInActive": (ack != 0).then(|| sample.ack_in_active.load(Ordering::Relaxed)),
+                            })
+                        })
+                    })
+            })
+            .collect::<Vec<_>>();
+        json!({"schemaVersion": 1, "clock": "CLOCK_MONOTONIC",
+            "scope": "miss-up", "observerJoined": observer_joined,
+            "sendTimestampBasis": "before-successful-native-send",
+            "ackTimestampBasis": "after-validation-of-first-origin-business-ack",
+            "sampleStride": HOP_SAMPLE_STRIDE, "sampleLimitPerFlow": HOP_SAMPLES_PER_FLOW,
+            "timestampErrors": self.timestamp_errors.load(Ordering::Relaxed), "samples": samples})
     }
 }
 
@@ -218,7 +301,7 @@ impl HelloCredit {
         &mut self,
         wire: &Wire,
         flows: &[Flow],
-        packet: &crate::socketpair::UdpDatagram,
+        packet: &crate::udp_io::UdpDatagram,
     ) -> io::Result<()> {
         let (kind, status, id, sequence) = wire.parse(&packet.payload).map_err(|cause| {
             self.invalid += 1;
@@ -349,6 +432,7 @@ pub(crate) fn start_receiver(
     active_end: Instant,
     drain_end: Instant,
     stop: CancellationToken,
+    witness: Option<Arc<NativeHopWitness>>,
 ) -> JoinHandle<Value> {
     tokio::spawn(async move {
         let mut seen: Vec<_> = if wire.raw_measurement {
@@ -422,6 +506,20 @@ pub(crate) fn start_receiver(
             if flow.direction == "up" {
                 if kind == 4 && matches!(status, 1 | 2) {
                     ack[index] += 1;
+                    // Status 1 is the origin's first accepted business data,
+                    // after the existing exact endpoint/tag/token/hash checks.
+                    if status == 1
+                        && let Some(witness) = &witness
+                        && let Some(sample) = witness.sample(id, sequence)
+                        && sample.ack_ns.load(Ordering::Relaxed) == 0
+                    {
+                        let timestamp = monotonic_ns();
+                        sample.ack_in_active.store(
+                            now >= start && Instant::now() < active_end,
+                            Ordering::Relaxed,
+                        );
+                        witness.record_timestamp(&sample.ack_ns, timestamp);
+                    }
                 } else {
                     bad += 1;
                 }
@@ -494,6 +592,7 @@ struct BusinessSlotSender {
     planned_final: Option<Slot>,
     stop: CancellationToken,
     scratch: UdpSendScratch,
+    witness: Option<Arc<NativeHopWitness>>,
 }
 impl SlotSender for BusinessSlotSender {
     fn final_slot_plan(&self) -> Option<Slot> {
@@ -503,6 +602,25 @@ impl SlotSender for BusinessSlotSender {
         async move {
             // Queued slots contain no bodies. Only this datagram holds the borrow.
             let record = self.wire.packet(1, self.flow.flow, slot.sequence);
+            if let Some(witness) = &self.witness
+                && let Some(sample) = witness.sample(self.flow.flow, slot.sequence)
+            {
+                let before = self
+                    .sender
+                    .send_to_before_observed::<true>(
+                        self.flow.source(),
+                        self.flow.destination(slot.sequence),
+                        &record,
+                        self.active_end,
+                        &self.stop,
+                    )
+                    .await?;
+                // The ordinary slot guard already proved the start edge.
+                if Instant::now() < self.active_end {
+                    witness.record_timestamp(&sample.send_ns, before);
+                }
+                return Ok(());
+            }
             self.sender
                 .send_to_before_with_scratch(
                     self.flow.source(),
@@ -541,21 +659,6 @@ impl SenderRow {
     }
 }
 
-pub(crate) fn sender_job(
-    sender: UdpSender,
-    wire: Wire,
-    flow: Flow,
-    slots: mpsc::Receiver<Slot>,
-    admission: Arc<Admission>,
-    start: Instant,
-    active_end: Instant,
-    stop: CancellationToken,
-) -> SenderJob {
-    sender_job_planned(
-        sender, wire, flow, slots, admission, start, active_end, stop, None,
-    )
-}
-
 pub(crate) fn sender_job_planned(
     sender: UdpSender,
     wire: Wire,
@@ -566,6 +669,7 @@ pub(crate) fn sender_job_planned(
     active_end: Instant,
     stop: CancellationToken,
     planned_final: Option<Slot>,
+    witness: Option<Arc<NativeHopWitness>>,
 ) -> SenderJob {
     let id = flow.flow;
     let branch = flow.branch.clone();
@@ -579,6 +683,7 @@ pub(crate) fn sender_job_planned(
         // Preallocate one bounded pair during owner construction, never one
         // body/frame per queued Slot. Linux uses a zero-storage native marker.
         scratch: UdpSendScratch::new(),
+        witness,
     };
     // Construct only: consume_slots and its timers are first polled by the
     // selected owner, never tokio::spawn on the original parent runtime.
@@ -1696,48 +1801,6 @@ mod sender_runtime_tests {
 }
 
 #[cfg(test)]
-#[cfg(target_os = "macos")]
-mod udp_ipc_test_support {
-    use super::*;
-    use std::os::unix::net::UnixDatagram;
-
-    const FRAME_BYTES: usize = 4 + 20 + 8 + PAYLOAD_BYTES;
-    pub(super) fn peers(fill: bool) -> io::Result<(UdpSender, UnixDatagram, usize, bool)> {
-        let (left, right) = UnixDatagram::pair()?;
-        left.set_nonblocking(true)?;
-        right.set_nonblocking(true)?;
-        let mut filled = 0;
-        let mut blocked = false;
-        if fill {
-            for _ in 0..4096 {
-                // Exactly match this real business frame's datagram length.
-                match left.send(&[0xfe; FRAME_BYTES]) {
-                    Ok(FRAME_BYTES) => filled += 1,
-                    Ok(_) => {
-                        return Err(io::Error::new(io::ErrorKind::WriteZero, "partial IPC fill"));
-                    }
-                    Err(error)
-                        if error.kind() == io::ErrorKind::WouldBlock
-                            || error.raw_os_error() == Some(libc::ENOBUFS) =>
-                    {
-                        blocked = true;
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        let peer = Arc::new(tokio::net::UnixDatagram::from_std(left)?);
-        Ok((
-            crate::socketpair::sender_for_registered_test_peer(peer),
-            right,
-            filled,
-            blocked,
-        ))
-    }
-}
-
-#[cfg(test)]
 mod tail_observation_tests {
     use super::*;
 
@@ -2154,9 +2217,9 @@ mod tests {
         }
     }
 
-    fn hello_ack(wire: &Wire, flow: &Flow, sequence: u32) -> crate::socketpair::UdpDatagram {
+    fn hello_ack(wire: &Wire, flow: &Flow, sequence: u32) -> crate::udp_io::UdpDatagram {
         let payload = wire.packet(4, flow.flow, sequence)[..HEADER_BYTES].to_vec();
-        crate::socketpair::UdpDatagram::new(flow.destination(sequence), flow.source(), payload)
+        crate::udp_io::UdpDatagram::new(flow.destination(sequence), flow.source(), payload)
     }
 
     #[test]
@@ -2209,139 +2272,5 @@ mod tests {
             .unwrap();
         assert_eq!(credit.acknowledged, 1);
         assert_eq!(credit.invalid, 3);
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod owned_transmit_registration_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // The parent reactor is never polled during actual sender execution.
-    // This test uses only existing business-job APIs, so it is old-API RED-capable.
-    #[test]
-    fn real_business_senders_recover_capacity_without_parent_reactor_progress() {
-        let parent = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (sender, receiver, filled, blocked) = {
-            let _entered = parent.enter();
-            super::udp_ipc_test_support::peers(true).unwrap()
-        };
-        let wire = Wire::new("owned-tx-reactor", &"ab".repeat(32)).unwrap();
-        let peer_wire = wire.clone();
-        let finished = Arc::new(AtomicBool::new(false));
-        let peer_finished = finished.clone();
-        let (release, gate) = std::sync::mpsc::sync_channel(1);
-        let peer = std::thread::spawn(move || -> io::Result<_> {
-            gate.recv_timeout(Duration::from_secs(2))
-                .map_err(|_| error("memory drain gate expired"))?;
-            let end = std::time::Instant::now() + Duration::from_secs(2);
-            let mut fill_records = 0;
-            let mut records = Vec::with_capacity(8);
-            let mut buffer = [0; 1600];
-            loop {
-                match receiver.recv(&mut buffer) {
-                    Ok(1232) if buffer[..1232].iter().all(|byte| *byte == 0xfe) => {
-                        fill_records += 1
-                    }
-                    Ok(1232) => {
-                        let packet = vole_netstack::parse_udp_packet_view(&buffer[4..1232])
-                            .ok_or_else(|| error("invalid memory business frame"))?;
-                        let (kind, flag, flow, sequence) = peer_wire.parse(packet.payload)?;
-                        if kind != 1 || flag != 0 || records.len() >= 8 {
-                            return Err(error("unexpected memory business record"));
-                        }
-                        records.push((packet.source, packet.destination, flow, sequence));
-                    }
-                    Ok(_) => return Err(error("unexpected memory frame size")),
-                    Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {
-                        if peer_finished.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if std::time::Instant::now() >= end {
-                            return Err(error("memory peer drain expired"));
-                        }
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(cause) => return Err(cause),
-                }
-            }
-            records.sort_unstable_by_key(|row| row.2);
-            Ok((receiver, fill_records, records))
-        });
-        let stop = CancellationToken::new();
-        let start = Instant::now() - Duration::from_millis(1);
-        let active_end = start + Duration::from_secs(2);
-        let mut jobs = Vec::with_capacity(8);
-        for flow in 48..56 {
-            let (publisher, slots) = mpsc::channel(64);
-            publisher
-                .try_send(Slot {
-                    sequence: 0,
-                    scheduled_ns: 0,
-                })
-                .unwrap();
-            drop(publisher);
-            let admission = Arc::new(Admission {
-                ready: AtomicBool::new(false),
-                terminal: AtomicBool::new(false),
-            });
-            jobs.push(sender_job(
-                sender.clone(),
-                wire.clone(),
-                Flow {
-                    flow,
-                    branch: if flow < 52 { "hit" } else { "miss" }.into(),
-                    direction: "up".into(),
-                    client_ipv4: Ipv4Addr::LOCALHOST,
-                    origin: Ipv4Addr::new(10, 0, 0, 2),
-                    base_port: 24000,
-                    destinations: 64,
-                },
-                slots,
-                admission,
-                start,
-                active_end,
-                stop.clone(),
-            ));
-        }
-        let group = SenderGroup::start(jobs, stop, ThreadPolicy::Inherit);
-        let released = release.send(());
-        let join_runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let (rows, owner) = join_runtime.block_on(group.finish());
-        finished.store(true, Ordering::Release);
-        let peer_joined = peer.join();
-        drop(sender);
-        drop(join_runtime);
-        drop(parent);
-        // Both native IO owners and runtimes have joined/dropped before verdicts.
-        let (receiver, actual_fill, actual) = peer_joined.unwrap().unwrap();
-        drop(receiver);
-        assert!(released.is_ok() && blocked && filled > 0);
-        assert_eq!(actual_fill, filled);
-        assert_eq!(actual.len(), 8);
-        for (index, (source, destination, flow, sequence)) in actual.into_iter().enumerate() {
-            assert_eq!(flow, 48 + index);
-            assert_eq!(sequence, 0);
-            assert_eq!(
-                source,
-                SocketAddr::from((Ipv4Addr::LOCALHOST, 54000 + flow as u16))
-            );
-            assert_eq!(
-                destination,
-                SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 24000))
-            );
-        }
-        assert_eq!(owner["healthy"], true);
-        assert_eq!(owner["nativeThreadJoined"], true);
-        assert_eq!(rows.len(), 8);
-        assert!(rows.iter().all(|row| row["sentPackets"] == 1
-            && row["sendErrors"] == 0
-            && row["slotAccountingConserved"] == true));
     }
 }

@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -24,6 +25,7 @@ from pathlib import Path
 from .. import tcp_options as options
 from ..guest_architecture import architecture, elf_machine
 from ..pressure_catalog import Profile
+from ..server_vm import watch_server_files
 from ..tun_workload import RealTunWorkload
 from . import mihomo_interop as reference
 from .h3_pressure import validate_tun_result
@@ -45,6 +47,10 @@ UDP_TARGET_PORTS = (24500, 24506, 24507)
 MODULE_ABSENCE_REASON = (
     "The required shared kernel baseline keeps TCP Brutal loaded in every guest; "
     "a local-module-absent fallback cannot be exercised without violating it."
+)
+VM_MULTIPATH_REASON = (
+    "The secondary-address fixture requires the peer on the client container's "
+    "eth0 link. The server VM endpoint is not on that link."
 )
 
 
@@ -355,9 +361,10 @@ def origin():
     echo = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(echo)
     with contextlib.ExitStack() as stack:
+        address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
         for port in UDP_TARGET_PORTS[1:]:
             server = stack.enter_context(
-                socketserver.UDPServer(("0.0.0.0", port), echo.UDP)
+                socketserver.UDPServer((address, port), echo.UDP)
             )
             thread = threading.Thread(
                 target=server.serve_forever,
@@ -432,7 +439,7 @@ def peer(root):
                     observed = client_evidence(
                         processes[case["peer"]],
                         {
-                            "server": fixture["consumer"],
+                            "server": fixture["source"],
                             "port": PEERS[case["peer"]],
                             "accepted": True,
                         },
@@ -440,7 +447,11 @@ def peer(root):
                     )
                     atomic(
                         root / "tcp-options-peer-response.json",
-                        {"case": case["id"], "observed": observed},
+                        {
+                            "case": case["id"],
+                            "id": request["id"],
+                            "observed": observed,
+                        },
                     )
                     request_path.unlink()
                 time.sleep(0.02)
@@ -452,9 +463,20 @@ def peer(root):
 def peer_evidence(root, case):
     response = root / "tcp-options-peer-response.json"
     response.unlink(missing_ok=True)
-    atomic(root / "tcp-options-peer-request.json", {"case": case["id"]})
-    wait_for(response.is_file, seconds=12)
-    result = bounded_json(response)
+    identity = secrets.token_hex(16)
+    atomic(
+        root / "tcp-options-peer-request.json",
+        {"case": case["id"], "id": identity},
+    )
+
+    def matching_response():
+        try:
+            value = bounded_json(response)
+        except FileNotFoundError:
+            return None
+        return value if value["id"] == identity else None
+
+    result = wait_for(matching_response, seconds=12)
     if result["case"] != case["id"] or result["observed"]["status"] != "PASS":
         raise ValueError("actual accepted peer socket did not confirm TCP option")
     return result["observed"]
@@ -982,8 +1004,31 @@ def multipath_environment(root, peer_guest, consumer, *, enabled):
             record["cleanup"] = True
 
 
+def vm_peer_route(root, peer_guest, consumer):
+    output = root / "tcp-options-vm-peer-route.json"
+    consumer.execute(["ip", "-j", "route", "get", peer_guest.ipv4], output, timeout=15)
+    routes = bounded_json(output)
+    if (
+        not isinstance(routes, list)
+        or len(routes) != 1
+        or not isinstance(routes[0], dict)
+        or routes[0].get("dst") != peer_guest.ipv4
+        or not isinstance(routes[0].get("dev"), str)
+    ):
+        raise ValueError("could not identify the client route to the server VM")
+    route = routes[0]
+    return {
+        "peer": peer_guest.ipv4,
+        "device": route["dev"],
+        "gateway": route.get("gateway"),
+        "on_link": route["dev"] == "eth0" and "gateway" not in route,
+    }
+
+
 def run(source, binary, output, requested=None, *, library=None):
     from ..linux_builder import LinuxGuest
+    from ..server_vm import ServerGuest
+    from ..server_vm_source import interop_source
     from .mihomo_lab import install_tools
 
     requested_cases = selection(requested)
@@ -1042,24 +1087,53 @@ def run(source, binary, output, requested=None, *, library=None):
             prepare_peers(root)
             with contextlib.ExitStack() as stack:
                 peer_guest = stack.enter_context(
-                    LinuxGuest(root, image, role="protocol-peer")
+                    ServerGuest(root, image, role="protocol-peer", layout="interop")
                 )
                 consumer = stack.enter_context(LinuxGuest(root, image, role="core"))
                 report["containers"] = {
                     "peer": peer_guest.record,
                     "consumer": consumer.record,
                 }
-                for current in (peer_guest, consumer):
-                    current.execute(
-                        ["ln", "-s", "/run/benchmark", "/work"],
-                        root / (current.name + "-mount.log"),
+                consumer.execute(
+                    ["ln", "-s", "/run/benchmark", "/work"],
+                    root / (consumer.name + "-mount.log"),
+                )
+                install_tools(peer_guest)
+                install_tools(consumer)
+                if peer_guest.record.get("backend") == "ssh-vm" and any(
+                    row["expected"] == "mptcp-multipath" for row in selected
+                ):
+                    route = report["multipath_peer_route"] = vm_peer_route(
+                        root, peer_guest, consumer
                     )
-                    install_tools(current)
+                    if not route["on_link"]:
+                        report["not_applicable_cases"].extend(
+                            {
+                                "id": row["id"],
+                                "status": "NOT_APPLICABLE",
+                                "reason": VM_MULTIPATH_REASON,
+                            }
+                            for row in selected
+                            if row["expected"] == "mptcp-multipath"
+                        )
+                        selected = [
+                            row
+                            for row in selected
+                            if row["expected"] != "mptcp-multipath"
+                        ]
+                        if not selected:
+                            report.update(
+                                status="NOT_APPLICABLE",
+                                results=[],
+                                network_executed=False,
+                            )
+                            session.status = report["status"]
+                            return report
                 save(
                     root / "tcp-options-fixture.json",
                     {
                         "peer": peer_guest.ipv4,
-                        "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, peer_guest, report),
                         "pin": pin,
                         "cases": [row["id"] for row in selected],
                         "entrypoint": report["entrypoint"],
@@ -1085,9 +1159,18 @@ def run(source, binary, output, requested=None, *, library=None):
                     "-m",
                     MODULE,
                 ]
-                with options.module_context(
-                    peer_guest, label="functional-peer"
-                ) as module:
+                with (
+                    options.module_context(
+                        peer_guest, label="functional-peer"
+                    ) as module,
+                    watch_server_files(
+                        peer_guest,
+                        "tcp-options-peer-ready.json",
+                        "tcp-options-peer-response.json",
+                        "tcp-options-peer-result.json",
+                        push=("tcp-options-peer-request.json", "tcp-options-peer-stop"),
+                    ),
+                ):
                     report["peer_module"] = module
                     peer_guest.execute(
                         [

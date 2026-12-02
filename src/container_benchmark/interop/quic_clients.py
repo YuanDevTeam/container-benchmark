@@ -7,6 +7,7 @@ import contextlib
 import ipaddress
 import json
 import os
+import secrets
 import select
 import shutil
 import socket
@@ -16,6 +17,7 @@ import sys
 import time
 from pathlib import Path
 
+from ..server_vm import watch_server_files
 from . import mihomo_interop as reference
 from .mihomo_lab import save, sha256
 
@@ -23,6 +25,8 @@ STUN_PORT, CONTROL_BASE = 26900, 26940
 REALM_TOKEN = "synthetic-p08-realm-token"
 OBFS_PASSWORD = "synthetic-p08-gecko-password"
 COOKIE = b"\x21\x12\xa4\x42"
+STUN_SNAPSHOT_REQUEST = "p08-stun-snapshot-request.json"
+STUN_SNAPSHOT = "p08-stun-snapshot.json"
 
 
 def cases():
@@ -234,7 +238,7 @@ def configure_peer(selected, root, peer, pin, *, origin=None):
     ]
 
 
-def stun_response(request, endpoint):
+def stun_response(request, endpoint, *, published_peer=None):
     """RFC5389 binding fixture, not a substitute HY2 or Realm server."""
     if (
         not 20 <= len(request) <= 1024
@@ -245,9 +249,12 @@ def stun_response(request, endpoint):
     ):
         raise ValueError("invalid isolated STUN binding request")
     ip = ipaddress.ip_address(endpoint[0])
+    port = endpoint[1]
+    if published_peer is not None and (ip, port) == published_peer[:2]:
+        ip = published_peer[2]
     mask = COOKIE + request[8:20]
     value = bytes([0, 1 if ip.version == 4 else 2])
-    value += struct.pack("!H", endpoint[1] ^ 0x2112)
+    value += struct.pack("!H", port ^ 0x2112)
     value += bytes(left ^ right for left, right in zip(ip.packed, mask, strict=False))
     attribute = struct.pack("!HH", 0x0020, len(value)) + value
     return (
@@ -259,10 +266,20 @@ def stun_response(request, endpoint):
     )
 
 
-def stun(root):
+def stun(root, *, published_peer=None):
     if sys.platform != "linux" or os.environ.get("VOLE_INTEROP_ISOLATED") != "1":
         raise RuntimeError("STUN auxiliary must run in the owned peer guest")
-    counts = {}
+    if published_peer is not None:
+        private, front, port = published_peer
+        port = int(port)
+        if not 1024 <= port <= 65535:
+            raise ValueError("STUN peer mapping requires an owned listener")
+        published_peer = (
+            ipaddress.IPv4Address(private),
+            port,
+            ipaddress.IPv4Address(front),
+        )
+    counts, completed = {}, None
     with contextlib.ExitStack() as stack:
         sockets = []
         for family, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
@@ -280,7 +297,9 @@ def stun(root):
                 if flags & socket.MSG_TRUNC:
                     continue
                 try:
-                    response = stun_response(request, endpoint)
+                    response = stun_response(
+                        request, endpoint, published_peer=published_peer
+                    )
                 except ValueError:
                     continue
                 ip = str(ipaddress.ip_address(endpoint[0]))
@@ -291,13 +310,42 @@ def stun(root):
                 save(root / "p08-stun-counts.tmp", counts)
                 (root / "p08-stun-counts.tmp").replace(root / "p08-stun-counts.json")
 
+            try:
+                requested = json.loads((root / STUN_SNAPSHOT_REQUEST).read_text())["id"]
+            except FileNotFoundError:
+                continue
+            if requested != completed:
+                temporary = (root / STUN_SNAPSHOT).with_suffix(".tmp")
+                save(temporary, {"id": requested, "counts": counts})
+                temporary.replace(root / STUN_SNAPSHOT)
+                completed = requested
+
+
+def stun_snapshot(root):
+    identity = secrets.token_hex(16)
+    request = root / STUN_SNAPSHOT_REQUEST
+    temporary = request.with_suffix(".tmp")
+    save(temporary, {"id": identity})
+    temporary.replace(request)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            snapshot = json.loads((root / STUN_SNAPSHOT).read_text())
+        except FileNotFoundError:
+            pass
+        else:
+            if snapshot["id"] == identity:
+                return snapshot["counts"]
+        time.sleep(0.02)
+    raise TimeoutError("STUN fixture did not acknowledge its snapshot request")
+
 
 def guest(root):
     fixture = json.loads((root / "p08-fixture.json").read_text())
     report = {"status": "ERROR", "cases": []}
     try:
         for case in fixture["cases"]:
-            before = json.loads((root / "p08-stun-counts.json").read_text())
+            before = stun_snapshot(root) if case.get("realm") else None
             filename = "results/" + case["id"] + ".json"
             save(
                 root / "interop.json",
@@ -307,9 +355,9 @@ def guest(root):
             result = json.loads((root / filename).read_text())
             row = result["cases"][0]
             if case.get("realm"):
-                after = json.loads((root / "p08-stun-counts.json").read_text())
-                source = fixture[
-                    "consumer_ipv6" if case.get("ipv6_case") else "consumer"
+                after = stun_snapshot(root)
+                source = fixture["stun_sources"][
+                    "ipv6" if case.get("ipv6_case") else "ipv4"
                 ]
                 amount = after.get(source, 0) - before.get(source, 0)
                 if amount < 1:
@@ -347,6 +395,7 @@ def wait_realm_sessions(root, selected):
 
 
 def run(source_path, binary, output, selected=None):
+    from ..server_vm_source import interop_source
     from .mihomo_lab import (
         Guest,
         Session,
@@ -400,6 +449,17 @@ def run(source_path, binary, output, selected=None):
                     origin.ipv6 and peer.ipv6 and consumer.ipv6
                 ):
                     raise ValueError("P08 IPv6 needs actual container IPv6")
+                stun_families = {
+                    6 if case.get("ipv6_case") else 4
+                    for case in chosen
+                    if case.get("realm")
+                }
+                stun_sources = {
+                    f"ipv{family}": interop_source(
+                        consumer, peer, report, family=family
+                    )
+                    for family in sorted(stun_families)
+                }
                 save(
                     root / "peer-processes.json",
                     configure_peer(chosen, root, peer, pin, origin=origin),
@@ -413,9 +473,20 @@ def run(source_path, binary, output, selected=None):
                         "peer_ipv6": peer.ipv6,
                         "consumer": consumer.ipv4,
                         "consumer_ipv6": consumer.ipv6,
+                        "stun_sources": stun_sources,
                         "pin": pin,
                         "cases": chosen,
                     },
+                )
+                stack.enter_context(
+                    watch_server_files(
+                        peer,
+                        "peer/ready",
+                        "peer/status.json",
+                        "peer/server-1.log",
+                        STUN_SNAPSHOT,
+                        push=(STUN_SNAPSHOT_REQUEST,),
+                    )
                 )
                 for instance, command, name in (
                     (
@@ -444,7 +515,9 @@ def run(source_path, binary, output, selected=None):
                 reference._wait_tcp(origin.ipv4, 24500)
                 deadline = time.monotonic() + 30
                 while not (root / "peer/ready").is_file():
-                    if time.monotonic() >= deadline:
+                    if (
+                        root / "peer/status.json"
+                    ).is_file() or time.monotonic() >= deadline:
                         raise TimeoutError("official QUIC peer startup")
                     time.sleep(0.05)
                 wait_realm_sessions(root, chosen)

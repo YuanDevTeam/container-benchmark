@@ -23,6 +23,8 @@ const udpFlowBitsPerSecond int64 = 15625000
 const maxFlows = 128
 const maxSequence = 262144
 const rawDeliveryPolicy = "mihomo-raw-delivery-v1"
+const weakActiveSeconds = 110
+const weakUDPSequencePeriod = 10 * udpSequencePeriod
 
 var hex32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
 var hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -51,6 +53,7 @@ type manifest struct {
 	OutputDir          string      `json:"output_dir,omitempty"`
 	ReadyFile          string      `json:"ready_file,omitempty"`
 	PrepareRouteHoldMS int         `json:"prepare_route_hold_ms,omitempty"`
+	WeakNetwork        bool        `json:"weak_network,omitempty"`
 }
 
 type udpFlowConfig struct {
@@ -305,7 +308,14 @@ func (l *ledger) stamp(received time.Time) exchangeStamp {
 }
 
 func (l *ledger) start(request startRequest) (*windowState, error) {
-	if !safeWindow.MatchString(request.WindowID) || !hex64.MatchString(request.Token) || request.Flows < 1 || request.Flows > maxFlows || request.MaxSequence < 1 || request.MaxSequence > maxSequence || request.Seconds != 60 || request.DrainSeconds != 10 {
+	activeSeconds, sequencePeriod := 60, udpSequencePeriod
+	if l.config.WeakNetwork {
+		activeSeconds, sequencePeriod = weakActiveSeconds, weakUDPSequencePeriod
+		if request.Flows != 64 || (request.Mode != "js" && request.Mode != "mixed") {
+			return nil, errors.New("weak network requires 64 flows and js or mixed mode")
+		}
+	}
+	if !safeWindow.MatchString(request.WindowID) || !hex64.MatchString(request.Token) || request.Flows < 1 || request.Flows > maxFlows || request.MaxSequence < 1 || request.MaxSequence > maxSequence || request.Seconds != activeSeconds || request.DrainSeconds != 10 {
 		return nil, errors.New("invalid frozen window shape or identity")
 	}
 	if request.Mode != "off" && request.Mode != "native" && request.Mode != "js" && request.Mode != "mixed" {
@@ -357,7 +367,8 @@ func (l *ledger) start(request startRequest) (*windowState, error) {
 		ids[flow.Flow] = true
 		cells[flow.Branch+":"+flow.Direction]++
 	}
-	if len(request.UDPFlows) > 0 && !request.PreflightOnly && int64(request.MaxSequence) < udpPlanned()+1 {
+	active := time.Duration(activeSeconds) * time.Second
+	if len(request.UDPFlows) > 0 && !request.PreflightOnly && int64(request.MaxSequence) < int64(active/sequencePeriod)+1 {
 		return nil, errors.New("sequence bound cannot hold the frozen UDP plan")
 	}
 	for branch := range map[string]bool{"hit": true, "miss": true} {
@@ -368,7 +379,7 @@ func (l *ledger) start(request startRequest) (*windowState, error) {
 	}
 	token, _ := hex.DecodeString(request.Token)
 	tagHash := sha256.Sum256([]byte(request.WindowID))
-	w := &windowState{request: request, token: token, tokenSHA: hashHex(token), start: start, activeEnd: start.Add(60 * time.Second), sealAt: start.Add(70 * time.Second), flows: make(map[int]*flowState), sourceOwners: make(map[string]int), errors: make(map[string]bool)}
+	w := &windowState{request: request, token: token, tokenSHA: hashHex(token), start: start, activeEnd: start.Add(active), sealAt: start.Add(active + time.Duration(request.DrainSeconds)*time.Second), flows: make(map[int]*flowState), sourceOwners: make(map[string]int), errors: make(map[string]bool)}
 	w.expectedUDPSourceIP = expectedUDPSourceIP
 	copy(w.tag[:], tagHash[:16])
 	ordered := append([]udpFlowConfig(nil), request.UDPFlows...)
@@ -380,12 +391,15 @@ func (l *ledger) start(request startRequest) (*windowState, error) {
 			flow.receipt.RawIO = &rawIOCounters{}
 		}
 		cell := declared.Branch + ":" + declared.Direction
-		flow.udpOffset = udpFlowOffset(declared.Branch, ranks[cell])
+		flow.udpOffset = udpFlowOffset(declared.Branch, ranks[cell], sequencePeriod)
 		ranks[cell]++
 		flow.udpSources = make([]*net.UDPAddr, declared.Destinations)
 		flow.receipt.UDPDestinations = declared.Destinations
 		if declared.Direction == "down" {
-			flow.receipt.UDPPlanned = duePacketsAt(60*time.Second-time.Nanosecond, flow.udpOffset)
+			// Both ends take the floor of the aggregate directional quota before
+			// assigning its slots to alternating branches and associations.
+			lastSlot := active/(sequencePeriod/8) - 1
+			flow.receipt.UDPPlanned = duePacketsAt(lastSlot*(sequencePeriod/8), flow.udpOffset, sequencePeriod)
 			if request.PreflightOnly {
 				flow.receipt.UDPPlanned = 1
 			}
@@ -517,7 +531,7 @@ func (l *ledger) seal(w *windowState, forceAbort bool) (*windowReceipt, error) {
 	now := l.now()
 	if !forceAbort && now.Before(w.sealAt) {
 		l.mu.Unlock()
-		return nil, errors.New("seal requires the full sixty-second active and ten-second drain interval")
+		return nil, errors.New("seal requires the full active and drain intervals")
 	}
 	if forceAbort {
 		w.aborted = true

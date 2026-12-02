@@ -174,13 +174,16 @@ def _mapping_address(record):
 
 
 class MacDNSRelay:
-    def __init__(self, root, listen_ipv4, backend_ipv4, backend_port):
+    def __init__(
+        self, root, listen_ipv4, backend_ipv4, backend_port, *, backend_interface=None
+    ):
         self.root = Path(root).absolute()
         self.listen = _private_ipv4(listen_ipv4)
         self.backend = _private_ipv4(backend_ipv4)
         if self.backend == self.listen or not _port(backend_port):
             raise ValueError("relay requires a distinct owned guest endpoint")
         self.backend_port = backend_port
+        self.backend_interface = backend_interface
         self._socket = self._owner = None
         self._address = None
         self._closed = False
@@ -287,6 +290,8 @@ class MacDNSRelay:
             "readyPath": str(self.root / "ready.json"),
             "resultPath": str(self.root / "result.json"),
         }
+        if self.backend_interface is not None:
+            config["backendInterface"] = self.backend_interface
         descriptor = os.open(
             self.root / "config.json",
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),

@@ -32,7 +32,7 @@ Windows 使用带工程标签的独立 bridge NAT 网络，核验 IP masquerade 
 
 所有网络验证继续要求隔离容器中的真实 raw-IP TUN，以及既定 namespace、路由、DNS、正常 Stop／join 和清理证据。运行前检查 `wslc run` 是否提供所需的 `--cap-add`、`--cap-drop`；能力缺失时停止运行，不改用宿主网络或普通代理入站代替。
 
-官方 [3.0.5 预览版](https://github.com/microsoft/WSL/releases/tag/3.0.5)提供这两个 capability 选项；3.0.3 不提供，运行前检查会拒绝该版本。`/dev/net/tun` 缺失时，真实 TUN 夹具在容器内创建字符设备节点，再执行 `TUNSETIFF`；节点存在或参数被接受都不单独证明真实数据通路可用。
+`/dev/net/tun` 缺失时，夹具在容器内创建字符设备节点，再执行 `TUNSETIFF` 并验证真实数据通路。
 
 WSLC 的 IPv4 bridge 默认可能令容器的 `net.ipv6.conf.all.disable_ipv6` 和 `net.ipv6.conf.default.disable_ipv6` 为 1，而真实 TUN 夹具需要配置私有 IPv6 地址。Windows 运行容器在启动时为自己的 namespace 启用这两项并严格读回 0；仅在需要修改时重挂载该容器的 `/proc/sys`。专用编译容器不执行这一步，interop 容器仅在明确获得 `SYS_ADMIN` 的 TUN／namespace 场景执行。全部设置随自有容器删除而释放，不修改 Windows 或 WSL session 的全局设置。这不为 bridge 增加外部 IPv6 地址或连通性，相关场景仍须另行核验。
 
@@ -44,6 +44,6 @@ WSLC 的 IPv4 bridge 默认可能令容器的 `net.ipv6.conf.all.disable_ipv6` �
 
 `wslc` 使用 WSL session 的实际内核，不能像 Apple `container` 一样逐 VM 选择 Image。当前共享内核入口在 Windows 上明确拒绝执行；须先实现并验证对应架构的 WSL session 前检及匹配模块交付，才可恢复编译／测试。离线 `--list` 和 self-test 继续可用。工程不自动修改 WSL 全局内核、session 设置或系统网络，也不回落旧内核继续运行。
 
-Apple ARM64 的 `7.3.1-vole-kata430` 与签名 TCP Brutal 模块只适用于对应的[内核环境](kernel-environment.md)，不能为 Windows 代签。Windows 的 MPTCP、Brutal、IPv6 和内核行为须分别验证；Windows 编排下的 Linux CLI 测量也不代签 Vole Windows VPN／Wintun 或物理设备验收。
+Windows 需要独立验证 MPTCP、Brutal、IPv6 和 WSL 内核。Vole Windows VPN／Wintun 和物理设备使用各自的验证结果。 [内核环境](kernel-environment.md)
 
 新后端的运行保留实际源码、架构、映像、内核和负载身份。旧账本不会因切换到 Windows 自动重新执行；验证受影响旧 PASS 时显式使用 `--retest-passed`，历史结果保持原输入。

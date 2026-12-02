@@ -1,4 +1,4 @@
-//! Core worker kernel lifetime readings at the hello and exit boundaries.
+//! Darwin physical footprint and kernel lifetime peak for the calling process.
 use serde_json::{Value, json};
 use std::{mem, ptr};
 
@@ -90,16 +90,15 @@ fn process_memory_json(capture: TaskVmCapture, process_id: u32, final_observatio
         "lifetimePeakBytes":peak_available.then_some(info.ledger_phys_footprint_peak as u64),
         "machStatus":status,"returnedWords":returned_words,
         "finalObservation":final_observation,
-        "observationPoint":if final_observation {"after-core-stop-destroy-and-observer-join-before-exit-reply"} else {"worker-hello"},
-        "scope":"exact Core worker kernel lifetime through this self observation; excludes parent client/origin; final observation follows Core stop/destroy, but excludes exit-reply serialization and process-exit tail",
-        "sampling":"existing hello/exit boundary only; no observer thread or periodic sampling",
+        "observationPoint":if final_observation {"final-self-observation"} else {"self-observation"},
+        "scope":"exact calling process kernel lifetime through this self observation; excludes subsequent measurement serialization and the process-exit tail",
+        "sampling":"synchronous self observation",
         "fullExecToReapObserved":false
     })
 }
 
-/// Kernel lifetime high-water mark from the exact worker.
-/// The final reading includes Core cleanup; subsequent reply encoding and the
-/// process-exit tail cannot be covered by a self observation and remain explicit.
+/// Record the exact calling process. The test host selects the observation
+/// points and records the lifecycle phases already completed at each point.
 pub fn process_memory(final_observation: bool) -> Value {
     process_memory_json(task_vm_capture(), std::process::id(), final_observation)
 }
@@ -132,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn formal_footprint_uses_kernel_ledger_peak_and_exact_worker_identity() {
+    fn formal_footprint_uses_kernel_ledger_peak_and_exact_process_identity() {
         let memory = fake_process_memory(libc::KERN_SUCCESS, 84, 1024, 8 * 1024);
         assert_eq!(memory["schemaVersion"], 1);
         assert_eq!(memory["metric"], "physical_footprint");

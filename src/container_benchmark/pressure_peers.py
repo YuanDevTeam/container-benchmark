@@ -23,11 +23,11 @@ from .inputs import (
     sha256,
 )
 from .interop import mihomo_interop as reference
-from .linux_builder import LinuxGuest, install_tools
-from .peer_buffers import receive_buffer_profile
-from .port_budget import validate_profile_ports
+from .peer_buffers import RECEIVE_BYTES, receive_buffer_profile
+from .port_budget import masque_dns_port, validate_profile_ports
 from .pressure_peer_health import MAX_PROCESSES, bounded_text, read_json
 from .protocol_peer import COVER_PORT, PORT, _reality_keys
+from .server_vm import ServerGuest
 
 MODULE = "container_benchmark.pressure_peers"
 
@@ -137,6 +137,14 @@ class NativeGuest:
     def ipv6(self):
         return self.guest.ipv6
 
+    @property
+    def source_ipv4(self):
+        return getattr(self.guest, "source_ipv4", self.ipv4)
+
+    @property
+    def source_ipv6(self):
+        return getattr(self.guest, "source_ipv6", self.ipv6)
+
     def execute(self, argv, log, *, timeout=60):
         return self.guest.execute(
             [
@@ -162,6 +170,7 @@ class PeerLab:
         origins=(),
         names=None,
         guest_root="/work",
+        apple_container=False,
     ):
         self.root, self.guest, self.pin, self.dns = (
             root,
@@ -171,6 +180,7 @@ class PeerLab:
         )
         self.origins, self.names = tuple(origins), dict(names or {})
         self.guest_root = guest_root
+        self.apple_container = apple_container
         self.identities = {}
         self.active = False
         self.identity_expected = None
@@ -206,14 +216,25 @@ class PeerLab:
 
     def _identity_request(self, commands, profile, frozen_artifacts, server_identity):
         from .paths import BENCHMARK_ROOT
-        from .prepared_image import _inspect
         from .pressure_peer_health import file_identity, identity_digest
 
         actual = self.guest.guest
-        marker = actual.record.get("preparedImage", {})
-        fingerprint = marker.get("fingerprint")
-        if not re.fullmatch(r"[0-9a-f]{64}", str(fingerprint)):
-            raise ValueError("peer identity requires the verified prepared image")
+        if "serverVM" in actual.record:
+            binding = {"serverVM": deepcopy(actual.record["serverVM"])}
+        else:
+            from .prepared_image import _inspect
+
+            fingerprint = actual.record.get("preparedImage", {}).get("fingerprint")
+            if not re.fullmatch(r"[0-9a-f]{64}", str(fingerprint)):
+                raise ValueError("peer identity requires the verified prepared image")
+            binding = {
+                "preparedImageFingerprint": fingerprint,
+                "imageRef": actual.image,
+                "imageDigest": _inspect(actual.image),
+                "imageIdentityKind": "local-config"
+                if os.name == "nt"
+                else "oci-manifest",
+            }
         guest_id = actual.record.get("name")
         if not isinstance(guest_id, str) or not guest_id:
             raise ValueError("peer identity requires an exact owned guest")
@@ -238,11 +259,46 @@ class PeerLab:
             "serverArtifactSHA256": server_identity["binary_sha256"],
             "sourceFiles": source_files,
             "sourceManifestSHA256": identity_digest(source_files),
-            "preparedImageFingerprint": fingerprint,
-            "imageRef": actual.image,
-            "imageDigest": _inspect(actual.image),
-            "imageIdentityKind": "local-config" if os.name == "nt" else "oci-manifest",
+            **binding,
         }
+
+    def _container_health(self, output):
+        from .interop.processes import OwnedProcess
+        from .ownership import CONTAINER
+
+        name = self.guest.guest.name
+        if CONTAINER.fullmatch(name) is None:
+            raise ValueError("peer host evidence requires the exact owned guest")
+        evidence = {"name": name}
+        for operation, arguments in (
+            ("inspect", ["inspect", name]),
+            (
+                "logs" if container_backend.is_windows() else "boot",
+                ["logs", "--tail", "80", name]
+                if container_backend.is_windows()
+                else ["logs", "--boot", "-n", "80", name],
+            ),
+        ):
+            record = {}
+            path = output.with_name(output.stem + "-host-" + operation + ".log")
+            try:
+                with OwnedProcess(
+                    container_backend.run_argv(["container", *arguments]),
+                    path,
+                    record,
+                    limit=16384,
+                ) as child:
+                    try:
+                        child.process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        record["timeout_seconds"] = 10
+                text = bounded_text(path, 16384, tail=True)
+                text = re.sub(r"[A-Za-z0-9+/_-]{24,}={0,2}", "<material>", redact(text))
+                record["text"] = text.encode()[-16384:].decode(errors="ignore")
+            except (OSError, ValueError, RuntimeError) as error:
+                record["failure"] = type(error).__name__
+            evidence[operation] = record
+        return evidence
 
     def health(self, label):
         if not re.fullmatch(r"[a-z0-9-]{1,64}", label):
@@ -263,43 +319,11 @@ class PeerLab:
         except (OSError, ValueError) as error:
             result["guest_command"] = {"failure": type(error).__name__}
         if result.get("status") != "PASS":
-            from .interop.processes import OwnedProcess
-            from .ownership import CONTAINER
-
-            name = self.guest.guest.name
-            if CONTAINER.fullmatch(name) is None:
-                raise ValueError("peer host evidence requires the exact owned guest")
-            result["host_container"] = {"name": name}
-            for operation, arguments in (
-                ("inspect", ["inspect", name]),
-                (
-                    "logs" if container_backend.is_windows() else "boot",
-                    ["logs", "--tail", "80", name]
-                    if container_backend.is_windows()
-                    else ["logs", "--boot", "-n", "80", name],
-                ),
-            ):
-                record = {}
-                path = output.with_name(output.stem + "-host-" + operation + ".log")
-                try:
-                    with OwnedProcess(
-                        container_backend.run_argv(["container", *arguments]),
-                        path,
-                        record,
-                        limit=16384,
-                    ) as child:
-                        try:
-                            child.process.wait(timeout=10)
-                        except subprocess.TimeoutExpired:
-                            record["timeout_seconds"] = 10
-                    text = bounded_text(path, 16384, tail=True)
-                    text = re.sub(
-                        r"[A-Za-z0-9+/_-]{24,}={0,2}", "<material>", redact(text)
-                    )
-                    record["text"] = text.encode()[-16384:].decode(errors="ignore")
-                except (OSError, ValueError, RuntimeError) as error:
-                    record["failure"] = type(error).__name__
-                result["host_container"][operation] = record
+            vm = getattr(self.guest.guest, "record", {}).get("serverVM")
+            if vm:
+                result["host_vm"] = deepcopy(vm)
+            else:
+                result["host_container"] = self._container_health(output)
             result["retained_lifecycle"] = {}
             for name in ("owner.json", "joined.json"):
                 try:
@@ -361,9 +385,60 @@ class PeerLab:
                 )
         return result
 
+    def _prepare_prebuilt_native(self, backend):
+        from .prebuilt_peer import EXECUTABLES, verify
+
+        receipt = verify(self.root / "artifacts", backend)
+        identity = {
+            "binary_sha256": receipt["binarySHA256"],
+            "compiler_version": receipt["compilerVersion"],
+            "official_release_binary": False,
+            "go_toolchain": receipt["buildInputs"]["go_toolchain"],
+            "prebuiltPeer": receipt,
+        }
+        if backend == "masque":
+            from .interop.masque_interop import PEER_SOURCE
+            from .peer_binary_cache import module_versions
+
+            log = self.root / "masque-network-tools.log"
+            self.guest.execute(["nft", "--version"], log, timeout=15)
+            identity.update(
+                peer="Cloudflare extension protocol fixture",
+                official_public_libraries=module_versions(
+                    PEER_SOURCE,
+                    {
+                        "quic-go": "github.com/quic-go/quic-go",
+                        "connect-ip-go": "github.com/quic-go/connect-ip-go",
+                        "golang.org/x/net": "golang.org/x/net",
+                    },
+                ),
+                sources=receipt["buildInputs"]["sources"],
+                nftables_runtime_version=log.read_text().strip(),
+                peer_scope=(
+                    "Cloudflare extension fixture using official public libraries; "
+                    "not a WARP deployment"
+                ),
+            )
+        else:
+            log = self.root / "wireguard-version.log"
+            self.guest.execute(
+                ["/work/artifacts/" + EXECUTABLES[backend], "--version"],
+                log,
+                timeout=30,
+            )
+            identity.update(
+                receipt["source"],
+                official_stable_source=True,
+                runtime_version=log.read_text().strip(),
+            )
+        self.identities[backend] = identity
+        return identity
+
     def prepare(self, backend):
         if backend in self.identities:
             return self.identities[backend]
+        if self.apple_container and backend in ("masque", "wireguard"):
+            return self._prepare_prebuilt_native(backend)
         from .interop import native_peer_releases as releases
         from .interop.extended_interop import official_caddy, official_v2ray
         from .interop.mieru_interop import official_mieru
@@ -486,6 +561,17 @@ class PeerLab:
         self.active = False
         return result
 
+    def _select_work(self, directory):
+        guest = self.guest.guest
+        if isinstance(guest, ServerGuest):
+            guest.select_work(directory)
+            return
+        relative = directory.relative_to(self.root.parent)
+        self.guest.execute(
+            ["ln", "-sfnT", f"/run/benchmark/{relative}", "/work"],
+            directory / "work-select.log",
+        )
+
     @contextlib.contextmanager
     def serving(self, profile):
         from .server_selection import profile_selection
@@ -496,31 +582,23 @@ class PeerLab:
             yield None
             return
         self.stop()
-        self.guest.execute(
-            ["ln", "-sfnT", "/run/benchmark/pressure-peers", "/work"],
-            self.root / "work-select.log",
-        )
+        self._select_work(self.root)
         identity = self.prepare(profile.backend)
         selected = self.root / "profiles" / profile.name
         (selected / "peer").mkdir(parents=True)
-        materialize_input_directory(self.root / "artifacts", selected / "artifacts")
+        vm = isinstance(self.guest.guest, ServerGuest)
+        materialize_input_directory(
+            self.root / "artifacts", selected / "artifacts", copy=vm
+        )
         for name in ("cert.pem", "key.pem"):
             target = selected / "peer" / name
-            if os.name == "nt":
+            if os.name == "nt" or vm:
                 materialize_readonly_input(self.root / "peer" / name, target)
             else:
                 target.symlink_to("../../../peer/" + name)
         # Fresh paths avoid guest filesystem caches observing a host atomic
         # replacement as ENOENT. Only the guest changes its /work alias.
-        self.guest.execute(
-            [
-                "ln",
-                "-sfnT",
-                "/run/benchmark/pressure-peers/profiles/" + profile.name,
-                "/work",
-            ],
-            selected / "work-select.log",
-        )
+        self._select_work(selected)
         worker = PeerLab(
             selected,
             self.guest.guest,
@@ -528,6 +606,7 @@ class PeerLab:
             self.dns,
             origins=self.origins,
             names=self.names,
+            apple_container=self.apple_container,
         )
         # The owner keeps tools prepared for this guest across profile changes.
         worker.identities = self.identities
@@ -622,7 +701,7 @@ class PeerLab:
                         case,
                         "/work/peer/cert.pem",
                         "/work/peer/key.pem",
-                        f"{self.guest.ipv4}:24501",
+                        f"{self.guest.source_ipv4}:24501",
                     )
                 ],
             }
@@ -648,18 +727,47 @@ class PeerLab:
             node = reference.node(case, self.guest.ipv4, self.pin)
         else:
             case = deepcopy(profile.case)
-            commands = reference._configure_peer(
-                profile.backend,
-                [case],
-                self.root,
-                self.guest,
-                self.pin,
-                self.guest,
-                allowed_origin_ips=tuple(origin.ipv4 for origin in self.origins),
-            )
+            origins = tuple(origin.ipv4 for origin in self.origins)
+            if (
+                self.apple_container
+                and profile.backend == "tuic"
+                and self.identities["tuic"].get("release") == "v2.0.0"
+            ):
+                from .interop import tuic_interop
+
+                commands = tuic_interop.configure(
+                    [case],
+                    self.root,
+                    self.guest.ipv4,
+                    self.pin,
+                    self.guest,
+                    allowed_origin_ips=origins,
+                    mac_udp_destinations=profile.udp_destinations,
+                )
+            else:
+                commands = reference._configure_peer(
+                    profile.backend,
+                    [case],
+                    self.root,
+                    self.guest,
+                    self.pin,
+                    self.guest,
+                    allowed_origin_ips=origins,
+                )
             node = reference.node(
                 case, self.guest.ipv4, self.pin, root=self.root / "cases/profile"
             )
+            if (
+                profile.name == "ss-rust-eih-aes128"
+                and profile.backend == "shadowsocks-rust"
+                and sys.platform == "darwin"
+                and self.guest.guest.record.get("network_mode") == "nat"
+            ):
+                # One worker avoids the shared UDP receive fan-in on this peer.
+                (server,) = commands
+                if server["argv"][0] != "/work/artifacts/ssserver":
+                    raise ValueError("expected the official SS2022 EIH server")
+                server["argv"].extend(("--worker-threads", "1"))
         # ShadowTLS and supplementary Xray fixtures refer to the peer's own
         # isolated TLS cover at this established interop port.
         commands.insert(
@@ -686,14 +794,14 @@ class PeerLab:
         node["name"] = "edge"
         return node, commands
 
-    def start(self, commands, *, identity_request=None):
+    def start(self, commands, *, identity_request=None, public_ports=None):
         for path in self.root.glob("peer/*"):
             if path.is_file():
                 path.chmod(0o600)
         save(self.root / "peer-processes.json", commands)
         (self.root / "peer-processes.json").chmod(0o600)
         if identity_request is not None:
-            from .pressure_peer_health import identity_digest
+            from .pressure_peer_health import IMAGE_BINDING_FIELDS, identity_digest
 
             save(self.root / "peer/identity-request.json", identity_request)
             (self.root / "peer/identity-request.json").chmod(0o600)
@@ -704,13 +812,17 @@ class PeerLab:
                 timeout=60,
             )
             expected = read_json(output)
+            binding = (
+                ("serverVM",)
+                if "serverVM" in identity_request
+                else IMAGE_BINDING_FIELDS
+            )
             for key in (
                 "guestID",
                 "profileID",
                 "commandManifestSHA256",
                 "sourceManifestSHA256",
-                "imageDigest",
-                "preparedImageFingerprint",
+                *binding,
             ):
                 if expected.get(key) != identity_request[key]:
                     raise ValueError("peer prelaunch identity response differs")
@@ -754,6 +866,44 @@ class PeerLab:
                 ) from None
             raise PeerStartupError(detail) from None
         self.active = True
+        if public_ports is not None:
+            try:
+                self.guest.guest.publish(**public_ports)
+            except Exception:
+                self.stop()
+                raise
+
+    @staticmethod
+    def public_ports(profile, node, commands, feature_ports):
+        """Publish client ingress only, excluding observers and helper listeners."""
+        public = set(feature_ports)
+        case = profile.case or {}
+        tcp = (
+            {port for command in commands for port in command.get("ready_ports", ())}
+            | {command.get("ready_port") for command in commands}
+        ) & public
+        udp = {
+            port
+            for command in commands
+            for port in command.get("udp_ports", ())
+            if port in public
+        }
+        if profile.backend == "hysteria2":
+            # Official Hysteria TCP readiness probes its separate stats server.
+            udp.update(feature_ports)
+        if node.get("udp") and (
+            node["type"] == "socks5"
+            or (
+                node["type"] in ("ss", "shadowsocks")
+                and not (
+                    case.get("uot") or case.get("ss_plugin") or case.get("shadow_tls")
+                )
+            )
+        ):
+            udp.update(tcp)
+        if missing := public - tcp - udp:
+            raise ValueError(f"no public peer listener for ports {sorted(missing)}")
+        return {"tcp": sorted(tcp), "udp": sorted(udp)}
 
     @contextlib.contextmanager
     def _serve_profile(self, profile, identity):
@@ -776,11 +926,25 @@ class PeerLab:
             )
         node, commands = self.configure(profile)
         request = self._identity_request(commands, profile, frozen_artifacts, identity)
-        self.start(commands, identity_request=request)
+        guest_record = self.guest.guest.record
+        forwarding = guest_record.get("networkMode") == "forward"
+        container = guest_record.get("network_mode") == "nat"
+        listeners = (
+            self.public_ports(profile, node, commands, feature_ports)
+            if forwarding or container
+            else None
+        )
+        self.start(
+            commands,
+            identity_request=request,
+            public_ports=listeners if forwarding else None,
+        )
         environment = self.guest.guest.record | {
             "server": identity,
             "feature_port_candidates": list(feature_ports),
         }
+        if container:
+            environment["containerPeerPorts"] = listeners
         if self.identities:
             environment["auxiliary_tools"] = deepcopy(self.identities)
         try:
@@ -795,7 +959,8 @@ class PeerLab:
                 raise PeerHealthError("peer executable identity failed at readiness")
             yield {
                 "node": node,
-                "source": self.guest.ipv4,
+                "endpoint": self.guest.ipv4,
+                "source": self.guest.source_ipv4,
                 "environment": environment,
                 "guest": self.guest.guest,
                 "identityExpected": deepcopy(self.identity_expected),
@@ -828,7 +993,11 @@ class PeerLab:
             raise ValueError("MASQUE pressure requires both owned origins")
         targets = {origin.ipv4: origin.ipv4 for origin in self.origins} | self.names
         instance = profile.case.get("pressure_instance")
-        dns_port = profile.case.get("pressure_aux_base", native.DNS_PORT - 4) + 4
+        dns_port = (
+            masque_dns_port(profile.case)
+            if profile.case.get("node_dns")
+            else native.DNS_PORT
+        )
         commands = native.configure(
             [profile.case],
             self.root,
@@ -1078,29 +1247,51 @@ def lab(
     dns,
     *,
     kernel=None,
+    upload_paths=(),
+    apple_container=False,
+    kernel_manifest=None,
 ):
-    from .interop.masque_interop import module_cache
-
+    if apple_container and (image is None or sys.platform != "darwin"):
+        raise ValueError("Apple Container peers require a prepared macOS guest image")
+    if kernel_manifest is not None and not apple_container:
+        raise ValueError("an explicit Apple kernel manifest requires its owned guest")
     directory = root / "pressure-peers"
     directory.mkdir()
-    materialize_input_directory(root / "artifacts", directory / "artifacts")
+    materialize_input_directory(root / "artifacts", directory / "artifacts", copy=True)
     pin = reference._certificate(directory)
-    with LinuxGuest(
-        root,
-        image,
-        cache=module_cache(),
-        role="protocol-peer",
-        kernel=kernel,
-    ) as guest:
-        install_tools(guest, toolchain=False)
-        guest.execute(
-            ["ln", "-s", "/run/benchmark/pressure-peers", "/work"],
-            directory / "work-link.log",
-        )
-        guest.execute(
-            ["ln", "-s", "/src/benchmark", "/benchmark"],
-            directory / "benchmark-link.log",
-        )
+    with contextlib.ExitStack() as stack:
+        if apple_container:
+            from .linux_builder import LinuxGuest, install_tools
+
+            guest = stack.enter_context(
+                LinuxGuest(
+                    root,
+                    image,
+                    role="protocol-peer",
+                    kernel=kernel,
+                    **({"kernel_manifest": kernel_manifest} if kernel_manifest else {}),
+                )
+            )
+            install_tools(guest, toolchain=False)
+            guest.execute(
+                ["ln", "-s", "/run/benchmark/pressure-peers", "/work"],
+                directory / "work-link.log",
+            )
+            guest.execute(
+                ["ln", "-s", "/src/benchmark", "/benchmark"],
+                directory / "benchmark-link.log",
+            )
+        else:
+            guest = stack.enter_context(
+                ServerGuest(
+                    root,
+                    image,
+                    role="protocol-peer",
+                    kernel=kernel,
+                    upload_paths=upload_paths,
+                )
+            )
+            guest.check_tools(toolchain=False)
         names = {
             witnesses["domain_positive"]: origins[0].ipv4,
             witnesses["domain_negative"]: origins[1].ipv4,
@@ -1118,20 +1309,57 @@ def lab(
             ],
             directory / "host-names.log",
         )
-        with receive_buffer_profile(guest, directory) as buffers:
-            guest.record["udp_receive_buffer"] = buffers
-            owner = PeerLab(
-                directory,
-                guest,
-                pin,
-                dns,
-                origins=origins,
-                names=names,
+        if apple_container:
+            guest.record["udp_receive_buffer"] = stack.enter_context(
+                receive_buffer_profile(guest, directory)
             )
-            try:
-                yield owner
-            finally:
-                owner.stop()
+        else:
+            # Linux exposes this shared sysctl read-only inside a role namespace.
+            output = directory / "udp-buffer-readback.json"
+            guest.execute(
+                [
+                    "python3",
+                    "-B",
+                    "-c",
+                    "import json, socket\n"
+                    "from pathlib import Path\n"
+                    "setting = Path('/proc/sys/net/core/rmem_default')\n"
+                    "with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:\n"
+                    "    default = int(setting.read_text())\n"
+                    "    actual = probe.getsockopt("
+                    "socket.SOL_SOCKET, socket.SO_RCVBUF)\n"
+                    "print(json.dumps({'actual_default_bytes': default, "
+                    "'actual_socket_bytes': actual}))",
+                ],
+                output,
+                timeout=15,
+            )
+            buffers = read_json(output)
+            if not isinstance(buffers, dict) or buffers != {
+                "actual_default_bytes": RECEIVE_BYTES,
+                "actual_socket_bytes": RECEIVE_BYTES,
+            }:
+                raise RuntimeError(
+                    "VM peer UDP receive-buffer profile differs from 2 MiB"
+                )
+            guest.record["udp_receive_buffer"] = buffers | {
+                "requested_bytes": RECEIVE_BYTES,
+                "applied": True,
+                "source": "vm-role-readback",
+            }
+        owner = PeerLab(
+            directory,
+            guest,
+            pin,
+            dns,
+            origins=origins,
+            names=names,
+            apple_container=apple_container,
+        )
+        try:
+            yield owner
+        finally:
+            owner.stop()
 
 
 def _start(root):

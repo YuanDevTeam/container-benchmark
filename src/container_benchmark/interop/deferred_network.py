@@ -856,7 +856,7 @@ def input_cases(binary, private, fixture, report):
                             witness = (
                                 address
                                 if capture
-                                else fixture["consumer_ipv6" if ipv6 else "consumer"]
+                                else fixture["source_ipv6" if ipv6 else "source"]
                             )
                             record["pending_probe"] = {
                                 "phase": phase,
@@ -1058,11 +1058,21 @@ def guest(root):
     fixture = json.loads((root / "network-fixture.json").read_text())
     foreground = json.loads((root / "foreground-fixture.json").read_text())
     fixture["consumer"] = foreground["consumer"]
-    if fixture["origin"] != foreground["origin"]:
+    if (
+        fixture["origin"] != foreground["origin"]
+        or fixture["source"] != foreground["source"]
+    ):
         raise ValueError("network/foreground coordinator origin identity differs")
     if not all(
         fixture.get(key)
-        for key in ("origin", "origin_ipv6", "consumer", "consumer_ipv6")
+        for key in (
+            "origin",
+            "origin_ipv6",
+            "consumer",
+            "consumer_ipv6",
+            "source",
+            "source_ipv6",
+        )
     ):
         raise ValueError("actual IPv4/IPv6 guest identities are required")
     report = {

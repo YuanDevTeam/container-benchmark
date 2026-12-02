@@ -170,10 +170,11 @@ def main():
     if options.mode == "udp":
         UDP_LEDGER = UdpEchoLedger()
         COUNTERS = UDP_LEDGER.counters
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", 24503), Statistics)
+    address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
+    server = http.server.ThreadingHTTPServer((address, 24503), Statistics)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-        udp.bind(("0.0.0.0", 24500 if options.mode == "udp" else 24553))
+        udp.bind((address, 24500 if options.mode == "udp" else 24553))
         while True:
             raw, peer = udp.recvfrom(4097)
             if options.mode == "udp":

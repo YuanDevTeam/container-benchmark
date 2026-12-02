@@ -18,7 +18,7 @@ class PressurePlanningTests(unittest.TestCase):
             "vless-xray-xhttp-h3-auto",
             "vmess-v2ray-h2-tls",
             "2022-blake3-aes-128-gcm",
-            "vless-v2ray-h2-plain",
+            "vless-caddy-xhttp-h3-mtls",
             "vmess-tcp-plain",
             "ss-rust-eih-aes256",
             "trojan-ws-tls",

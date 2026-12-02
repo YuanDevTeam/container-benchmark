@@ -560,8 +560,9 @@ func originHandler(clocks map[string]*releaseClock, source string) http.Handler 
 
 func serveOrigins(root string, handler http.Handler) error {
 	errors := make(chan error, 3)
+	bind := os.Getenv("BENCHMARK_ORIGIN_IPV4")
 	for index, port := range []int{28180, 28181, 28182} {
-		server := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 140 * time.Second, WriteTimeout: 140 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32768}
+		server := &http.Server{Addr: net.JoinHostPort(bind, strconv.Itoa(port)), Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 140 * time.Second, WriteTimeout: 140 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32768}
 		if index == 1 {
 			server.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){}
 		}

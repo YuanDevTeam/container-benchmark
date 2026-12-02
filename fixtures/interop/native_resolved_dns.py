@@ -61,7 +61,7 @@ def main():
     stats["invalid"] = 0
     persist(path, stats)
     with socket.socket(type=socket.SOCK_DGRAM) as dns:
-        dns.bind(("0.0.0.0", 24004))
+        dns.bind((os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0"), 24004))
         Path(config["ready_file"]).touch()
         while True:
             packet, source = dns.recvfrom(4097)

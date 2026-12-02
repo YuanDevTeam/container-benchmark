@@ -398,7 +398,7 @@ class PeerKernelTests(unittest.TestCase):
         parsed = self.arguments(extra=["--peer-kernel", str(self.kernel)])
         parsed.core = ["mihomo"]
         assets = self.root / "rules/cn"
-        for name in ("artifacts", "rules/cn", "builder-tools"):
+        for name in ("artifacts", "rules/cn"):
             (self.root / name).mkdir(parents=True, exist_ok=True)
         guest = MagicMock(record={})
         guest.__enter__.return_value = guest
@@ -448,8 +448,6 @@ class PeerKernelTests(unittest.TestCase):
         )
 
     def test_peer_lab_passes_kernel_only_to_its_protocol_peer(self):
-        from container_benchmark.interop import masque_interop
-
         (self.root / "artifacts").mkdir()
 
         class StopBeforeStarting(Exception):
@@ -457,9 +455,8 @@ class PeerKernelTests(unittest.TestCase):
 
         with (
             patch.object(pressure_peers.reference, "_certificate", return_value="pin"),
-            patch.object(masque_interop, "module_cache", return_value=self.root),
             patch.object(
-                pressure_peers, "LinuxGuest", side_effect=StopBeforeStarting
+                pressure_peers, "ServerGuest", side_effect=StopBeforeStarting
             ) as guest,
             self.assertRaises(StopBeforeStarting),
             pressure_peers.lab(self.root, "ubuntu", {}, [], None, kernel=self.kernel),
@@ -468,7 +465,7 @@ class PeerKernelTests(unittest.TestCase):
         guest.assert_called_once_with(
             self.root,
             "ubuntu",
-            cache=self.root,
             role="protocol-peer",
             kernel=self.kernel,
+            upload_paths=(),
         )

@@ -4,10 +4,11 @@ import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch, sentinel
 
+from container_benchmark import mac_full_peer, server_vm_files
 from container_benchmark import mac_full_runtime as subject
+from container_benchmark.server_vm import ServerGuest
 
 
 class StopAfterOneSample:
@@ -164,14 +165,20 @@ def observation_record():
         "preflightOnly": True,
         "driverProcess": {"processID": 100, "joined": True, "exit_code": 0},
         "driver": {
-            "childPid": 101,
-            "coreProcess": {"pid": 101},
-            "packetFixture": {
-                "socketpairBuffers": {"owned": True},
-                "packetsToCore": 20,
-                "packetsFromCore": 20,
+            "networkExtension": {
+                "pid": 101,
+                "freshWindow": True,
+                "joined": True,
+                "disconnected": True,
+                "forcedTermination": False,
             },
-            "resourcesOK": True,
+            "tun": {
+                "kind": "macos-ne-utun",
+                "interfaceName": "utun55",
+                "extensionPID": 101,
+                "ingressPackets": 20,
+                "egressPackets": 20,
+            },
             "client": {
                 "status": "PREFLIGHT_PASSED",
                 "owners": {"joined": True},
@@ -217,39 +224,87 @@ def attach_without_files(record, manifest, *, actual_sends=False):
 
 
 class MacFullRuntimeOwnerTests(unittest.TestCase):
-    def test_51_ports_reject_before_root_resolution_directory_or_origin(self):
-        profile = SimpleNamespace(
-            name="too-many",
-            backend="custom",
-            case={"node_overrides": {"ports": "25000-25050"}},
-        )
-        with (
-            patch.object(subject, "_run_root") as root,
-            patch.object(subject, "Path") as path,
-            patch.object(subject, "Origin") as origin,
-            patch.object(subject, "LinuxGuest") as guest,
-            self.assertRaisesRegex(ValueError, "exceeds 50"),
-        ):
-            subject.run_window(
-                "/unused/scratch",
-                "/unused/source",
-                profile,
-                "mixed",
-                image=sentinel.image,
-                assets="/unused/assets",
-                revision="a" * 40,
-                binary="/unused/driver",
-                binary_sha256="b" * 64,
-                build_record={},
-                origin_build={},
-                peer_artifacts="/unused/peers",
+    def test_native_window_uploads_each_role_only_its_workspace_paths(self):
+        origins = {
+            branch: {
+                f"inputs/origins/{branch}.json",
+                f"origin-owner-{branch}/peer-processes.json",
+                "artifacts/mac-full-origin",
+                "inputs/tls/origin-leaf.pem",
+                "inputs/tls/origin-leaf.key",
+            }
+            for branch in ("hit", "miss")
+        }
+        origins["hit"].add("inputs/dns-origin.json")
+        peer = {
+            "pressure-peers/artifacts/xray",
+            "pressure-peers/host-names.json",
+            "pressure-peers/profiles/exact/artifacts/xray",
+            "pressure-peers/profiles/exact/peer-processes.json",
+            "pressure-peers/profiles/exact/peer/identity-request.json",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "window"
+            for name in (
+                peer
+                | set.union(*origins.values())
+                | {
+                    "artifacts/xray",
+                    "inputs/geodata/geoip.dat",
+                    "inputs/manifest.json",
+                    "inputs/tls/ca.key",
+                    "peer-core-files/client.key",
+                }
+            ):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"synthetic fixture")
+            guests = {
+                branch: subject.Origin(root, None, branch, {}).guest
+                for branch in origins
+            }
+            guests["peer"] = ServerGuest(
+                root,
+                None,
+                role="protocol-peer",
+                upload_paths=mac_full_peer.PEER_UPLOAD_PATHS,
             )
-        root.assert_not_called()
-        path.assert_not_called()
-        path.return_value.resolve.assert_not_called()
-        path.return_value.mkdir.assert_not_called()
-        origin.assert_not_called()
-        guest.assert_not_called()
+            for branch, guest in guests.items():
+                with self.subTest(role=branch):
+                    guest.staging.mkdir(parents=True)
+                    remote = Path(directory) / branch
+                    remote.mkdir()
+                    with (
+                        patch.object(
+                            guest,
+                            "_upload",
+                            side_effect=lambda archive, _, target=remote: (
+                                server_vm_files.unpack(target, archive)
+                            ),
+                        ) as upload,
+                        patch.object(guest, "_manage") as manage,
+                    ):
+                        guest._push()
+                        installed = {
+                            str(path.relative_to(remote))
+                            for path in remote.rglob("*")
+                            if path.is_file()
+                        }
+                        self.assertEqual(installed, origins.get(branch, peer))
+                        # Pulling an extra result must never turn it into a delete.
+                        receipt = "remote-only-lifecycle.json"
+                        (remote / receipt).write_text("sealed")
+                        guest._local_files[receipt] = server_vm_files.stamp(
+                            remote / receipt
+                        )
+                        guest._push()
+                        self.assertTrue((remote / receipt).is_file())
+                    upload.assert_called_once()
+                    manage.assert_called_once_with("import", timeout=180)
+                    self.assertEqual(guest.record["workspaceUpload"]["archives"], 1)
+                    self.assertGreater(
+                        guest.record["workspaceUpload"]["archiveBytes"], 0
+                    )
 
     def test_origin_stop_failure_still_exits_exact_guest_with_original_exception(self):
         guest = MagicMock()
@@ -258,7 +313,7 @@ class MacFullRuntimeOwnerTests(unittest.TestCase):
             joined=True
         )
         with (
-            patch.object(subject, "LinuxGuest", return_value=guest),
+            patch.object(subject, "ServerGuest", return_value=guest) as create,
             patch.object(subject.Path, "is_file", return_value=False),
         ):
             origin = subject.Origin("/owned/scratch", sentinel.image, "miss", {})
@@ -267,6 +322,11 @@ class MacFullRuntimeOwnerTests(unittest.TestCase):
             original = ValueError("original body failure")
             with self.assertRaisesRegex(RuntimeError, "owned stop failed"):
                 origin.__exit__(ValueError, original, sentinel.traceback)
+        self.assertEqual(
+            create.call_args.args, (Path("/owned/scratch"), sentinel.image)
+        )
+        self.assertEqual(create.call_args.kwargs["role"], "full-origin-miss")
+        create.assert_called_once()
         origin.owner.stop.assert_called_once_with()
         guest.__exit__.assert_called_once_with(ValueError, original, sentinel.traceback)
         self.assertTrue(origin.record["joined"])
@@ -321,9 +381,39 @@ class MacFullAttachedObservationsTests(unittest.TestCase):
         self.assertFalse(record["dnsRouteObservation"]["directSelected"])
 
 
+class ReferenceGuestCleanupTests(unittest.TestCase):
+    def test_only_an_attempted_manager_launch_requires_guest_cleanup(self):
+        for launched in (False, True):
+            with self.subTest(launched=launched), tempfile.TemporaryDirectory() as root:
+                guest = MagicMock(record={"launchAttempted": launched, "joined": False})
+                guest.__enter__.side_effect = ValueError("preflight rejected")
+                record = {"build": {"record": {}}}
+                manifest = {
+                    "origins": [{"cnBranch": "hit", "ipv4": "192.0.2.1"}],
+                    "compound": {"dnsServerPort": 24004},
+                }
+                with (
+                    patch.object(subject, "_reference_build", return_value={}),
+                    patch.object(subject, "LinuxGuest", return_value=guest),
+                ):
+                    subject._run_failure_reference(
+                        root, "prepared", manifest, {}, record, None, {}, {}
+                    )
+                reference = record["referenceExecution"]
+                self.assertEqual(reference["guestOwnerAttempted"], launched)
+                self.assertEqual(reference["public"]["cleanupRequired"], launched)
+                self.assertEqual(record["referenceStatus"], "REF_UNAVAILABLE")
+
+
 class PrivateCleanupTests(unittest.TestCase):
     def test_conclusion_failure_or_live_vm_preserves_private_material(self):
-        for condition in ("live-vm", "live-reference", "persist-failed", "all-joined"):
+        for condition in (
+            "live-ne",
+            "live-vm",
+            "live-reference",
+            "persist-failed",
+            "all-joined",
+        ):
             with (
                 self.subTest(condition=condition),
                 tempfile.TemporaryDirectory() as directory,
@@ -334,6 +424,7 @@ class PrivateCleanupTests(unittest.TestCase):
                     (root / name / "synthetic-private").write_text("fixture-only")
                 record = {
                     "preflightOnly": True,
+                    "isolation": {"restored": True},
                     "origins": {
                         "hit": {"joined": condition != "live-vm"},
                         "miss": {"joined": True},
@@ -343,6 +434,13 @@ class PrivateCleanupTests(unittest.TestCase):
                         "joined": True,
                         "processGroupEmpty": True,
                     },
+                    "driver": {
+                        "networkExtension": {
+                            "joined": condition != "live-ne",
+                            "disconnected": condition != "live-ne",
+                            "forcedTermination": False,
+                        },
+                    },
                     "peer": {"joined": True},
                     "dnsRelay": {"joined": True},
                     "referenceExecution": {
@@ -351,7 +449,7 @@ class PrivateCleanupTests(unittest.TestCase):
                     "diagnosticCheck": {"checks": {"finite": True}},
                 }
                 prepared = {
-                    "simulationProfile": "test",
+                    "workloadVersion": "test",
                     "acceptanceManifest": {"windowID": "direct::js"},
                 }
                 bound = {"actualExecutionContext": {}, "windowID": "direct::js"}

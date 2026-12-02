@@ -89,7 +89,6 @@ class StorageTests(unittest.TestCase):
                 mihomo_lab, "ensure_prepared_image", return_value=(image, identity)
             ) as prepared,
             patch.object(mihomo_lab, "Guest", side_effect=AssertionError),
-            patch.object(mihomo_lab, "official_rust", side_effect=AssertionError),
         ):
             actual_image, actual = mihomo_lab.prepare_tools(
                 SimpleNamespace(work=self.root)
@@ -120,12 +119,10 @@ class StorageTests(unittest.TestCase):
                 side_effect=RuntimeError("prepared image unavailable"),
             ),
             patch.object(mihomo_lab, "Guest") as guest,
-            patch.object(mihomo_lab, "official_rust") as rust,
             self.assertRaisesRegex(RuntimeError, "prepared image unavailable"),
         ):
             mihomo_lab.prepare_tools(SimpleNamespace(work=self.root))
         guest.assert_not_called()
-        rust.assert_not_called()
 
     def test_daily_hit_keeps_shared_payload_separate_from_consumer(self):
         with patch.object(download_cache, "today", return_value="2026-10-05"):

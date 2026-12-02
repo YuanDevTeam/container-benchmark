@@ -15,9 +15,32 @@ from container_benchmark.pressure_catalog import Profile, catalogue
 
 
 class MacFullInputPlanTests(unittest.TestCase):
+    def test_realm_matches_the_front_address_and_keeps_the_private_origin_source(self):
+        profile = catalogue()["hysteria2-realm-https-h1"]
+        base = profile.case.get("pressure_aux_base", 36000)
+        controls = {
+            "enable": True,
+            "realm-id": profile.name,
+            "server-url": f"https://192.168.8.237:{base + 2}",
+            "stun-servers": [f"192.168.8.237:{base + 3}"],
+        }
+        node = {
+            "type": "hysteria2",
+            "server": "203.0.113.250",
+            "port": 1,
+            "realm-opts": controls,
+        }
+        sources = {"hit": "10.210.0.5", "miss": "10.210.0.5"}
+        result = subject._realm_endpoint_roles(
+            profile, node, (), sources, "192.168.8.237"
+        )
+        self.assertEqual(result["control"]["port"], base + 2)
+        with self.assertRaisesRegex(ValueError, "fixed dependencies"):
+            subject._realm_endpoint_roles(profile, node, (), sources, "10.210.0.5")
+
     def test_every_catalogue_profile_retains_exact_family_cell_and_udp_plan(self):
         profiles = catalogue()
-        self.assertEqual(len(profiles), 179)
+        self.assertEqual(len(profiles), 175)
         for profile in profiles.values():
             for mode in ("js", "mixed"):
                 with self.subTest(profile=profile.name, mode=mode):
@@ -162,17 +185,23 @@ class MacFullInputPreparationTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 root, _ = self.prepare(mode=mode)
                 manifest = json.loads((root / "manifest.json").read_text())
-                policy = json.loads((root / "core-config.json").read_text())[
-                    "httpConfig"
-                ]
-                self.assertTrue(policy["mitm"]["enabled"])
-                self.assertEqual(policy["mitm"]["ports"], [28202, 28203])
-                self.assertEqual(policy["http-ports"], [28201])
-                scripts = policy["http-scripts"]["scripts"]
-                self.assertEqual(len(scripts), 2)
+                envelope = json.loads((root / "core-config.json").read_text())
+                policy = json.loads(envelope["httpPluginYaml"])
                 self.assertEqual(
-                    len(policy["rewrite"]["rules"]), 4 if mode == "mixed" else 0
+                    set(envelope["httpContext"]),
+                    {"mitmEnabled", "rewriteEnabled", "ca"},
                 )
+                self.assertTrue(envelope["httpContext"]["mitmEnabled"])
+                (target_policy,) = policy["targets"]
+                self.assertEqual(
+                    set(target_policy["origins"]),
+                    {
+                        f"{'http' if target['family'] == 'http-plain' else 'https'}://{target['host']}:{target['port']}"
+                        for target in manifest["targets"]
+                    },
+                )
+                rules = target_policy["rules"]
+                self.assertEqual(len(rules), 2)
                 for flow in manifest["fullFlows"]:
                     if flow["targetIndex"] is None:
                         continue
@@ -183,12 +212,20 @@ class MacFullInputPreparationTests(unittest.TestCase):
                         "request" if flow["direction"] == "up" else "response"
                     )
                     matched = [
-                        script["phase"]
-                        for script in scripts
-                        if re.fullmatch(script["url"], url)
+                        phase
+                        for rule in rules
+                        for phase in ("request", "response")
+                        if phase in rule
+                        and re.fullmatch(rule["match"]["url-regex"], url)
                     ]
                     self.assertEqual(matched, [expected_phase])
-                for script in scripts:
+                for rule in rules:
+                    actions = rule.get("request", rule.get("response"))
+                    self.assertEqual(
+                        set(actions),
+                        {"js", "headers", "body"} if mode == "mixed" else {"js"},
+                    )
+                    script = actions["js"]
                     self.assertIn("input.body.data.length !== 65536", script["source"])
                     self.assertIn(
                         "native-v1>js-v1" if mode == "mixed" else "js-v1",

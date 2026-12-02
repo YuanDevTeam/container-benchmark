@@ -1,6 +1,6 @@
 //! Actual business-name queries prime the Core's unique reverse hints.
 use super::{Target, error};
-use crate::socketpair::UdpIo;
+use crate::udp_io::UdpIo;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io, net::Ipv4Addr, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -147,15 +147,8 @@ pub(super) async fn prime(
         "answerVerified"
     };
     let prepared = receipts.iter().all(|row| row[receipt_key] == true);
-    let path = if raw_reference {
-        "linux-real-tun"
-    } else {
-        "socketpair-through-Core"
-    };
-    Ok(
-        json!({"prepared":prepared,"path":path,"businessNames":receipts,
-        "excludedFromPressureDNSCount":true}),
-    )
+    Ok(json!({"prepared":prepared,"businessNames":receipts,
+        "excludedFromPressureDNSCount":true}))
 }
 
 #[cfg(test)]

@@ -101,52 +101,43 @@ def classify(data, coding, mode, original):
 def policy(mode):
     kind, port, _ = shape(mode)
     rules = []
+    body_action = (
+        {"replace": {"search": "old", "replacement": "new"}}
+        if kind == "h1"
+        else {"json-patch": [{"op": "replace", "path": "/enabled", "value": True}]}
+    )
     for original, final in zip(host.HOSTS, host.FINALS, strict=True):
         selector = f"^https://{re.escape(original)}:{port}/before/"
         rules.extend(
             [
                 {
-                    "url": selector + "(.*)$",
-                    "action": "replace",
-                    "replacement-mode": "url",
-                    "replacement": f"https://{final}:{port}/after/$1",
+                    "match": {"url-regex": selector + "(.*)$"},
+                    "request": {"url": {"replace": f"https://{final}:{port}/after/$1"}},
                 },
                 {
-                    "url": selector,
-                    "action": "request-header-set",
-                    "header": "X-Bench-Request",
-                    "value": "new",
-                },
-                {
-                    "url": selector,
-                    "action": "response-header-set",
-                    "header": "X-Bench-Response",
-                    "value": "new",
+                    "match": {"url-regex": selector},
+                    "request": {"headers": [{"set": {"X-Bench-Request": "new"}}]},
+                    "response": {"headers": [{"set": {"X-Bench-Response": "new"}}]},
                 },
             ]
         )
         for phase, direction in (("request", "up"), ("response", "down")):
-            rule = {"url": selector + direction + "/"}
-            if kind == "h1":
-                rule.update(
-                    action=phase + "-body-replace", search="old", replacement="new"
-                )
-            else:
-                rule.update(
-                    action=phase + "-body-json-patch",
-                    patch=[{"op": "replace", "path": "/enabled", "value": True}],
-                )
-            rules.append(rule)
+            rules.append(
+                {
+                    "match": {"url-regex": selector + direction + "/"},
+                    phase: {"body": [body_action]},
+                }
+            )
     return {
-        "http-ports": [],
-        "rewrite": {"enabled": True, "rules": rules},
-        "mitm": {
-            "enabled": True,
-            "domains": [
-                {"pattern": name} for name in ("a.test", "b.test", "opaque.test")
-            ],
-            "ports": [port],
-        },
+        "targets": [
+            {
+                "origins": [
+                    f"https://{name}:{port}"
+                    for name in dict.fromkeys((*host.HOSTS, *host.FINALS))
+                ],
+                "rules": rules,
+            }
+        ]
     }
 
 
@@ -642,8 +633,9 @@ def origin(root, branch):
     (root / f"http-origin-{branch}.pid").write_text(str(os.getpid()))
     with contextlib.ExitStack() as stack:
         servers = []
+        address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
         for kind, port in PORTS.items():
-            server = stack.enter_context(Server(("0.0.0.0", port), Handler))
+            server = stack.enter_context(Server((address, port), Handler))
             server.kind = kind
             server.security = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             server.security.load_cert_chain(
@@ -935,6 +927,7 @@ def guest(root, name):
             configured["argv"] += [
                 "-http-config",
                 str(job / "http.json"),
+                "-http-mitm",
                 "-http-ca",
                 str(secret),
             ]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import socket
 import socketserver
 import ssl
@@ -14,7 +15,7 @@ from collections import Counter
 from http.server import BaseHTTPRequestHandler
 
 from ..http_experience_io import CHUNK, Wire
-from ..http_inputs import ca_material
+from ..http_inputs import ca_material, plugin_payload
 from . import http_processing as http
 from .mihomo_lab import save
 
@@ -165,79 +166,71 @@ def cases():
     return result
 
 
-def selector(name):
-    return "/content/" + name + "$"
-
-
 def policy():
-    rules = []
+    rules = {}
 
-    def add(name, action, **parameters):
-        rules.append({"url": selector(name), "action": action, **parameters})
+    def stage(name, phase):
+        rule = rules.setdefault(name, {"match": {"url-regex": f"/content/{name}$"}})
+        return rule.setdefault(phase, {})
 
-    add(
-        "url-replace",
-        "replace",
-        **{"replacement-mode": "url"},
-        replacement=f"http://a.test:{HTTP}/content/url-target",
-    )
-    add("url-replace", "request-header-set", header="X-Original-Stage", value="matched")
+    def header(name, phase, operation):
+        stage(name, phase).setdefault("headers", []).append(operation)
+
+    def body(name, phase, *operations):
+        stage(name, phase).setdefault("body", []).extend(operations)
+
+    stage("url-replace", "request")["url"] = {
+        "replace": f"http://a.test:{HTTP}/content/url-target"
+    }
+    header("url-replace", "request", {"set": {"X-Original-Stage": "matched"}})
     for status in (302, 307):
-        add(
-            f"url-redirect{status}",
-            f"redirect{status}",
-            **{"replacement-mode": "url"},
-            replacement="https://b.test/next",
-        )
-    add("url-reject", "reject")
+        stage(f"url-redirect{status}", "request")["url"] = {
+            "redirect": {"status": status, "to": "https://b.test/next"}
+        }
+    stage("url-reject", "request")["url"] = {"reject": True}
     for name in ("informational", "upgrade"):
-        add(name, "response-header-set", header="X-Interim", value="new")
+        header(name, "response", {"set": {"X-Interim": "new"}})
 
-    add("headers", "request-header-set", header="X-Set", value="new")
-    add("headers", "request-header-add", header="X-Multi", value="second")
-    add("headers", "request-header-remove", header="X-Remove")
-    add(
-        "headers",
-        "request-header-replace",
-        header="X-Replace",
-        search="old",
-        replacement="new",
-    )
-    add("headers", "response-header-set", header="X-Set", value="new")
-    add("headers", "response-header-add", header="Set-Cookie", value="b=2")
-    add("headers", "response-header-remove", header="X-Remove")
-    add(
-        "headers",
-        "response-header-replace",
-        header="X-Replace",
-        search="old",
-        replacement="new",
-    )
+    for phase, added in (
+        ("request", {"X-Multi": "second"}),
+        ("response", {"Set-Cookie": "b=2"}),
+    ):
+        for operation in (
+            {"set": {"X-Set": "new"}},
+            {"add": added},
+            {"remove": "X-Remove"},
+            {"replace": {"name": "X-Replace", "search": "old", "replacement": "new"}},
+        ):
+            header("headers", phase, operation)
+
     for name in ("request-set", "continue", "request-trailer", "truncated-request"):
-        add(name, "request-body-set", value="changed")
+        body(name, "request", {"set": "changed"})
+    replacements = [
+        {"replace": {"search": "old", "replacement": "new"}},
+        {
+            "replace": {
+                "search": "([0-9])",
+                "search-mode": "regex",
+                "replacement": "${1}0",
+            }
+        },
+    ]
     for name in ("request-replace", "chunked-request"):
-        add(name, "request-body-replace", search="old", replacement="new")
-        add(
-            name,
-            "request-body-replace",
-            search="([0-9])",
-            **{"search-mode": "regex"},
-            replacement="${1}0",
-        )
-    add("request-json", "request-body-json-patch", patch=PATCH)
-    add("response-json", "response-body-json-patch", patch=PATCH)
+        body(name, "request", *replacements)
+    body("request-json", "request", {"json-patch": PATCH})
+    body("response-json", "response", {"json-patch": PATCH})
     for name in ("duplicate-json", "invalid-json"):
-        add(
+        body(
             name,
-            "response-body-json-patch",
-            patch=[{"op": "add", "path": "/added", "value": True}],
+            "response",
+            {"json-patch": [{"op": "add", "path": "/added", "value": True}]},
         )
-    add("rollback", "response-header-set", header="X-Independent", value="kept")
-    add("rollback", "response-body-set", value='{"ok":true}')
-    add(
+    header("rollback", "response", {"set": {"X-Independent": "kept"}})
+    body(
         "rollback",
-        "response-body-json-patch",
-        patch=[{"op": "test", "path": "/ok", "value": False}],
+        "response",
+        {"set": '{"ok":true}'},
+        {"json-patch": [{"op": "test", "path": "/ok", "value": False}]},
     )
     for name in (
         "response-set",
@@ -260,42 +253,26 @@ def policy():
         "informational",
         "upgrade",
     ):
-        add(name, "response-body-set", value="changed")
-    add(
-        "charset",
-        "response-header-set",
-        header="Content-Type",
-        value="text/plain; charset=utf-8",
+        body(name, "response", {"set": "changed"})
+    header(
+        "charset", "response", {"set": {"Content-Type": "text/plain; charset=utf-8"}}
     )
-    add(
-        "original-negotiation",
-        "request-header-set",
-        header="Accept-Encoding",
-        value="identity",
-    )
+    header("original-negotiation", "request", {"set": {"Accept-Encoding": "identity"}})
     for encoding in ("identity", "gzip", "deflate", "br"):
-        add(
-            "codec-" + encoding,
-            "response-body-replace",
-            search="old",
-            replacement="new",
-        )
-        add(
-            "codec-" + encoding,
-            "response-body-replace",
-            search="([0-9])",
-            **{"search-mode": "regex"},
-            replacement="${1}0",
-        )
+        body("codec-" + encoding, "response", *replacements)
+
     return {
-        "http-ports": [HTTP],
-        "rewrite-providers": {"content": {"type": "inline", "payload": rules}},
-        "rewrite": {"enabled": True, "rules": [{"rule-set": "content"}]},
-        "mitm": {
-            "enabled": True,
-            "ports": [HTTPS1, HTTPS2],
-            "domains": [{"pattern": "a.test"}],
-        },
+        "name": "HTTP content fixture",
+        "targets": [
+            {
+                "origins": [
+                    f"http://a.test:{HTTP}",
+                    f"https://a.test:{HTTPS1}",
+                    f"https://a.test:{HTTPS2}",
+                ],
+                "rules": list(rules.values()),
+            }
+        ],
     }
 
 
@@ -582,7 +559,8 @@ def start_origins(root, consumer_ip, stack):
         daemon_threads = True
 
     for port in PORTS:
-        server = Server(("0.0.0.0", port), Handler)
+        address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
+        server = Server((address, port), Handler)
         server.port = port
         server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.tls.load_cert_chain(root / "cert/leaf.pem", root / "cert/leaf.key")
@@ -765,8 +743,7 @@ def run_guest(root, tun, invoke, instance, configured, peer, record):
         "start",
         {
             "configYaml": json.dumps(configured),
-            "httpConfigYaml": json.dumps(policy()),
-            "httpContext": {"baseDir": str(root), "ca": ca_material(root / "cert")},
+            **plugin_payload(policy(), mitmEnabled=True, ca=ca_material(root / "cert")),
         },
         instance,
     )

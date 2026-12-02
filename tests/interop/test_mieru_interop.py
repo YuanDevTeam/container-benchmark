@@ -366,13 +366,17 @@ class MieruInteropTests(unittest.TestCase):
                 execute=Mock(side_effect=execute),
             )
             with (
+                patch(
+                    "container_benchmark.server_vm_source.interop_source",
+                    return_value="192.0.2.31",
+                ),
                 self.assertRaisesRegex(ValueError, "synthetic stop"),
                 mieru.finite_loss(
                     peer, mieru.preferred_cases(["mieru"]), consumer
                 ) as f,
             ):
                 for direction, source, target in (
-                    ("in", consumer.ipv4, peer.ipv4),
+                    ("in", "192.0.2.31", peer.ipv4),
                     ("out", peer.ipv4, consumer.ipv4),
                 ):
                     script = (root / "peer" / f"mieru-loss-{direction}.nft").read_text()

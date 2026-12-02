@@ -1020,6 +1020,7 @@ def _run_window(
 ):
     from . import workload
     from .inputs import materialize_input_directory, save
+    from .server_vm_source import direct_source
 
     protocol = profile.name
     check_sources()
@@ -1035,6 +1036,9 @@ def _run_window(
     job.mkdir()
     for name in ("artifacts", "rules"):
         materialize_input_directory(root / name, job / name)
+    expected_source, source_proof = (
+        (peer["source"], None) if peer else direct_source(guest, origins)
+    )
     save(
         job / "request.json",
         {
@@ -1042,7 +1046,7 @@ def _run_window(
             "witnesses": samples,
             "origins": [{"ipv4": row.ipv4} for row in origins],
             "dns": {"ipv4": dns.ipv4},
-            "source": peer["source"] if peer else guest.ipv4,
+            "source": expected_source,
             "node": peer["node"] if peer else None,
             "tcp_options": (profile.case or {}).get("pressure_tcp_options"),
             "assets_directory": assets.relative_to(root / "rules").as_posix(),
@@ -1077,6 +1081,8 @@ def _run_window(
     except Exception as error:
         print(f"{job.name}: {error}", flush=True)
     result = json.loads((job / "report.json").read_text())
+    if source_proof is not None:
+        result["direct_source_proof"] = source_proof
     result["udp_kernel_counters"] = {
         name: _counter_delta(
             network_before[name],

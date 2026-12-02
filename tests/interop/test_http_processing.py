@@ -35,6 +35,7 @@ class HttpProcessingTests(unittest.TestCase):
         fixture_record = {
             "origin": "192.0.2.1",
             "consumer": "192.0.2.2",
+            "source": "192.0.2.3",
             "cases": [fixture.VLESS_CASE],
         }
 
@@ -46,6 +47,7 @@ class HttpProcessingTests(unittest.TestCase):
         self.assertTrue(
             observe("192.0.2.1", fixture.PROXY_STRIPPED, {})["old_credentials_stripped"]
         )
+        self.assertEqual(observe("192.0.2.3", "/final", {}), {})
         credentials = {
             "authorization": fixture.NEW_AUTHORIZATION,
             "cookie": fixture.NEW_COOKIE,
@@ -68,7 +70,8 @@ class HttpProcessingTests(unittest.TestCase):
                 ],
             )
         for source, path, headers in (
-            ("192.0.2.2", fixture.PROXY_STRIPPED, {}),
+            ("192.0.2.3", fixture.PROXY_STRIPPED, {}),
+            ("192.0.2.2", "/final", {}),
             ("192.0.2.1", "/final", {}),
             ("192.0.2.1", fixture.PROXY_STRIPPED, credentials),
             ("192.0.2.1", fixture.PROXY_EXPLICIT, {}),
@@ -98,9 +101,14 @@ class HttpProcessingTests(unittest.TestCase):
             [f"DOMAIN,final.test,{node['name']}", "MATCH,DIRECT"],
         )
         self.assertEqual(server["hosts"], {"final.test": "192.0.2.1"})
-        rules = fixture.addendum(None, mitm=False, proxy=True)["rewrite"]["rules"]
+        rules = fixture.addendum(mitm=False, proxy=True)["targets"][0]["rules"]
         self.assertEqual(
-            {rule["header"] for rule in rules if "header" in rule},
+            {
+                name
+                for rule in rules
+                for operation in rule["request"].get("headers", [])
+                for name in operation["set"]
+            },
             {"Authorization", "Cookie"},
         )
 
@@ -113,6 +121,7 @@ class HttpProcessingTests(unittest.TestCase):
         observed = {
             "origin": "192.0.2.1",
             "consumer": "192.0.2.2",
+            "source": "192.0.2.3",
             "leaf_sha256": hashlib.sha256(b"original fixture leaf").hexdigest(),
         }
         for valid in (True, False):
@@ -147,7 +156,7 @@ class HttpProcessingTests(unittest.TestCase):
                     )
                     self.assertTrue(result["client_ca_verified"])
                     self.assertFalse(result["sni"])
-                    self.assertEqual(receipt.call_args.kwargs["source"], "192.0.2.2")
+                    self.assertEqual(receipt.call_args.kwargs["source"], "192.0.2.3")
                 else:
                     with self.assertRaises(ValueError):
                         fixture.transparent_tls(
@@ -216,23 +225,33 @@ class HttpProcessingTests(unittest.TestCase):
                             None, Path("/work"), "192.0.2.1", "192.0.2.2"
                         )
 
-    def test_receipt_read_retries_only_transient_atomic_replace_visibility(self):
+    def test_receipt_uses_fresh_bounded_origin_observation(self):
         expected = [{"path": "/final"}]
         with (
             patch.object(
                 Path,
                 "read_text",
-                side_effect=[FileNotFoundError(), json.dumps(expected)],
+                return_value=json.dumps(
+                    {"origin": "192.0.2.1", "control_token": "fixture"}
+                ),
             ),
-            patch.object(fixture.time, "sleep"),
+            patch.object(fixture.http.client, "HTTPConnection") as connection,
         ):
+            client = connection.return_value
+            response = client.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(expected).encode()
             self.assertEqual(fixture.receipts(Path("/work")), expected)
-        with (
-            patch.object(Path, "read_text", side_effect=FileNotFoundError),
-            patch.object(fixture.time, "monotonic", side_effect=[0, 2]),
-            self.assertRaises(FileNotFoundError),
-        ):
-            fixture.receipts(Path("/work"))
+            client.request.assert_called_once_with(
+                "GET",
+                fixture.ORIGIN_STATE_PATH + "http-receipts.json",
+                body=None,
+                headers={"Authorization": "fixture"},
+            )
+            response.read.assert_called_once_with(fixture.MAX_ORIGIN_STATE + 1)
+            response.status = 404
+            with self.assertRaises(ValueError):
+                fixture.receipts(Path("/work"))
 
     def test_h2_origin_requires_full_payload_and_actual_receipt(self):
         wire, calls = Wire(self.h2_request()), []
@@ -317,8 +336,8 @@ class HttpProcessingTests(unittest.TestCase):
             fixture.h2_origin(ProgressWire(request + ping * 16), lambda *args: None)
 
     def test_origin_receipt_requires_one_final_target_and_credentials_stripped(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+        with patch.object(fixture, "receipts") as receipts:
+            root = Path("/work")
             row = {
                 "port": fixture.HTTP,
                 "authority": "final.test:25880",
@@ -328,8 +347,7 @@ class HttpProcessingTests(unittest.TestCase):
                 "cookie": False,
                 "body_bytes": len(fixture.BODY),
             }
-            path = root / "http-receipts.json"
-            path.write_text(json.dumps([row]))
+            receipts.return_value = [row]
             args = dict(
                 port=fixture.HTTP,
                 authority=row["authority"],
@@ -342,7 +360,7 @@ class HttpProcessingTests(unittest.TestCase):
                 [{**row, "authorization": True}],
                 [{**row, "body_bytes": 0}],
             ):
-                path.write_text(json.dumps(rows))
+                receipts.return_value = rows
                 with self.assertRaises(ValueError):
                     fixture.require_receipt(root, 0, **args)
         with (

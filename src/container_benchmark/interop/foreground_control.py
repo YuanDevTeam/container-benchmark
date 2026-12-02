@@ -25,6 +25,7 @@ from pathlib import Path
 from ..download_cache import daily as shared_daily
 from ..guest_architecture import architecture
 from ..releases import latest_release, release_asset
+from ..server_vm import watch_server_files
 from . import config_apply as apply
 from . import controller_streams as controller
 from . import deferred_control, dns_stale
@@ -160,23 +161,15 @@ def websocket_without_token(kind, unix, certificate):
         connection.close()
 
 
-def origin_control(origin, phase=None):
+def origin_control(origin):
     connection = http.client.HTTPConnection(origin, HTTP_PORT, timeout=1)
     try:
-        body = None if phase is None else json.dumps({"phase": phase}).encode()
-        connection.request(
-            "GET" if phase is None else "PUT",
-            "/snapshot" if phase is None else "/phase",
-            body=body,
-        )
+        connection.request("GET", "/snapshot")
         response = connection.getresponse()
         raw = response.read(4097)
         if response.status != 200 or len(raw) > 4096:
             raise ValueError("foreground origin control response differs")
-        result = json.loads(raw)
-        if phase is not None and result.get("phase") != phase:
-            raise ValueError("foreground phase acknowledgement differs")
-        return result
+        return json.loads(raw)
     finally:
         connection.close()
 
@@ -222,23 +215,21 @@ def configuration():
     return config
 
 
-def http_policy(origin):
+def http_policy(origin, phase):
     return {
-        "http-ports": [HTTP_PORT],
-        "rewrite-providers": {
-            "live": {
-                "type": "http",
-                "url": f"http://{origin}:{HTTP_PORT}/http-rules.json",
-                "path": "http-pending.json",
-                "interval": 1,
-            }
-        },
-        "rewrite": {"enabled": True, "rules": [{"rule-set": "live"}]},
-        "mitm": {
-            "enabled": True,
-            "domains": [{"pattern": "loaded-ca.fixture"}],
-            "ports": [443],
-        },
+        "name": "Foreground HTTP fixture",
+        "targets": [
+            {
+                "origins": [f"http://{origin}:{HTTP_PORT}"],
+                "rules": [
+                    {
+                        "match": {"path-exact": "/request"},
+                        "response": {"headers": [{"set": {"X-Vole-Phase": phase}}]},
+                    }
+                ],
+            },
+            {"origins": ["https://loaded-ca.fixture"], "intercept-only": True},
+        ],
     }
 
 
@@ -279,7 +270,7 @@ class Foreground:
         self.root, self.tun, self.fixture, self.report = root, tun, fixture, report
         self.probe = reference._load_probe()
         self.origin = fixture["origin"]
-        self.witness = ipaddress.ip_address(fixture["consumer"]).packed
+        self.witness = ipaddress.ip_address(fixture["source"]).packed
         self.base = tun.configure(configuration())
         self.business = deferred_control.Witness(
             root, tun, self.base, self.probe, fixture, report
@@ -440,7 +431,7 @@ class Foreground:
         directory = local / "hup-material"
         directory.mkdir()
         policy, private = directory / "http.json", directory / "ca.json"
-        save(policy, http_policy(self.origin))
+        save(policy, http_policy(self.origin, "before"))
         save(
             private,
             {"certificate": self.cert.read_text(), "privateKey": self.key.read_text()},
@@ -449,26 +440,25 @@ class Foreground:
         with (
             self.start(
                 "hup-active-http",
-                extra=("-http-config", str(policy), "-http-ca", str(private)),
+                extra=(
+                    "-http-config",
+                    str(policy),
+                    "-http-mitm",
+                    "-http-intercept-only",
+                    "-http-ca",
+                    str(private),
+                ),
             ) as (core, active, path, data, record),
             self.probe.tcp_connect(self.origin, tun=self.tun, timeout=3) as tcp,
             self.business.udp() as udp,
         ):
             controller.exchange(self.probe, tcp, udp, self.witness)
             record["before"] = http_business(self.tun, self.origin, "before")
-            origin_control(self.origin, "after")
-            cache = data / "data/http-pending.json"
-
-            def pending():
-                try:
-                    return (
-                        json.loads(cache.read_bytes())["payload"][0]["value"] == "after"
-                    )
-                except (FileNotFoundError, json.JSONDecodeError):
-                    return False
-
-            dns_stale.wait_for(pending, seconds=8)
-            record["provider_pending_cache_sha256"] = sha256(cache)
+            save(policy, http_policy(self.origin, "after"))
+            record["saved_plugin_sha256"] = sha256(policy)
+            record["active_after_saving_plugin"] = http_business(
+                self.tun, self.origin, "before"
+            )
             policy.write_text("invalid independent HTTP: [")
             private.write_text("invalid private CA input")
             active["rules"][0] = "DST-PORT,24500,REJECT"
@@ -480,7 +470,7 @@ class Foreground:
             )
             controller.exchange(self.probe, tcp, udp, self.witness)
             record["new_flow_origin_delta"] = self.business.rejected()
-            record["active_after_pending_and_hup"] = http_business(
+            record["active_after_plugin_change_and_hup"] = http_business(
                 self.tun, self.origin, "before"
             )
             log = data / "core.log"
@@ -902,6 +892,7 @@ def consumer_phases():
 def run(source, binary, output):
     from ..inputs import source_identity
     from ..paths import BENCHMARK_ROOT
+    from ..server_vm_source import interop_source
     from . import deferred_network
     from .masque_interop import module_cache
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
@@ -960,21 +951,40 @@ def run(source, binary, output):
                         root / (instance.name + "-ipv6.log"),
                         timeout=5,
                     )
+                observed_ipv4 = interop_source(consumer, origin, report)
+                observed_ipv6 = interop_source(consumer, origin, report, family=6)
                 save(
                     root / "foreground-fixture.json",
-                    {"origin": origin.ipv4, "consumer": consumer.ipv4},
+                    {
+                        "origin": origin.ipv4,
+                        "consumer": consumer.ipv4,
+                        "source": observed_ipv4,
+                    },
                 )
                 # All public peer compilation completes before either consumer runs.
                 prepared = deferred_network.prepare_origin(root, origin)
                 report["peers"] = prepared["identities"]
                 fixture = json.loads((root / "network-fixture.json").read_text())
-                fixture.update(consumer=consumer.ipv4, consumer_ipv6=consumer_ipv6)
+                fixture.update(
+                    consumer=consumer.ipv4,
+                    consumer_ipv6=consumer_ipv6,
+                    source=observed_ipv4,
+                    source_ipv6=observed_ipv6,
+                )
                 save(root / "network-fixture.json", fixture)
                 launcher = (
                     "import json,subprocess,sys; "
                     "subprocess.Popen(json.loads(sys.argv[1]),stdin=subprocess.DEVNULL,"
                     "stdout=open('/work/network-origin.log','wb'),stderr=subprocess.STDOUT,"
                     "start_new_session=True)"
+                )
+                stack.enter_context(
+                    watch_server_files(
+                        origin,
+                        Path(prepared["ready_file"]).name,
+                        "network-origin-results.json",
+                        push=("network-origin-stop",),
+                    )
                 )
                 origin.execute(
                     ["python3", "-c", launcher, json.dumps(prepared["origin_command"])],

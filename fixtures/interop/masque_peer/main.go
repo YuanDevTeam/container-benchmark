@@ -38,6 +38,7 @@ type config struct {
 	ConnectIP              bool              `json:"connect_ip"`
 	ClientIP               string            `json:"client_ip"`
 	PeerIP                 string            `json:"peer_ip"`
+	PeerSourceIP           string            `json:"peer_source_ip,omitempty"`
 	NetworkTable           string            `json:"network_table"`
 	Network                string            `json:"network"`
 	DNSOrigin              string            `json:"dns_origin"`
@@ -45,6 +46,13 @@ type config struct {
 	PMTUMTU                int               `json:"pmtu_mtu,omitempty"`
 	PMTUWitness            string            `json:"pmtu_witness,omitempty"`
 	PressureTargets        map[string]string `json:"pressure_targets,omitempty"`
+}
+
+func (c config) sourceIP() string {
+	if c.PeerSourceIP != "" {
+		return c.PeerSourceIP
+	}
+	return c.PeerIP
 }
 
 // No addresses, certificate contents, key material, headers or business bytes.

@@ -60,7 +60,6 @@ class ServerSelectionTests(unittest.TestCase):
     def test_lower_priority_is_only_allowed_for_exact_inbound_gaps(self):
         for protocol, variant, backend in (
             ("vless", "xhttp-h3-stream-up", "xray"),
-            ("vless", "h2-tls", "v2ray"),
             ("vmess", "ws-ed-header", "v2ray"),
             ("ss", "eih-aes128", "shadowsocks-rust"),
             ("hysteria2", "hop", "hysteria2"),
@@ -71,6 +70,14 @@ class ServerSelectionTests(unittest.TestCase):
                 self.assertEqual(selection(case, backend)["server"], backend)
                 with self.assertRaises(ValueError):
                     selection(case | {"variant": "ordinary"}, backend)
+
+    def test_legacy_v2ray_transport_fallbacks_only_apply_to_vmess(self):
+        for variant in ("h2-plain", "h2-tls", "ws-ed-header", "ws-ed-path"):
+            with self.subTest(variant=variant):
+                case = {"protocol": "vmess", "variant": variant}
+                self.assertEqual(selection(case, "v2ray")["server"], "v2ray")
+                with self.assertRaisesRegex(ValueError, "requires mihomo"):
+                    selection(case | {"protocol": "vless"}, "v2ray")
 
     def test_trojan_domain_gap_is_not_used_to_send_ip_pressure_to_xray(self):
         case = {

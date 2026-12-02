@@ -1,27 +1,13 @@
 # 批量压力测试编排
 
-当前正式执行默认1Gbps、每窗60秒，使用真实raw-IP TUN、Controller、完整官方CN GeoData及共享队列配置。
-环境、指标和独立门禁见[README](../README.md#固定环境与输入)与[验收策略](../README.md#优化与验收策略)。
-[历史逐窗结果](protocol-results.md)保留各次测量的实际版本。
+Linux `stress --campaign` 默认以 1 Gbps 运行 60 秒，使用真实 TUN、Controller、完整官方 CN GeoData 和 [共享队列配置](../README.md#互通与传输压力入口)。综合 MITM＋JS 的轮次另见 [综合压测](mac-full-pressure.md#计划与断点)。
 
 ## 分组与检查点
 
-`stress --campaign --reference-on-failure`始终只有一个活动组。
-每组最多10个同一客户端代理协议的不同组合，组合与组之间均串行；
-按代理协议归组，不按服务端实现、TLS后端或载体归组，同协议超过10个组合继续拆组。
-DIRECT单独归组，每次campaign单轮；H3 smux独立排在所有普通窗口和参考之后。
-每组拥有独立客户端、服务端与原站，仅准备本组所需入站；配置、端口及业务状态按组合隔离。
-
-先完成本组各组合的真实TUN前检，再运行所选正式窗口，异常或未达标时追加同输入Mihomo。
-每个组合仅一个原始前检，独立复检与参考单列；前检和低负载功能窗口不计正式压力数量。
-H3 smux准备失败保留ERROR及未执行窗口，不改签PASS，也不改变普通队列结果。
-每窗新建Core进程、真实TUN及客户端命名空间，覆盖启动至Stop／reap的RSS。
-窗口前后核验对端进程、端口与cgroup OOM；计数增长、重置或不可用时记ERROR并停止后续窗口和参考，保留实际业务指标。
-
-每完成5组保存检查点，尾批不足5组也保存；一组是一个完整容器组生命周期。
-保存实际组合、精确窗口、独立门禁、PASS／FAIL／ERROR、未执行项、参考和剩余选择，先完成本组Stop／join及清理再进入下一组。
-存在未通过项时标记`OPTIMIZATION_REQUIRED`，停止创建下一批并集中定位；测量完成不等于验收通过。
-已确认的对端边界独立保留失败及处置结论，不据此切换服务端或放宽Core自身门禁。
+- 同一客户端代理协议连续归组，每组最多 10 个组合。组内和组间串行，DIRECT 单独归组，H3 SMux 排在普通窗口和参考之后。
+- 先做本组真实 TUN 前检，再执行正式窗口。启用 `--reference-on-failure` 时，对异常或未达标的正式窗口按原输入追加 Mihomo。前检、复检和参考独立记录。
+- 每窗启动独立 Core、TUN 和客户端命名空间。窗口前后核验对端进程、端口和 cgroup OOM。计数增长、重置或不可读时标记 ERROR 并停止后续窗口。
+- 每 5 组或尾组保存检查点，记录已完成、未通过和待测的精确窗口。存在未通过项时标记 `OPTIMIZATION_REQUIRED`，本批完成后集中定位。
 
 ## 精确选择与恢复
 
@@ -33,49 +19,16 @@ uv run --locked container-benchmark stress \
   --transports tcp udp mixed --window-selection /absolute/path/to/windows.json
 ```
 
-普通选择为非空JSON“组合名→流量模式列表”，例如`{"tuic-uot-v2":["udp","mixed"]}`。
-`--tls13-window-selection`使用相同格式，仅选择Vision的TLS1.3应用TCP；两份选择取并集，不自动补未选择窗口。
-省略`--protocols`时按文件推断，显式给出时须与组合并集一致；档位由`--rates`独立指定。
-两类选择均可与`--list`离线核对，无需源码、下载或容器。
+`--window-selection` 接受组合名到流量模式列表的非空 JSON 映射，如 `{"tuic-uot-v2":["udp","mixed"]}`。`--tls13-window-selection` 同格式，限 Vision 的 TLS 1.3 应用 TCP。两者取并集，`--protocols` 可省略，显式给定时须与并集一致。用 `--list` 离线核对选择，速率通过 `--rates` 指定。
 
-标准60秒、完整CN DAT的campaign默认跳过`conclusions/pressure-passes.json`中有效基础／参考通过的精确窗口，
-保留协议、流量、速率、TLS1.3变体、服务端与实际输入身份。全部已通过的选择不创建builder或容器；
-部分通过的组合先前检，再执行剩余窗口。每个新通过窗口立即原子保存。
-自定义时长、MetaDB、额外RULE-SET、非campaign和`--smoke-only`不使用或写入标准跳过账本。
-源码或官方程序更新不自动清空历史证明；复测失败另记，不删除此前通过记录。
+- 标准 60 秒、完整 CN DAT 的 campaign 使用 `conclusions/pressure-passes.json`。已有有效通过的窗口跳过，新通过窗立即保存。自定义时长、MetaDB、额外 RULE-SET、非 campaign 和 `--smoke-only` 路径独立运行。
+- 公共层变动须明确选择受影响的精确窗口，使用原输入与 `--retest-passed` 复测。中断后从检查点的精确剩余集合续跑，保留历史 FAIL／ERROR 与原运行身份。
+- 默认或参考性能达到后结束该项性能优化，完整性和其他独立指标继续判定。相对 10% 阶段只使用 `conclusions/optimization-rounds.json` 中匹配窗口的有效资格。 [验收策略](validation-strategy.md)
 
-公共层变化先登记受影响的精确旧PASS，使用相同输入、选择和`--retest-passed`显式回归，包含清单外确实受影响的保护项。
-旧通过不能抵扣新源码回归。恢复已中断批次只跳过本批已有有效通过的窗口，
-保留FAIL／ERROR和集中处置选择；不能以未筛选的`all`冒充保存的剩余集合。
-性能通过后结束该项性能优化，实际TCP缺口、未知归因或其他门禁继续独立处理。
-相对10%阶段只消费`conclusions/optimization-rounds.json`中匹配的精确资格，不扩大到其他窗口。
+## 服务端与运行隔离
 
-## 服务端与冻结输入
+按 [服务端选择](server-selection.md) 下载、配置并启动对端。Vole 和 Mihomo 对照共用服务端；`peer_selection` 记录实际协议端和辅助层。每会话冻结依赖、规则、镜像与产物摘要。构建器在负载启动前结束。
 
-[统一服务端合同](server-selection.md)在下载、配置与启动前校验顺位；`peer_selection`记录实际协议端、字段缺口、例外与辅助层。
-Vole和Mihomo是固定比较客户端，沿用同一协议服务端；失败、准备ERROR或下载／构建失败都不构成换端理由。
-TUIC native／quic使用Itsusinn，UoT v2及服务端mTLS字段专项使用Mihomo。
-五个已确认listener缺陷的Mieru压力组合使用明确授权的官方mita，主互通保持原合同；两种服务端的通过记录独立。
-分层XHTTP、Caddy、插件和TLS cover的辅助身份不能替代协议服务端身份。
+Mieru UDP 载体窗、TUIC quic-relay 窗及其后一窗使用新一代对端及 TLS cover。开始下一代前确认上一窗客户端正常停止，窗口两端核验同代健康。MASQUE/IP 停止前核验活动流及清理，Mihomo 的 H3/IP 参考会话按其独立释放规则回收。WireGuard 最后停止以恢复转发状态。
 
-官方依赖每天检查一次最新稳定元数据；每会话冻结首次选择的版本、源码、镜像digest、规则与ELF摘要，不在同轮中途换版。
-编译型Go对端在专用builder完成并缓存，builder停止清理后才启动负载；运行guest只复制已验证程序。
-同peer的batch与串行profile工作器共享组内已准备工具池，避免替换已访问的程序路径；
-`auxiliary_tools`表示共享工具池，配置、证书与业务进程仍按profile隔离。
-
-## 进程隔离与清理
-
-各窗口保留实际owner、PID／启动身份、对端健康与输出读取状态，不以进程名进行宽泛回收。
-Mieru UDP载体在前窗客户端正常Stop／cleanup后，由原PeerLab停止并join本组Mihomo／mita及固定TLS cover，再启动新进程；
-真正首窗使用fresh进程，从TCP载体切至首个UDP窗也清除旧进程状态，TCP窗自身不额外重启。
-TUIC quic-relay及其紧随窗口在相同边界重启本组TUIC／Mihomo和TLS cover，连续native窗继续复用。
-这些规则不增加重试、缓冲、业务期限或等待；窗口前后健康必须属于同一代，代际重叠、意外退出与日志失败仍ERROR。
-
-MASQUE/IP退出前核验活动流归零、网络会话／清理计数及无清理错误；Vole保留严格Stop。
-Mihomo H3/IP参考只在有效测量、明确SIGINT、exit0且无自行退出／强杀时，允许独立的精确会话释放；
-原三秒`protocol_idle: ERROR`继续保存，后续SIGUSR1回收另限三秒，不改写业务或原错误。
-组结束统一Stop／join服务端，WireGuard最后停止以保持转发状态恢复顺序。
-
-结论和剩余选择先持久化，再删除所属容器与scratch；保留正式运行账本和已验证共享依赖。
-设置／业务异常保留首因，清理失败保留未回收记录供原owner恢复。
-仅限自有Ubuntu26 NAT合成客户端、对端与原站；容器服务可按测试需要发布宿主端口，宿主VPN、路由、DNS、防火墙及无关资源保持。
+保存结论及剩余窗口后，停止和回收本次拥有的资源。清理失败时保留原异常和未回收记录。 [隔离规则](../AGENTS.md#test-authorization-and-isolation)

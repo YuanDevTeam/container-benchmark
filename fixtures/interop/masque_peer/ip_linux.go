@@ -71,7 +71,7 @@ func (t *ipTunnel) Close() error {
 
 func (p *peer) openTunnel() (*ipTunnel, error) {
 	client, e1 := netip.ParseAddr(p.config.ClientIP)
-	peerIP, e2 := netip.ParseAddr(p.config.PeerIP)
+	peerIP, e2 := netip.ParseAddr(p.config.sourceIP())
 	host, port, e3 := net.SplitHostPort(p.config.Origin)
 	origin, e4 := netip.ParseAddr(host)
 	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || client.Is4() != peerIP.Is4() || client.Is4() != origin.Is4() || port != "24500" ||

@@ -96,7 +96,51 @@ def official_tuic(root):
     return _copy_cached(root, "tuic-server", prepare, release=release["release"])
 
 
-def configure(selected, root, origin_ip, pin, guest, *, allowed_origin_ips=None):
+def _restrict_mac_origins(guest, root, allowed, listener_port, udp_destinations):
+    from ..mac_full_inputs import DEFAULT_PORTS, _private_ipv4
+
+    owner = guest.guest
+    if (
+        owner.role != "protocol-peer"
+        or owner.record.get("network_mode") != "nat"
+        or len(allowed) != 2
+        or not 1 <= udp_destinations <= 64
+    ):
+        raise ValueError("TUIC private origins require one isolated Mac fixture peer")
+    origins = ", ".join(str(_private_ipv4(address)) for address in allowed)
+    tcp = tuple(DEFAULT_PORTS[name] for name in ("plain", "tlsH1", "tlsH2"))
+    tcp_set = ", ".join(map(str, tcp))
+    start = DEFAULT_PORTS["udpBase"]
+    end = start + udp_destinations - 1
+    udp = str(start) if end == start else f"{start}-{end}"
+    rules = root / "peer/tuic-mac-origins.nft"
+    rules.write_text(
+        "table inet vole_tuic_origins {\n"
+        " chain output { type filter hook output priority 0; policy drop;\n"
+        '  oifname "lo" accept\n'
+        f"  ct direction reply udp sport {listener_port} accept\n"
+        f"  ip daddr {{ {origins} }} tcp dport {{ {tcp_set} }} accept\n"
+        f"  ip daddr {{ {origins} }} udp dport {udp} accept\n"
+        " }\n}\n"
+    )
+    guest.execute(
+        ["nft", "-f", "/work/peer/tuic-mac-origins.nft"],
+        root / "peer/tuic-mac-origins.log",
+        timeout=30,
+    )
+    return ",".join([*(f"tcp/{port}" for port in tcp), f"udp/{udp}"])
+
+
+def configure(
+    selected,
+    root,
+    origin_ip,
+    pin,
+    guest,
+    *,
+    allowed_origin_ips=None,
+    mac_udp_destinations=None,
+):
     """Write normal servers and exact owned-origin ACLs, preserving QUIC defaults."""
     from . import mihomo_interop as reference
 
@@ -113,6 +157,8 @@ def configure(selected, root, origin_ip, pin, guest, *, allowed_origin_ips=None)
     )
     if not allowed or re.fullmatch(r"[0-9a-fA-F]{64}", pin) is None:
         raise ValueError("TUIC requires owned origins and a SHA256 certificate pin")
+    if mac_udp_destinations is not None and len(selected) != 1:
+        raise ValueError("TUIC private origins require one owned listener")
     (root / "peer").mkdir(parents=True, exist_ok=True)
     commands = []
     used = set()
@@ -160,6 +206,13 @@ def configure(selected, root, origin_ip, pin, guest, *, allowed_origin_ips=None)
             + [{"outbound": "drop", "addr": "*"}],
             "log_level": "warn",
         }
+        if mac_udp_destinations is not None:
+            ports = _restrict_mac_origins(
+                guest, root, allowed, case["port"], mac_udp_destinations
+            )
+            config["experimental"] = {"drop_private": False, "drop_loopback": True}
+            for rule in config["acl"][:-1]:
+                rule["ports"] = ports
         path = root / "peer" / (case["id"] + "-tuic.json")
         save(path, config)
         path.chmod(0o600)

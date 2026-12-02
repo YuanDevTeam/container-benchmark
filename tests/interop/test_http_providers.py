@@ -37,7 +37,7 @@ class HttpProviderTests(unittest.TestCase):
             head, _, body = first.sent.partition(b"\r\n\r\n")
             self.assertTrue(head.startswith(b"HTTP/1.1 200"))
             self.assertEqual(
-                json.loads(body)["payload"][0]["replacement"],
+                json.loads(body)["targets"][0]["rules"][0]["request"]["url"]["replace"],
                 "https://b.test:25882/remote-old",
             )
             for source, fields, expected in (

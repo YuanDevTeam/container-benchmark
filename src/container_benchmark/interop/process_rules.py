@@ -553,7 +553,8 @@ def http_origin(root):
             self.request.sendall(PAYLOAD)
             self.request.recv(1)
 
-    with http.server.ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Identity) as server:
+    address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
+    with http.server.ThreadingHTTPServer((address, HTTP_PORT), Identity) as server:
         server.daemon_threads = True
         server.serve_forever()
 
@@ -615,6 +616,8 @@ def run(source_path, binary, output, selected=None):
                 peer_config = root / "peer/config.json"
                 config = json.loads(peer_config.read_text())
                 config["hosts"] = {SNIFF_HOST: origin.ipv4}
+                config["listeners"][0]["listen"] = origin.ipv4
+                commands[0]["ready_hosts"] = {str(PEER_PORT): origin.ipv4}
                 save(peer_config, config)
                 save(root / "peer-processes.json", commands)
                 for command, log in (

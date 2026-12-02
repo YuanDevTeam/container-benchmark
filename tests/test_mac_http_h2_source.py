@@ -1,12 +1,10 @@
 """Pure filesystem/JSON regressions without Cargo, fixtures or workloads."""
 
-import json
 import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from container_benchmark.mac_driver import _build_identity
 from container_benchmark.mac_http_h2_source import (
     REGISTRY,
     VERSION,
@@ -22,36 +20,6 @@ class H2SourceTests(unittest.TestCase):
         self.core = Path(self.temporary.name).resolve()
         self.manifest = self.core / "Cargo.toml"
         self.manifest.write_text('[package]\nname="vole"\nversion="0.1.0"\n')
-
-    def test_verified_window_rechecks_registry_source_and_rejects_legacy_build(self):
-        binary = self.core / "synthetic-executable"
-        prepared = {
-            "source": {"path": str(self.core)},
-            "benchmarkSource": {"commit": "synthetic"},
-        }
-        record = prepared | {
-            "binarySHA256": "a" * 64,
-            "binaryPath": str(binary),
-            "h2Source": h2_source(self.core),
-            "diagnosticSymbols": False,
-            "httpDiagnostics": False,
-            "joined": True,
-        }
-        path = self.core / "synthetic-build.json"
-        path.write_text(json.dumps(record))
-        identity = _build_identity(path, prepared, binary, "a" * 64)
-        self.assertTrue(identity["verified"])
-        self.assertFalse(identity["diagnosticOnly"])
-
-        vendor = {"kind": "vendor", "version": VERSION, "source": None}
-        path.write_text(json.dumps(record | {"h2Source": vendor}))
-        with self.assertRaisesRegex(ValueError, "selected h2 source changed"):
-            _build_identity(path, prepared, binary, "a" * 64)
-
-        path.write_text(json.dumps(record))
-        self.manifest.write_text('[patch.crates-io]\nh2={path="vendor/h2"}\n')
-        with self.assertRaisesRegex(ValueError, "locked registry h2"):
-            _build_identity(path, prepared, binary, "a" * 64)
 
     def test_official_selection_preserves_registry_identity(self):
         self.manifest.write_text('[patch.crates-io]\nboring={version="1"}\n')

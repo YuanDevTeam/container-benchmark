@@ -7,6 +7,19 @@ import os
 from pathlib import Path
 
 
+def plugin_payload(*documents, **settings):
+    """Pass complete shareable documents and keep local settings separate."""
+    result = {
+        "httpConfigYamls": [
+            document if isinstance(document, str) else json.dumps(document)
+            for document in documents
+        ]
+    }
+    if settings:
+        result["httpContext"] = settings
+    return result
+
+
 def ca_material(directory: Path):
     return {
         "certificate": (directory / "ca.pem").read_text(),

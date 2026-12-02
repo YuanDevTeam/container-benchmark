@@ -375,10 +375,18 @@ def configure(
                 network_table="vole_masque_" + uuid.uuid4().hex[:12],
                 network=case.get("network", "h3"),
             )
+        if "peer_ip" in data:
+            version = 6 if case.get("ipv6_case") else 4
+            peer_source = getattr(peer, f"source_ipv{version}", data["peer_ip"])
+            if peer_source != data["peer_ip"]:
+                data["peer_source_ip"] = peer_source
         if case.get("node_dns"):
-            data["dns_origin"] = (
-                f"{peer.ipv4 if pressure_targets else origin.ipv4}:{dns_port}"
+            dns_host = (
+                data.get("peer_source_ip", peer.ipv4)
+                if pressure_targets
+                else origin.ipv4
             )
+            data["dns_origin"] = f"{dns_host}:{dns_port}"
         save(config, data)
         config.chmod(0o600)
         command = {
@@ -396,7 +404,7 @@ def configure(
             path,
             {
                 "answer": origin.ipv4,
-                "expected_peer": peer.ipv4,
+                "expected_peer": getattr(peer, "source_ipv4", peer.ipv4),
                 "witness": "/work/peer/masque-dns-witness.json",
             },
         )

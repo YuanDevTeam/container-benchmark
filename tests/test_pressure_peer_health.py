@@ -26,6 +26,75 @@ def memory_snapshot(*, status="PASS", oom=0, oom_kill=0):
     }
 
 
+class ServerVMIdentityTests(unittest.TestCase):
+    binding = {
+        "bootID": "de305d54-75b4-431b-adb2-eb6b9e546014",
+        "kernelRelease": "7.3.0-11-generic",
+        "machine": "aarch64",
+        "osReleaseSHA256": "a" * 64,
+        "host": "benchmark",
+        "networkNamespace": "net:[4026531992]",
+    }
+
+    def test_vm_observation_requires_the_frozen_boot_and_namespace(self):
+        with (
+            patch.object(
+                health.os,
+                "uname",
+                return_value=SimpleNamespace(
+                    release="7.3.0-11-generic", machine="aarch64", nodename="benchmark"
+                ),
+            ),
+            patch.object(health, "bounded_text", return_value=self.binding["bootID"]),
+            patch.object(health, "file_identity", return_value={"sha256": "a" * 64}),
+            patch.object(
+                Path, "readlink", return_value=Path(self.binding["networkNamespace"])
+            ),
+        ):
+            self.assertEqual(health.observe_server_vm(self.binding), self.binding)
+            for change in (
+                {"bootID": "de305d54-75b4-431b-adb2-eb6b9e546013"},
+                {"networkNamespace": "net:[4026531993]"},
+            ):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    health.observe_server_vm(self.binding | change)
+
+    def test_same_executable_does_not_rescue_a_changed_vm_binding(self):
+        process = {
+            "slot": "0",
+            "parentSlot": None,
+            "executableSHA256": "b" * 64,
+            "argvSHA256": "c" * 64,
+            "launchers": [],
+        }
+        expected = {"serverVM": self.binding, "processes": [process]}
+        observation = {
+            "source": health.IDENTITY_SOURCE,
+            "serverVM": self.binding,
+            "owner": {"pid": 10, "start": "100"},
+            "processes": [
+                process
+                | {
+                    "pid": 11,
+                    "start": "101",
+                    "parentPID": 10,
+                    "state": "S",
+                    "executableDevice": 3,
+                    "executableInode": 4,
+                }
+            ],
+        }
+        self.assertTrue(
+            health.verify_peer_identity(expected, observation, observation)["verified"]
+        )
+        changed = observation | {
+            "serverVM": self.binding | {"networkNamespace": "net:[4026531993]"}
+        }
+        self.assertFalse(
+            health.verify_peer_identity(expected, observation, changed)["verified"]
+        )
+
+
 class PeerHealthTests(unittest.TestCase):
     def missing_udp_snapshot(
         self,
@@ -547,6 +616,24 @@ class PeerHealthTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "bounded scan"),
         ):
             health.bound_ports(11, "tcp")
+
+    def test_public_peer_ports_include_realm_but_exclude_local_observers(self):
+        from container_benchmark.port_budget import validate_profile_ports
+        from container_benchmark.pressure_catalog import catalogue
+
+        profile = catalogue()["hysteria2-realm-https-h1"]
+        base = profile.case.get("pressure_aux_base", 36000)
+        listener = profile.case["port"]
+        ports = pressure_peers.PeerLab.public_ports(
+            profile,
+            {"type": "hysteria2", "udp": True},
+            [
+                {"ready_ports": [9091, base + 2], "udp_ports": [listener]},
+                {"ready_ports": [24501], "udp_ports": [base + 3]},
+            ],
+            validate_profile_ports(profile),
+        )
+        self.assertEqual(ports, {"tcp": [base + 2], "udp": [listener, base + 3]})
 
     def test_guest_exit_137_remains_an_exit_status_without_oom_claim(self):
         with tempfile.TemporaryDirectory() as folder:

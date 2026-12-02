@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -36,6 +37,15 @@ VLESS_CASE = "vless-raw-cross-origin"
 CASES = ("http-rewrite", "selective-tls-h2", VLESS_CASE)
 PROXY_STRIPPED, PROXY_EXPLICIT = "/proxy-final-stripped", "/proxy-final-explicit"
 NEW_AUTHORIZATION, NEW_COOKIE = "Bearer synthetic-replacement", "replacement=value"
+ORIGIN_STATE_PATH = "/__benchmark-origin-state/"
+ORIGIN_OBSERVATIONS = (
+    "http-receipts.json",
+    "http-bad-tls.json",
+    "http-content-receipts.json",
+    "http-provider-receipts.json",
+)
+PROVIDER_STATE = "remote-provider-state.json"
+MAX_ORIGIN_STATE = 256 * 1024
 
 
 def proxy_case():
@@ -57,7 +67,7 @@ def origin_request_metadata(
     fixture, source, path, headers, body, *, header_fields=None
 ):
     proxied = path in (PROXY_STRIPPED, PROXY_EXPLICIT)
-    expected_source = fixture["origin"] if proxied else fixture["consumer"]
+    expected_source = fixture["origin"] if proxied else fixture["source"]
     if (
         source != expected_source
         or body not in (b"", BODY)
@@ -293,16 +303,54 @@ def h2_origin(wire, record):
 
 
 def origin(root):
-    from .http_providers import ProviderService
+    from .http_providers import MAX_BODY, ProviderService
 
     fixture = json.loads((root / "http-fixture.json").read_text())
+    address = os.environ.get("BENCHMARK_ORIGIN_IPV4")
     lock, receipts, bad_tls = threading.Lock(), [], {"handshakes": 0}
-    providers = ProviderService(root, fixture["consumer"])
+    providers = ProviderService(root, fixture["source"])
+
+    def state_response(method, name, headers, wire, source):
+        token = fixture["control_token"]
+        if source != fixture["source"] or headers.get("authorization") != token:
+            return 403, b""
+        if method == "GET" and name in ORIGIN_OBSERVATIONS:
+            try:
+                with (root / name).open("rb") as state:
+                    body = state.read(MAX_ORIGIN_STATE + 1)
+            except FileNotFoundError:
+                return 404, b""
+            if len(body) > MAX_ORIGIN_STATE:
+                return 413, b""
+            return 200, body
+        if method != "PUT" or name != PROVIDER_STATE:
+            return 404, b""
+        try:
+            length = int(headers["content-length"])
+            if not 0 < length <= MAX_ORIGIN_STATE:
+                return 413, b""
+            state = json.loads(exact(wire, length))
+            if (
+                set(state) != {"body", "etag", "pause"}
+                or not isinstance(state["body"], str)
+                or len(state["body"].encode()) > MAX_BODY
+                or not isinstance(state["etag"], str)
+                or not re.fullmatch(r'"[A-Za-z0-9-]{1,64}"', state["etag"])
+                or not isinstance(state["pause"], bool)
+            ):
+                return 400, b""
+        except (KeyError, TypeError, ValueError):
+            return 400, b""
+        with providers.lock:
+            temporary = root / "remote-provider-state.tmp"
+            save(temporary, state)
+            temporary.replace(root / PROVIDER_STATE)
+        return 200, b"{}"
 
     def servername(wire, name, _context):
         if name != "bad.test":
             return
-        if wire.getpeername()[0] != fixture["consumer"]:
+        if wire.getpeername()[0] != fixture["source"]:
             raise ValueError("bad-certificate upstream has an unexpected source")
         with lock:
             if bad_tls["handshakes"] >= 4:
@@ -361,7 +409,7 @@ def origin(root):
                             raise ValueError("origin HTTP head exceeded bounds")
                         head.extend(exact(wire, 1))
                     rows = head.decode("ascii").split("\r\n")
-                    _, path, _ = rows[0].split(" ")
+                    method, path, _ = rows[0].split(" ")
                     header_fields = [
                         (name.lower(), value.strip())
                         for row in rows[1:]
@@ -369,6 +417,23 @@ def origin(root):
                         for name, value in [row.split(":", 1)]
                     ]
                     headers = dict(header_fields)
+                    if self.server.port == HTTP and path.startswith(ORIGIN_STATE_PATH):
+                        status, body = state_response(
+                            method,
+                            path.removeprefix(ORIGIN_STATE_PATH),
+                            headers,
+                            wire,
+                            self.client_address[0],
+                        )
+                        wire.sendall(
+                            (
+                                f"HTTP/1.1 {status} Fixture\r\n"
+                                f"Content-Length: {len(body)}\r\n"
+                                "Connection: close\r\n\r\n"
+                            ).encode()
+                            + body
+                        )
+                        return
                     length = int(headers.get("content-length", "0"))
                     if not 0 <= length <= 32768:
                         raise ValueError("origin HTTP body exceeded bounds")
@@ -414,9 +479,10 @@ def origin(root):
         if VLESS_CASE in fixture["cases"]:
             directory = root / "http-proxy-data"
             directory.mkdir()
-            save(
-                directory / "config.json", proxy_server_configuration(fixture["origin"])
-            )
+            config = proxy_server_configuration(fixture["origin"])
+            if address:
+                config["listeners"][0]["listen"] = address
+            save(directory / "config.json", config)
             proxy = stack.enter_context(
                 OwnedProcess(
                     [
@@ -432,10 +498,10 @@ def origin(root):
                     truncate_on_overflow=True,
                 )
             )
-            proxy.wait_tcp(VLESS_PORT, 30)
-        start_origins(root, fixture["consumer"], stack)
+            proxy.wait_tcp(VLESS_PORT, 30, host=address or "127.0.0.1")
+        start_origins(root, fixture["source"], stack)
         for port in (HTTP, HTTPS1, HTTPS2, HTTPS_PASSTHROUGH):
-            server = stack.enter_context(Server(("0.0.0.0", port), Handler))
+            server = stack.enter_context(Server((address or "0.0.0.0", port), Handler))
             server.port = port
             server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             server.tls.load_cert_chain(root / "cert/leaf.pem", root / "cert/leaf.key")
@@ -467,81 +533,87 @@ def configuration(peer, root, *, proxy=False):
     return value
 
 
-def addendum(root, *, mitm, proxy=False):
-    rules = [
-        {
-            "url": f"^http://original\\.test:{HTTP}/replace$",
-            "action": "replace",
-            "replacement-mode": "url",
-            "replacement": f"http://final.test:{HTTP}/final",
-        },
-        {"url": "/reject$", "action": "reject"},
-        {
-            "url": "/redirect$",
-            "action": "redirect307",
-            "replacement-mode": "url",
-            "replacement": "https://final.test/elsewhere",
-        },
-    ]
-    result = {"http-ports": [HTTP], "rewrite": {"enabled": True, "rules": rules}}
-    if proxy:
-        rules[0]["replacement"] = f"http://final.test:{HTTP}{PROXY_STRIPPED}"
-        rules.extend(
-            [
-                {
-                    "url": f"^http://original\\.test:{HTTP}/proxy-explicit$",
-                    "action": "replace",
-                    "replacement-mode": "url",
-                    "replacement": f"http://final.test:{HTTP}{PROXY_EXPLICIT}",
-                },
-                {
-                    "url": "/proxy-explicit$",
-                    "action": "request-header-set",
-                    "header": "Authorization",
-                    "value": NEW_AUTHORIZATION,
-                },
-                {
-                    "url": "/proxy-explicit$",
-                    "action": "request-header-set",
-                    "header": "Cookie",
-                    "value": NEW_COOKIE,
-                },
-            ]
-        )
-    if mitm:
-        rules.insert(
-            0,
+def addendum(*, mitm, proxy=False):
+    plain_origin = f"http://original.test:{HTTP}"
+    final_origin = f"http://final.test:{HTTP}"
+    plain = {
+        "origins": [plain_origin],
+        "rules": [
             {
-                "url": f"^https://a\\.test:{HTTPS2}/replace$",
-                "action": "replace",
-                "replacement-mode": "url",
-                "replacement": f"https://b.test:{HTTPS1}/final",
+                "match": {"path-exact": "/replace"},
+                "request": {
+                    "url": {
+                        "replace": final_origin
+                        + (PROXY_STRIPPED if proxy else "/final")
+                    }
+                },
             },
+            {"match": {"path-exact": "/reject"}, "request": {"url": {"reject": True}}},
+            {
+                "match": {"path-exact": "/redirect"},
+                "request": {
+                    "url": {
+                        "redirect": {
+                            "status": 307,
+                            "to": "https://final.test/elsewhere",
+                        }
+                    }
+                },
+            },
+        ],
+    }
+    if proxy:
+        plain["rules"].append(
+            {
+                "match": {"path-exact": "/proxy-explicit"},
+                "request": {
+                    "url": {"replace": final_origin + PROXY_EXPLICIT},
+                    "headers": [
+                        {"set": {"Authorization": NEW_AUTHORIZATION}},
+                        {"set": {"Cookie": NEW_COOKIE}},
+                    ],
+                },
+            }
         )
-        result["mitm"] = {
-            "enabled": True,
-            "domains": [
-                {"pattern": name}
-                for name in ("a.test", "b.test", "bad.test", "opaque.test")
-            ],
-            "exclude-domains": [{"pattern": "opaque.test"}],
-            "ports": [HTTPS1, HTTPS2],
-        }
-    return result
+    targets = [plain]
+    if mitm:
+        targets.append(
+            {
+                "origins": [
+                    f"https://{name}:{port}"
+                    for name in ("a.test", "b.test", "bad.test", "opaque.test")
+                    for port in (HTTPS1, HTTPS2)
+                ],
+                "rules": [
+                    {
+                        "match": {"url-regex": f"^https://a\\.test:{HTTPS2}/replace$"},
+                        "request": {
+                            "url": {"replace": f"https://b.test:{HTTPS1}/final"}
+                        },
+                    }
+                ],
+            }
+        )
+    return {"name": "HTTP processing fixture", "targets": targets}
 
 
-def origin_state(root, name):
-    deadline = time.monotonic() + 1
-    while True:
-        try:
-            return json.loads((root / name).read_text())
-        except FileNotFoundError:
-            # Independent guest virtiofs mounts may briefly miss the target
-            # during the origin's atomic replace. Never retry business IO or
-            # accept absent, corrupt or incomplete receipt contents.
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.01)
+def origin_state(root, name, *, body=None):
+    fixture = json.loads((root / "http-fixture.json").read_text())
+    connection = http.client.HTTPConnection(fixture["origin"], HTTP, timeout=2)
+    try:
+        connection.request(
+            "GET" if body is None else "PUT",
+            ORIGIN_STATE_PATH + name,
+            body=body,
+            headers={"Authorization": fixture["control_token"]},
+        )
+        response = connection.getresponse()
+        data = response.read(MAX_ORIGIN_STATE + 1)
+        if response.status != 200 or len(data) > MAX_ORIGIN_STATE:
+            raise ValueError("HTTP origin observation status or budget differs")
+        return json.loads(data)
+    finally:
+        connection.close()
 
 
 def receipts(root):
@@ -686,7 +758,7 @@ def transparent_tls(tun, root, fixture, *, name, port, protocol, reason):
             authority=authority,
             path=path,
             protocol=protocol,
-            source=fixture["consumer"],
+            source=fixture["source"],
         ),
     }
 
@@ -764,7 +836,10 @@ def guest(root):
             directory = root / phase
             directory.mkdir()
             (directory / "data").mkdir()
-            save(directory / "http.json", addendum(root, mitm=mitm, proxy=proxy))
+            save(directory / "http.json", addendum(mitm=mitm, proxy=proxy))
+            mitm_args = (
+                ["-http-mitm", "-http-mitm-exclude", "opaque.test"] if mitm else []
+            )
             ca_args = []
             if mitm:
                 secret = private_ca_file(directory / "private-ca.json", root / "cert")
@@ -786,6 +861,7 @@ def guest(root):
                             str(directory / "config.json"),
                             "-http-config",
                             str(directory / "http.json"),
+                            *mitm_args,
                             "-http-ca",
                             str(directory / "intentionally-absent-private-ca.json"),
                             "-t",
@@ -806,6 +882,7 @@ def guest(root):
                             str(directory / "config.json"),
                             "-http-config",
                             str(directory / "http.json"),
+                            *mitm_args,
                             *ca_args,
                         ],
                         directory / "core.log",
@@ -835,7 +912,7 @@ def guest(root):
                                 protocol="http/1.1",
                                 source=fixture["origin"]
                                 if proxy
-                                else fixture["consumer"],
+                                else fixture["source"],
                             )
                         )
                         # Absolute HTTP/1.0 proxy URIs do not require Host.
@@ -872,7 +949,7 @@ def guest(root):
                                 body=b"",
                                 source=fixture["origin"]
                                 if proxy
-                                else fixture["consumer"],
+                                else fixture["source"],
                             )
                         )
                         for path, expected in (("/reject", 403), ("/redirect", 307)):
@@ -892,7 +969,7 @@ def guest(root):
                         if mitm:
                             record["upstream_certificate_failure"] = (
                                 bad_upstream_certificate(
-                                    tun, root, fixture["origin"], fixture["consumer"]
+                                    tun, root, fixture["origin"], fixture["source"]
                                 )
                             )
                             before = len(receipts(root))
@@ -1099,6 +1176,7 @@ def certificates(root, *, directory_name="cert", domains=None):
 
 
 def run(source, binary, output, cases=CASES, *, library=None):
+    from ..server_vm_source import interop_source
     from .http_content import PORTS as CONTENT_PORTS
     from .mihomo_lab import (
         Guest,
@@ -1153,6 +1231,8 @@ def run(source, binary, output, cases=CASES, *, library=None):
                     {
                         "origin": peer.ipv4,
                         "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, peer, report),
+                        "control_token": secrets.token_urlsafe(),
                         "leaf_sha256": leaf,
                         "cases": list(cases),
                     },

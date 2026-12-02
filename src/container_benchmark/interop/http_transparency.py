@@ -16,6 +16,7 @@ from pathlib import Path
 
 from ..http_inputs import private_ca_file
 from ..paths import BENCHMARK_ROOT, FIXTURE_ROOT
+from ..server_vm import watch_server_files
 from . import controller_streams as controller
 from . import http_processing as http
 from . import masque_interop as go_tools
@@ -35,43 +36,36 @@ PORT = 25901
 DOMAINS = ("origin.test", "public.test")
 BODY = b"original-request:" + bytes(range(32, 127)) * 320
 GREASE_BODY = b"grease-original-request"
-CASES = (
+REWRITE_CASES = (
     ("mitm-h1-control", "h1", False, True),
     ("mitm-h2-control", "h2", False, True),
     ("ech-h1", "h1", True, False),
     ("ech-h2", "h2", True, False),
-    ("quic-h3", "h3", False, False),
     ("ech-quic-h3", "h3", True, False),
     ("grease-h1", "h1", False, False),
 )
+INTERCEPT_ONLY_CASES = (("quic-h3", "h3", False, False),)
 
 
-def policy():
-    return {
-        "mitm": {
-            "enabled": True,
-            "ports": [PORT],
-            "domains": [{"pattern": name} for name in DOMAINS],
-        },
-        "rewrite": {
-            "enabled": True,
-            "rules": [
-                {
-                    "url": f"https://origin.test:{PORT}/",
-                    "match": "prefix",
-                    "action": action,
-                    "value": value,
-                    **({"header": header} if header else {}),
-                }
-                for action, header, value in (
-                    ("request-header-set", "X-Transparency", "rewritten"),
-                    ("request-body-set", None, "rewritten-request"),
-                    ("response-header-set", "X-Transparency-Response", "rewritten"),
-                    ("response-body-set", None, "rewritten-response"),
-                )
-            ],
-        },
-    }
+def policy(*, rewrite):
+    target = {"origins": [f"https://{name}:{PORT}" for name in DOMAINS]}
+    if rewrite:
+        target["rules"] = [
+            {
+                "match": {"url-regex": rf"^https://origin\.test:{PORT}/"},
+                "request": {
+                    "headers": [{"set": {"X-Transparency": "rewritten"}}],
+                    "body": [{"set": "rewritten-request"}],
+                },
+                "response": {
+                    "headers": [{"set": {"X-Transparency-Response": "rewritten"}}],
+                    "body": [{"set": "rewritten-response"}],
+                },
+            }
+        ]
+    else:
+        target["intercept-only"] = True
+    return {"name": "HTTP transparency fixture", "targets": [target]}
 
 
 def configuration(root, peer, sniff):
@@ -143,19 +137,26 @@ def shared_json(path, *, ready=lambda _: True):
 def origin(root):
     _isolated()
     result = {"status": "ERROR"}
+    address = os.environ.get("BENCHMARK_ORIGIN_IPV4")
+    server_config = root / "server.json"
+    if address:
+        config = json.loads(server_config.read_text())
+        config["listen"] = f"{address}:{PORT}"
+        server_config = root / "server-local.json"
+        save(server_config, config)
     try:
         with OwnedProcess(
             [
                 str(root / "artifacts/http-transparency"),
                 "server",
-                str(root / "server.json"),
+                str(server_config),
             ],
             root / "transparency-origin.log",
             result,
             limit=SERVER_LOG_LIMIT,
             truncate_on_overflow=True,
         ) as owner:
-            owner.wait_tcp(PORT)
+            owner.wait_tcp(PORT, host=address or "127.0.0.1")
             shared_json(root / "material.json")
             (root / "origin-ready").touch()
             deadline = time.monotonic() + 300
@@ -185,16 +186,27 @@ def guest(root):
     material = json.loads((root / "material.json").read_text())
     result = {"status": "ERROR", "phases": []}
     try:
-        for sniff in (False, True):
+        for sniff, rewrite in (
+            (False, True),
+            (False, False),
+            (True, True),
+            (True, False),
+        ):
             phase = "sniffer-on" if sniff else "sniffer-off"
-            directory = root / phase
+            directory = root / (phase + ("" if rewrite else "-quic-passthrough"))
             (directory / "data").mkdir(parents=True)
-            save(directory / "http.json", policy())
+            save(directory / "http.json", policy(rewrite=rewrite))
+            local_http = ["-http-mitm"]
+            if not rewrite:
+                # Plain QUIC passthrough requires an intercept-only target.
+                # The ECH case exercises bypass with active H3 fallback.
+                local_http.append("-http-intercept-only")
             secret = private_ca_file(directory / "private-ca.json", root / "mitm")
             record = {
-                "id": phase,
+                "id": directory.name,
                 "status": "ERROR",
                 "inbound": "linux-real-tun",
+                "rewrite_targets": rewrite,
                 "cases": [],
             }
             result["phases"].append(record)
@@ -214,6 +226,7 @@ def guest(root):
                             str(directory / "config.json"),
                             "-http-config",
                             str(directory / "http.json"),
+                            *local_http,
                             "-http-ca",
                             str(secret),
                         ],
@@ -231,7 +244,8 @@ def guest(root):
                         if not isinstance(ready.get("connections"), list):
                             raise ValueError("Controller readiness schema differs")
                         record["controller_ready"] = True
-                        for name, protocol, ech, control in CASES:
+                        cases = REWRITE_CASES if rewrite else INTERCEPT_ONLY_CASES
+                        for name, protocol, ech, control in cases:
                             case = phase + "-" + name
                             config = {
                                 "url": f"https://origin.test:{PORT}/{case}",
@@ -285,7 +299,7 @@ def guest(root):
                                     ),
                                 ),
                                 client,
-                                peer=fixture["consumer"],
+                                peer=fixture["source"],
                                 case=case,
                                 protocol=protocol,
                                 ech=ech,
@@ -405,6 +419,8 @@ def build_fixture(session, image, root, boring_out, boring_include):
 
 
 def run(source, binary, output, boring_out, boring_include):
+    from ..server_vm_source import interop_source
+
     report = {
         "status": "ERROR",
         "scope": (
@@ -445,7 +461,11 @@ def run(source, binary, output, boring_out, boring_include):
                     install_tools(instance)
                 save(
                     root / "fixture.json",
-                    {"origin": peer.ipv4, "consumer": consumer.ipv4},
+                    {
+                        "origin": peer.ipv4,
+                        "consumer": consumer.ipv4,
+                        "source": interop_source(consumer, peer, report),
+                    },
                 )
                 save(
                     root / "server.json",
@@ -457,6 +477,16 @@ def run(source, binary, output, boring_out, boring_include):
                         "receipts": "/work/receipts.json",
                         "public_name": "public.test",
                     },
+                )
+                stack.enter_context(
+                    watch_server_files(
+                        peer,
+                        "origin-ready",
+                        "origin-owner.json",
+                        "material.json",
+                        "receipts.json",
+                        push=("origin-stop",),
+                    )
                 )
                 try:
                     peer.execute(
@@ -477,10 +507,8 @@ def run(source, binary, output, boring_out, boring_include):
                         ).exists() or time.monotonic() >= deadline:
                             raise TimeoutError("transparency origin not ready")
                         time.sleep(0.05)
-                    if (
-                        json.loads((root / "material.json").read_text())["leaf_sha256"]
-                        != certificates
-                    ):
+                    material = shared_json(root / "material.json")
+                    if material["leaf_sha256"] != certificates:
                         raise ValueError("origin material leaf identity differs")
                     consumer.execute(
                         [

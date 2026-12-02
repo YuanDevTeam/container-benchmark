@@ -215,7 +215,7 @@ def configure_peer(selected, root, origin, peer):
                     "ready_ports": [case["port"]],
                     "ready_host": PLUGIN_ADDRESS,
                     "ss_plugin_namespace": True,
-                    "ss_plugin_frontend_ip": peer.ipv4,
+                    "ss_plugin_frontend_ip": getattr(peer, "source_ipv4", peer.ipv4),
                 }
             )
             case["official_peer_version"] = versions[plugin]

@@ -56,20 +56,13 @@ class PressureProfileTests(unittest.TestCase):
             guest.execute.assert_called_once()
 
     def test_official_peers_follow_protocol_ownership(self):
-        from container_benchmark.interop.extended_interop import VLESS_V2RAY_VARIANTS
-
         profiles = catalogue()
         for profile in profiles.values():
             if profile.backend == "v2ray":
-                if profile.case["protocol"] == "vless":
-                    self.assertIn(profile.case["variant"], VLESS_V2RAY_VARIANTS)
-                    self.assertEqual(profile.udp_destinations, 1)
-                    self.assertEqual(profile.cores, ("vole", "mihomo"))
-                    self.assertEqual(profile.modes, ("tcp", "udp", "mixed"))
-                    self.assertIn("XUDP in both clients", profile.note)
-                    self.assertNotIn("N/A", profile.note)
-                else:
-                    self.assertEqual(profile.case["protocol"], "vmess")
+                self.assertEqual(profile.case["protocol"], "vmess")
+                self.assertEqual(profile.udp_destinations, 1)
+                self.assertEqual(profile.cores, ("vole", "mihomo"))
+                self.assertEqual(profile.modes, ("tcp", "udp", "mixed"))
             if profile.backend == "xray":
                 self.assertIn(profile.case["protocol"], ("vless", "trojan"))
         vless = profiles["vless-xray-http-cover"]
@@ -77,9 +70,9 @@ class PressureProfileTests(unittest.TestCase):
         self.assertEqual(vless.udp_destinations, 64)
         self.assertEqual(vless.cores, ("vole", "mihomo"))
         for variant in ("h2-plain", "h2-tls", "ws-ed-header", "ws-ed-path"):
-            name = "vless-v2ray-" + variant
-            self.assertIn(name, profiles)
-            self.assertNotIn(name, exclusions())
+            self.assertNotIn("vless-v2ray-" + variant, profiles)
+            self.assertEqual(profiles["vmess-v2ray-" + variant].backend, "v2ray")
+        self.assertEqual(profiles["vmess-v2ray-http-cover"].backend, "v2ray")
         self.assertEqual(profiles["ss-rust-eih-aes128"].backend, "shadowsocks-rust")
         self.assertNotIn("trojan-xray-ws-domain-udp", profiles)
         self.assertEqual(profiles["trojan-ws-tls"].backend, "custom")

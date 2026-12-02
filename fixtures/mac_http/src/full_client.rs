@@ -8,21 +8,21 @@ mod http;
 #[path = "full_client/report.rs"]
 mod report;
 
-use self::http::{Connection, FlowConnection};
+use self::http::{Connection, FlowConnection, SlowRead};
 use crate::{
     Dialer,
-    critical_timer::{Backend, TimerScheduling},
-    full_control::Control,
+    critical_timer::Backend,
+    full_control::{ClockBoundaryEndpoints, Control, ControlDialer},
     full_pacer::{Admission, FlowSpec, Pacer, Slot},
     full_udp,
     generator_policy_observation::ThreadPolicy,
-    socketpair::UdpIo,
+    udp_io::UdpIo,
 };
 use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     net::Ipv4Addr,
     sync::{Arc, atomic::Ordering},
@@ -37,10 +37,54 @@ use tokio_util::sync::CancellationToken;
 
 const BODY_BYTES: usize = 65536;
 pub(crate) const RAW_REFERENCE_POLICY: &str = "mihomo-raw-delivery-v1";
-const WORKLOAD_VERSION: &str = "mac-compound-http-https-udp-1000-mitm-js-native-v2";
+pub(crate) const WORKLOAD_VERSION: &str = "mac-compound-http-https-udp-1000-mitm-js-ne-v1";
+pub(crate) const WEAK_WORKLOAD_VERSION: &str = "apple-ne-weak-mitm-js-v1";
+const WEAK_ACTIVE_SECONDS: u64 = 110;
+const MAC_TUN_PATH: &str = "macos-ne-utun";
+const LINUX_TUN_PATH: &str = "linux-real-tun";
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_vole_manifest(value: &Value) -> bool {
+    cfg!(feature = "linux-vole")
+        && value["executionDriver"] == "linux-vole"
+        && matches!(value["mode"].as_str(), Some("js" | "mixed"))
+        && value["path"] == LINUX_TUN_PATH
+        && value["fixtureClientIPv4"] == "198.18.0.2"
+        && value["generatorThreadPolicy"] == "inherit"
+        && value["generatorTimerBackend"] == "ordinary"
+        && value["generatorTimerScheduling"] == "qos"
+        && [
+            "referenceClient",
+            "referenceForProcessingMode",
+            "referenceMeasurementPolicy",
+        ]
+        .iter()
+        .all(|key| value.get(*key).is_none())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_vole_manifest(_: &Value) -> bool {
+    false
+}
 
 fn error(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
+}
+
+pub(super) fn fixture_client_ipv4(manifest: &Value) -> io::Result<Ipv4Addr> {
+    let address: Ipv4Addr = text(manifest, "fixtureClientIPv4")?
+        .parse()
+        .map_err(|_| error("fixture client IPv4 invalid"))?;
+    let [first, second, _, _] = address.octets();
+    let allowed = match manifest["path"].as_str() {
+        Some(MAC_TUN_PATH) => first == 198 && matches!(second, 18 | 19),
+        Some(LINUX_TUN_PATH) => address == Ipv4Addr::new(198, 18, 0, 2),
+        _ => false,
+    };
+    if !allowed {
+        return Err(error("fixture client IPv4 is outside the owned TUN range"));
+    }
+    Ok(address)
 }
 fn text(value: &Value, key: &str) -> io::Result<String> {
     value[key]
@@ -117,8 +161,9 @@ struct Config {
     preflight: bool,
     reference: bool,
     raw_reference: bool,
+    native_hop_ack_witness: bool,
+    weak: bool,
     backend: Backend,
-    scheduling: TimerScheduling,
     policy: ThreadPolicy,
     client_ipv4: Ipv4Addr,
 }
@@ -128,6 +173,7 @@ impl Config {
         let mode = text(value, "mode")?;
         let reference = mode == "off"
             && cfg!(feature = "linux-reference")
+            && value.get("executionDriver").is_none()
             && value["referenceClient"] == "mihomo"
             && matches!(
                 value["referenceForProcessingMode"].as_str(),
@@ -138,7 +184,7 @@ impl Config {
             Some(Value::String(policy))
                 if policy == RAW_REFERENCE_POLICY
                     && reference
-                    && value["path"] == "linux-real-tun" =>
+                    && value["path"] == LINUX_TUN_PATH =>
             {
                 true
             }
@@ -151,33 +197,67 @@ impl Config {
         let window = text(value, "windowID")?;
         let token = text(value, "token")?;
         let preflight = value["preflightOnly"].as_bool().unwrap_or(false);
-        let client_ipv4 = value["fixtureClientIPv4"]
-            .as_str()
-            .unwrap_or("127.0.0.1")
-            .parse::<Ipv4Addr>()
-            .map_err(|_| error("fixture client IPv4 invalid"))?;
-        if (reference && client_ipv4 != Ipv4Addr::new(198, 18, 0, 2))
-            || (!reference && client_ipv4 != Ipv4Addr::LOCALHOST)
+        let weak = value["workloadVersion"] == WEAK_WORKLOAD_VERSION;
+        if weak {
+            if !cfg!(target_os = "macos")
+                || value["path"] != MAC_TUN_PATH
+                || value.get("executionDriver").is_some()
+                || value.get("referenceClient").is_some()
+                || value.get("referenceForProcessingMode").is_some()
+                || value["compound"]["dnsQPS"] != 100
+                || value["flows"] != 64
+                || value["weakNetwork"]
+                    != json!({"cleanSeconds":20,"weakSeconds":60,"recoverySeconds":30,
+                        "holdMilliseconds":2000,"readBytesPerSecond":32768,"repeatSeconds":10})
+            {
+                return Err(error("weak network requires the frozen macOS NE scenario"));
+            }
+        } else if value["workloadVersion"] != WORKLOAD_VERSION || value.get("weakNetwork").is_some()
         {
-            return Err(error(
-                "fixture client IPv4 must be the actual declared platform address",
-            ));
+            return Err(error("unknown compound workload version or variant"));
         }
+        let native_hop_ack_witness = match value.get("nativeHopAckWitness") {
+            None => false,
+            Some(Value::Bool(true))
+                if cfg!(target_os = "macos")
+                    && !preflight
+                    && !reference
+                    && matches!(
+                        value["profileID"].as_str(),
+                        Some("hysteria2-native-hop" | "hysteria2-native-hop-salamander")
+                    ) =>
+            {
+                true
+            }
+            _ => {
+                return Err(error(
+                    "native-hop ACK witness requires a formal macOS HY2 hop window",
+                ));
+            }
+        };
+        let client_ipv4 = fixture_client_ipv4(value)?;
+        let path_valid = if reference || linux_vole_manifest(value) {
+            value["path"] == LINUX_TUN_PATH
+        } else {
+            value.get("executionDriver").is_none() && value["path"] == MAC_TUN_PATH
+        };
         if (!matches!(mode.as_str(), "js" | "mixed") && !reference)
+            || value["generatorTimerScheduling"] != "qos"
+            || !path_valid
             || !hex_id(&token, 64)
             || window.is_empty()
             || window.len() > 96
             || !window
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-            || number(value, "offeredMbps")? != 1000
+            || number(value, "offeredMbps")? != if weak { 100 } else { 1000 }
             || number(value, "bodyBytes")? != BODY_BYTES as u64
-            || number(value, "seconds")? != 60
+            || number(value, "seconds")? != if weak { WEAK_ACTIVE_SECONDS } else { 60 }
             || number(value, "drainSeconds")? != 10
             || (preflight && value["diagnostic"] != true)
         {
             return Err(error(
-                "full workload requires exact 1Gbps/64KiB/60+10 and js/mixed; preflight must be diagnostic",
+                "compound workload identity or exact frozen dimensions are invalid",
             ));
         }
         let mut targets = Vec::new();
@@ -247,7 +327,11 @@ impl Config {
                 .map(|row| row.branch.as_str())
                 .collect::<BTreeSet<_>>()
                 != BTreeSet::from(["hit", "miss"])
-            || origins.iter().any(|row| !row.ipv4.is_private())
+            || origins.iter().any(|row| {
+                !row.ipv4.is_private()
+                    || row.control_address.ip() != std::net::IpAddr::V4(row.ipv4)
+                    || row.control_address.port() < 1024
+            })
         {
             return Err(error(
                 "UDP CN branches require two distinct owned numeric origins",
@@ -307,6 +391,9 @@ impl Config {
             });
         }
         let udp = flows.iter().any(|row| row.family == "udp");
+        if native_hop_ack_witness && !udp {
+            return Err(error("native-hop ACK witness requires business UDP"));
+        }
         for (family, count) in if udp {
             vec![
                 ("http-plain", 16),
@@ -371,11 +458,38 @@ impl Config {
             preflight,
             reference,
             raw_reference,
+            native_hop_ack_witness,
+            weak,
             client_ipv4,
             backend: Backend::from_manifest(value)?,
-            scheduling: TimerScheduling::from_manifest(value)?,
             policy: ThreadPolicy::from_manifest(value)?,
         })
+    }
+
+    fn active_seconds(&self) -> u64 {
+        if self.weak { WEAK_ACTIVE_SECONDS } else { 60 }
+    }
+
+    fn workload_version(&self) -> &'static str {
+        if self.weak {
+            WEAK_WORKLOAD_VERSION
+        } else {
+            WORKLOAD_VERSION
+        }
+    }
+
+    fn slow_read_selected(&self, flow: &Flow) -> bool {
+        self.weak
+            && flow.direction == "down"
+            && self
+                .flows
+                .iter()
+                .find(|row| {
+                    row.family == flow.family
+                        && row.branch == flow.branch
+                        && row.direction == "down"
+                })
+                .is_some_and(|row| row.flow == flow.flow)
     }
     fn udp_flows(&self) -> Vec<full_udp::Flow> {
         self.flows
@@ -397,6 +511,76 @@ impl Config {
             })
             .collect()
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct MacSocketPlan {
+    pub(crate) client: Ipv4Addr,
+    pub(crate) origins: BTreeSet<Ipv4Addr>,
+    pub(crate) controls: BTreeSet<std::net::SocketAddr>,
+    pub(crate) tcp: Vec<Option<std::net::SocketAddr>>,
+    pub(crate) weak_h1_flows: BTreeSet<usize>,
+    pub(crate) udp: crate::udp_io::BoundDestinations,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_socket_plan(manifest: &Value) -> io::Result<MacSocketPlan> {
+    use std::net::SocketAddr;
+
+    let config = Config::parse(manifest)?;
+    if config.reference
+        || manifest["schemaVersion"] != 1
+        || manifest["serverBackend"] != "native-linux-vm"
+        || manifest["fixtureClientIPv4"] != "198.18.0.2"
+        || manifest["generatorThreadPolicy"] != "inherit"
+        || manifest["generatorTimerBackend"] != "ordinary"
+        || !manifest["preflightOnly"].is_boolean()
+        || manifest["diagnostic"] != manifest["preflightOnly"]
+    {
+        return Err(error(
+            "native Mac workload requires the exact isolated fixture manifest",
+        ));
+    }
+    Ok(MacSocketPlan {
+        client: config.client_ipv4,
+        origins: config.origins.iter().map(|origin| origin.ipv4).collect(),
+        controls: config
+            .origins
+            .iter()
+            .map(|origin| origin.control_address)
+            .collect(),
+        tcp: config
+            .flows
+            .iter()
+            .map(|flow| {
+                flow.target.map(|index| {
+                    let target = &config.targets[index];
+                    SocketAddr::from((target.ipv4, target.port))
+                })
+            })
+            .collect(),
+        weak_h1_flows: config
+            .flows
+            .iter()
+            .filter(|flow| {
+                config.slow_read_selected(flow)
+                    && matches!(flow.family.as_str(), "http-plain" | "https-h1")
+            })
+            .map(|flow| flow.flow)
+            .collect(),
+        udp: config
+            .udp_flows()
+            .into_iter()
+            .map(|flow| {
+                (
+                    SocketAddr::from((flow.client_ipv4, 54000 + flow.flow as u16)),
+                    (0..flow.destinations)
+                        .map(|offset| SocketAddr::from((flow.origin, flow.base_port + offset)))
+                        .collect(),
+                )
+            })
+            .collect(),
+    })
 }
 
 async fn http_flow(
@@ -452,6 +636,10 @@ async fn http_flow(
     let mut raw_active_sent = 0_u64;
     let mut raw_outside_sent = 0_u64;
     let mut raw_outside_received = 0_u64;
+    let slow_selected = config.slow_read_selected(&flow);
+    let mut slow_batches = Vec::new();
+    let mut slow_samples = Vec::new();
+    let mut phase_completed = [0_u64; 4];
     while let Some(slot) = tokio::select! {_=stop.cancelled()=>None,slot=slots.recv()=>slot} {
         let now = Instant::now();
         if now < start + Duration::from_nanos(slot.scheduled_ns) || now >= active_end {
@@ -460,8 +648,25 @@ async fn http_flow(
             continue;
         }
         attempted += 1;
+        let elapsed = now.saturating_duration_since(start).as_secs();
+        let slow = if slow_selected && (20..80).contains(&elapsed) {
+            let batch = (elapsed - 20) / 10;
+            if slow_batches.last() == Some(&batch) {
+                None
+            } else {
+                slow_batches.push(batch);
+                Some(SlowRead::new(
+                    start,
+                    start + Duration::from_secs(80),
+                    now,
+                    batch,
+                ))
+            }
+        } else {
+            None
+        };
         let observation = connection
-            .exchange(
+            .exchange_with_read_pace(
                 &config,
                 &flow,
                 target,
@@ -470,8 +675,12 @@ async fn http_flow(
                 Some(active_end),
                 drain_end,
                 &stop,
+                slow,
             )
             .await;
+        if let Some(slow) = observation.slow.as_ref() {
+            slow_samples.push(slow.receipt());
+        }
         submitted += observation.sent;
         if !config.raw_reference {
             receipts.update(slot.sequence.to_be_bytes());
@@ -560,6 +769,18 @@ async fn http_flow(
         if entity_admitted && observation.complete && observation.final_valid {
             completed += 1;
             complete[slot.sequence as usize / 8] |= 1 << (slot.sequence % 8);
+            if config.weak {
+                let elapsed = Instant::now().saturating_duration_since(start).as_secs();
+                phase_completed[if elapsed < 20 {
+                    0
+                } else if elapsed < 80 {
+                    1
+                } else if elapsed < 110 {
+                    2
+                } else {
+                    3
+                }] += 1;
+            }
         }
         if let Some(receipt) = observation.receipt.clone() {
             last_receipt = Some(receipt);
@@ -580,6 +801,10 @@ async fn http_flow(
                     "startedOffsetNS":now.saturating_duration_since(start).as_nanos().min(u128::from(u64::MAX)) as u64,
                     "finishedOffsetNS":finished.saturating_duration_since(start).as_nanos().min(u128::from(u64::MAX)) as u64,
                     "durationNS":finished.saturating_duration_since(now).as_nanos().min(u128::from(u64::MAX)) as u64}));
+                if config.weak {
+                    admission.ready.store(true, Ordering::Release);
+                    continue;
+                }
                 admission.terminal.store(true, Ordering::Release);
                 admission.ready.store(true, Ordering::Release);
                 break;
@@ -611,6 +836,14 @@ async fn http_flow(
         "seenSHA256":hash(&seen),"completeSHA256":hash(&complete),
         "receiptSHA256":digest_text(receipts.finalize()),"lastOriginReceipt":last_receipt,
         "errors":errors,"tls":tls,"driver":driver});
+    if config.weak {
+        value["verifiedCompletionPhases"] = json!({"clean":phase_completed[0],"weak":phase_completed[1],
+            "recovery":phase_completed[2],"drain":phase_completed[3]});
+        if slow_selected {
+            value["slowRead"] = json!({"attemptedBatchIndices":slow_batches,"samples":slow_samples,
+                "h2InitialStreamReceiveCreditBytes":if flow.family == "https-h2" { Some(16 * 1024) } else { None }});
+        }
+    }
     if config.raw_reference {
         value["referenceMeasurementPolicy"] = json!(RAW_REFERENCE_POLICY);
         value["contentChecked"] = json!(false);
@@ -621,6 +854,92 @@ async fn http_flow(
     value
 }
 
+struct ClockBoundaryOwner {
+    stop: CancellationToken,
+    thread: Option<std::thread::JoinHandle<io::Result<BTreeMap<String, Value>>>>,
+}
+
+impl ClockBoundaryOwner {
+    fn start(
+        controls: &[Control],
+        registrations: &[Value],
+        edges: [Instant; 3],
+        endpoints: Option<ClockBoundaryEndpoints>,
+        parent_stop: &CancellationToken,
+    ) -> io::Result<Self> {
+        let jobs = controls
+            .iter()
+            .zip(registrations)
+            .map(|(control, registration)| {
+                let origin = &registration["start"];
+                let times = ["start_mono_ns", "active_end_mono_ns", "seal_mono_ns"]
+                    .map(|key| origin[key].as_u64());
+                (control.clone(), times)
+            })
+            .collect::<Vec<_>>();
+        let stop = parent_stop.child_token();
+        let worker_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("mac-origin-clock".into())
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async move {
+                        let mut observations = JoinSet::new();
+                        for (control, times) in jobs {
+                            let stop = worker_stop.clone();
+                            observations.spawn(async move {
+                                let mut proof = serde_json::Map::new();
+                                for ((name, scheduled), origin) in ["start", "activeEnd", "drainEnd"]
+                                    .into_iter()
+                                    .zip(edges)
+                                    .zip(times)
+                                {
+                                    if let Some(origin_ns) = origin {
+                                        let sample = tokio::select! {
+                                            _ = stop.cancelled() => break,
+                                            value = control.sample_boundary(scheduled, origin_ns, endpoints) => value,
+                                        };
+                                        proof.insert(name.to_owned(), sample);
+                                    }
+                                }
+                                (control.branch, Value::Object(proof))
+                            });
+                        }
+                        let mut proof = BTreeMap::new();
+                        while let Some(observation) = observations.join_next().await {
+                            let (branch, edges) = observation
+                                .map_err(|_| error("clock boundary sampling task failed"))?;
+                            proof.insert(branch, edges);
+                        }
+                        Ok(proof)
+                    })
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn finish(mut self) -> io::Result<BTreeMap<String, Value>> {
+        self.thread
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| error("clock boundary owner panicked"))?
+    }
+}
+
+impl Drop for ClockBoundaryOwner {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Execute only the caller's frozen owned packet fixture. This function does
 /// not create a TUN, alter host networking, or substitute any alternate path.
 pub async fn run(
@@ -629,8 +948,17 @@ pub async fn run(
     stop: CancellationToken,
     mut dns: Option<UdpIo>,
     mut business: Option<UdpIo>,
+    control_dialer: Option<ControlDialer>,
+    #[cfg(target_os = "macos")] clock_boundaries: Option<ClockBoundaryEndpoints>,
 ) -> io::Result<Value> {
+    #[cfg(not(target_os = "macos"))]
+    let clock_boundaries: Option<ClockBoundaryEndpoints> = None;
     let config = Arc::new(Config::parse(manifest)?);
+    if !config.reference && control_dialer.is_none() {
+        return Err(error(
+            "Vole origin control requires an explicit out-of-tunnel socket dialer",
+        ));
+    }
     let owned_stop = stop.child_token();
     let epoch = Instant::now();
     let mut connections = Vec::<(Flow, FlowConnection)>::new();
@@ -648,6 +976,7 @@ pub async fn run(
             config.raw_reference,
         )
         .await?;
+        preparation["businessDNS"]["path"] = manifest["path"].clone();
         let prepared = if config.raw_reference {
             crate::compound_dns::observe_preparation(manifest, dns_io, &owned_stop, false).await?
         } else {
@@ -691,6 +1020,7 @@ pub async fn run(
                 origin.control_address,
                 origin.control_token.clone(),
                 epoch,
+                control_dialer.clone(),
             )?;
             control.sample_clock().await?;
             controls.push(control);
@@ -705,15 +1035,18 @@ pub async fn run(
             closed.push(connection.close().await);
         }
         return Ok(
-            json!({"schemaVersion":1,"workloadVersion":WORKLOAD_VERSION,"status":"PREPARATION_ERROR",
+            json!({"schemaVersion":1,"workloadVersion":config.workload_version(),"status":"PREPARATION_ERROR",
             "formalWindow":false,"error":failure.to_string(),"preparation":preparation,"drivers":closed,
             "evidence":{},"originCleanupRequired":true}),
         );
     }
     let start = Instant::now() + Duration::from_secs(8);
-    let active_end = start + Duration::from_secs(60);
+    let active_end = start + Duration::from_secs(config.active_seconds());
     let drain_end = active_end + Duration::from_secs(10);
     let udp_flows = config.udp_flows();
+    let native_hop_ack_witness = config
+        .native_hop_ack_witness
+        .then(|| Arc::new(full_udp::NativeHopWitness::new(&udp_flows)));
     let wire = full_udp::Wire::new(&config.window, &config.token)?
         .with_raw_measurement(config.raw_reference);
     #[cfg(target_os = "linux")]
@@ -745,6 +1078,7 @@ pub async fn run(
                 expected_source_ipv4,
                 config.preflight,
                 config.raw_reference.then_some(RAW_REFERENCE_POLICY),
+                config.active_seconds(),
             )
             .await
         {
@@ -836,13 +1170,23 @@ pub async fn run(
             closed.push(connection.close().await);
         }
         return Ok(
-            json!({"schemaVersion":1,"workloadVersion":WORKLOAD_VERSION,"status":"PREPARATION_ERROR",
+            json!({"schemaVersion":1,"workloadVersion":config.workload_version(),"status":"PREPARATION_ERROR",
             "formalWindow":false,"errors":preparation_errors,"preparation":preparation,"originStart":origin_start,
             "activeStartUnixNS":measurement_barrier["activeStartUnixNS"],
             "activeStartUncertaintyNS":measurement_barrier["uncertaintyNS"],
             "drivers":closed,"evidence":{},"originCleanupRequired":true}),
         );
     }
+    let attest_boundaries = !config.preflight && !config.reference;
+    let boundary_owner = attest_boundaries.then(|| {
+        ClockBoundaryOwner::start(
+            &controls,
+            &origin_start,
+            [start, active_end, drain_end],
+            clock_boundaries,
+            &owned_stop,
+        )
+    });
     let mut pacer = None;
     let mut diagnostic_senders = Vec::new();
     let mut udp_final_slots = Vec::new();
@@ -874,8 +1218,8 @@ pub async fn run(
             config.udp,
             start.into_std(),
             config.backend,
-            config.scheduling,
             config.policy,
+            config.weak,
         ) {
             Ok(parts) => {
                 udp_final_slots = parts.udp_final_slots;
@@ -915,6 +1259,7 @@ pub async fn run(
             active_end,
             observed_end,
             owned_stop.clone(),
+            native_hop_ack_witness.clone(),
         ));
         let sender_stop = owned_stop.child_token();
         let mut sender_jobs = Vec::with_capacity(8);
@@ -934,6 +1279,7 @@ pub async fn run(
                     active_end,
                     sender_stop.clone(),
                     planned_final,
+                    native_hop_ack_witness.clone(),
                 ));
             }
         }
@@ -1076,10 +1422,17 @@ pub async fn run(
     if !config.preflight {
         tokio::select! {_=owned_stop.cancelled()=>{},_=sleep_until(drain_end+Duration::from_millis(20))=>{}}
     }
+    let (mut boundary_observations, boundary_error) = match boundary_owner {
+        Some(owner) => match owner.and_then(ClockBoundaryOwner::finish) {
+            Ok(proof) => (proof, None),
+            Err(failure) => (BTreeMap::new(), Some(failure.to_string())),
+        },
+        None => (BTreeMap::new(), None),
+    };
     let mut origin_receipts = Vec::new();
     for control in &mut controls {
         let clock_error = control
-            .sample_clock_after_window()
+            .sample_clock_after_window(attest_boundaries, clock_boundaries)
             .await
             .err()
             .map(|failure| failure.to_string());
@@ -1087,10 +1440,21 @@ pub async fn run(
         let method = if config.preflight { "GET" } else { "POST" };
         // Sealing uses the origin's original monotonic deadline. Keep its
         // actual counters even when the independent post-window clock check fails.
-        match control.window_request(method,&config.window,operation).await{
-            Ok(receipt)=>origin_receipts.push(json!({"cnBranch":control.branch,"receipt":receipt,"clock":control.clock.receipt(),"clockError":clock_error,"sealError":null})),
-            Err(failure)=>origin_receipts.push(json!({"cnBranch":control.branch,"sealError":failure.to_string(),"error":failure.to_string(),"clockError":clock_error,"clock":control.clock.receipt()})),
+        let mut result = json!({"cnBranch":control.branch,"clock":control.clock.receipt(),"clockError":clock_error,"sealError":null});
+        match control
+            .window_request(method, &config.window, operation)
+            .await
+        {
+            Ok(receipt) => result["receipt"] = receipt,
+            Err(failure) => {
+                result["sealError"] = json!(failure.to_string());
+                result["error"] = result["sealError"].clone();
+            }
         }
+        if let Some(observations) = boundary_observations.remove(&control.branch) {
+            result["clockBoundaries"] = observations;
+        }
+        origin_receipts.push(result);
     }
     let mut evidence = report::evidence(
         &config,
@@ -1105,6 +1469,11 @@ pub async fn run(
         evidence["input"]["ownerReceiptsValid"] == true && udp_sender_runtime["healthy"] == true
     );
     evidence["input"]["udpSenderRuntimeOwner"] = udp_sender_runtime.clone();
+    if attest_boundaries {
+        // The collector binds the monotonic edge samples to the sealed receipts.
+        evidence["input"]["clockMappingValid"] = Value::Null;
+        evidence["originAccounting"]["clockMappingValid"] = Value::Null;
+    }
     let joined = http_rows.iter().all(|row| row["driver"]["joined"] == true)
         && udp_send_rows.iter().all(|row| row["joined"] == true)
         && udp_sender_runtime["healthy"] == true
@@ -1169,7 +1538,7 @@ pub async fn run(
     } else {
         strict_preflight_pass
     };
-    let mut result = json!({"schemaVersion":1,"workloadVersion":WORKLOAD_VERSION,"windowID":config.window,
+    let mut result = json!({"schemaVersion":1,"workloadVersion":config.workload_version(),"windowID":config.window,
         "processingMode":config.mode,"referenceClient":if config.reference{json!("mihomo")}else{Value::Null},
         "referenceForProcessingMode":if config.reference{manifest["referenceForProcessingMode"].clone()}else{Value::Null},
         "formalWindow":!config.preflight,
@@ -1182,10 +1551,36 @@ pub async fn run(
         "owners":{"joined":joined,"stopObserved":owned_stop.is_cancelled(),"originProcessCleanupOwner":"root"},
         "evidence":evidence,"acceptanceScope":if config.reference{
             "Linux real-TUN raw protocol reference; explicit platform/stack/scheduler differences"
-        }else{"Mac socketpair simulation; finite preflight never formal acceptance"}});
+        }else if manifest["path"] == LINUX_TUN_PATH {
+            "Linux real-TUN Vole strict rewrite workload; finite preflight is diagnostic"
+        }else{"macOS NE real-TUN workload; finite preflight is diagnostic"}});
+    if config.weak {
+        result["weakNetwork"] = manifest["weakNetwork"].clone();
+    }
+    if attest_boundaries {
+        let control = &controls[0];
+        result["clockWindow"] = json!({"activeStartNS":control.local_ns(start),
+            "activeEndNS":control.local_ns(active_end),"drainEndNS":control.local_ns(drain_end)});
+        if let Some(failure) = boundary_error {
+            result["clockBoundaryError"] = json!(failure);
+        }
+    }
     if config.raw_reference {
         result["referenceMeasurementPolicy"] = json!(RAW_REFERENCE_POLICY);
         result["contentChecked"] = json!(false);
+    }
+    if let Some(witness) = native_hop_ack_witness {
+        let mut receipt = witness.receipt(
+            udp_sender_runtime["healthy"] == true
+                && udp_received["joined"] == true
+                && udp_received["interrupted"] == false
+                && udp_received["fixedDrainObserved"] == true,
+        );
+        for key in ["runID", "windowID", "acceptanceWindowID", "profileID"] {
+            receipt[key] = manifest[key].clone();
+        }
+        receipt["processingMode"] = manifest["mode"].clone();
+        result["nativeHopAckWitness"] = receipt;
     }
     Ok(result)
 }
@@ -1193,6 +1588,31 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_boundary_owner_cancels_and_joins_before_future_edge() {
+        let started = Instant::now();
+        let future = started + Duration::from_secs(10);
+        let control = Control::new(
+            "hit".into(),
+            "192.168.0.2:28200".parse().unwrap(),
+            "a".repeat(64),
+            started,
+            None,
+        )
+        .unwrap();
+        let owner = ClockBoundaryOwner::start(
+            &[control],
+            &[json!({"start":{"start_mono_ns":1}})],
+            [future; 3],
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        drop(owner);
+        assert!(Instant::now() + Duration::from_secs(2) < future);
+    }
+
     #[test]
     fn raw_reference_policy_requires_explicit_linux_mihomo_declaration() {
         let mut value = manifest(true);
@@ -1211,6 +1631,28 @@ mod tests {
         value["referenceMeasurementPolicy"] = Value::Null;
         assert!(Config::parse(&value).is_err());
         value["referenceMeasurementPolicy"] = json!("unknown");
+        assert!(Config::parse(&value).is_err());
+    }
+
+    #[test]
+    fn linux_vole_uses_the_strict_workload_and_rejects_raw_reference_fields() {
+        let mut value = manifest(true);
+        value["path"] = json!(LINUX_TUN_PATH);
+        assert!(Config::parse(&value).is_err());
+        value["executionDriver"] = json!("linux-vole");
+        if linux_vole_manifest(&value) {
+            let config = Config::parse(&value).unwrap();
+            assert!(!config.reference && !config.raw_reference);
+            assert_eq!(config.mode, "js");
+        } else {
+            assert!(Config::parse(&value).is_err());
+        }
+        for key in ["referenceClient", "referenceMeasurementPolicy"] {
+            let mut invalid = value.clone();
+            invalid[key] = Value::Null;
+            assert!(Config::parse(&invalid).is_err());
+        }
+        value["mode"] = json!("off");
         assert!(Config::parse(&value).is_err());
     }
     fn manifest(udp: bool) -> Value {
@@ -1251,6 +1693,7 @@ mod tests {
             }
         }
         json!({"windowID":"offline-test","token":"c".repeat(64),"mode":"js","offeredMbps":1000,
+            "workloadVersion":WORKLOAD_VERSION,"path":MAC_TUN_PATH,"fixtureClientIPv4":"198.18.0.2",
             "bodyBytes":65536,"seconds":60,"drainSeconds":10,"udpBasePort":25000,
             "caFile":"unused-during-parse.pem","mitmCASHA256":"d".repeat(64),
             "generatorTimerBackend":"ordinary","generatorTimerScheduling":"qos","generatorThreadPolicy":"inherit",
@@ -1280,6 +1723,8 @@ mod tests {
             Config::parse(&changed).unwrap().udp_flows()[0].destinations,
             1
         );
+        changed["origins"][0]["controlAddress"] = json!("203.0.113.23:28200");
+        assert!(Config::parse(&changed).is_err());
     }
     #[test]
     fn udp_source_expectation_is_an_explicit_numeric_ipv4() {

@@ -204,6 +204,7 @@ def configure(
             fixture_ports(case)
     root = Path(root)
     peer = str(ipaddress.IPv4Address(guest.ipv4))
+    local = str(ipaddress.IPv4Address(getattr(guest, "source_ipv4", peer)))
     ipaddress.IPv4Address(origin_ip)
     if not re.fullmatch(r"[0-9a-fA-F]{64}", pin):
         raise ValueError("Hysteria2 certificate pin must be a SHA256 digest")
@@ -223,7 +224,7 @@ def configure(
         hop = case["variant"].startswith("hop")
         listen_ports = f"{port}-{port + 15}" if hop else str(port)
         config = {
-            "listen": f"{peer}:{listen_ports}",
+            "listen": f"{local}:{listen_ports}",
             "tls": {"cert": "/work/peer/cert.pem", "key": "/work/peer/key.pem"},
             "auth": {"type": "password", "password": PASSWORD},
             "trafficStats": {
@@ -388,7 +389,7 @@ def _hop_fixture(guest, case):
 def setup_hop_witness(guest, case):
     """Observe destination ports before the official server's NAT redirection."""
     directory, table, ports = _hop_fixture(guest, case)
-    peer = str(ipaddress.IPv4Address(guest.ipv4))
+    peer = str(ipaddress.IPv4Address(getattr(guest, "source_ipv4", guest.ipv4)))
     path = directory / "hop-witness.nft"
     path.write_text(
         f"add table ip {table}\n"
@@ -407,10 +408,13 @@ def setup_hop_witness(guest, case):
     )
 
 
-def collect_hop_witness(guest, case):
+def collect_hop_witness(guest, case, *, mac_boundary=None):
     """Return fail-closed evidence; incomplete random port coverage is not PASS."""
     directory, table, ports = _hop_fixture(guest, case)
-    log = directory / "hop-witness.json"
+    if mac_boundary not in (None, "before", "after"):
+        raise ValueError("invalid Mac hop witness boundary")
+    suffix = "" if mac_boundary is None else f"-mac-{mac_boundary}"
+    log = directory / f"hop-witness{suffix}.json"
     guest.execute(["nft", "-j", "list", "table", "ip", table], log, timeout=30)
     rules = json.loads(log.read_text())["nftables"]
     counts = {}

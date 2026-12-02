@@ -110,9 +110,10 @@ def main():
             if answer is not None:
                 stream.sendto(answer, self.client_address)
 
+    address = os.environ.get("BENCHMARK_ORIGIN_IPV4", "0.0.0.0")
     with (
-        socketserver.ThreadingTCPServer(("0.0.0.0", PORT), TCP) as tcp,
-        socketserver.UDPServer(("0.0.0.0", PORT), UDP) as udp,
+        socketserver.ThreadingTCPServer((address, PORT), TCP) as tcp,
+        socketserver.UDPServer((address, PORT), UDP) as udp,
     ):
         tcp.daemon_threads = True
         threading.Thread(target=tcp.serve_forever, daemon=True).start()

@@ -159,6 +159,20 @@ def register_container(name, *, run_id=None):
         record["containers"].setdefault(name, labels)
 
 
+def register_server_vm(name, active):
+    work = _work()
+    if work is None:
+        return
+    active = active.resolve()
+    relative = active.relative_to(work.resolve())
+    if not re.fullmatch(r"vole-bench-server-[0-9a-f]{16}", name) or relative.parts[
+        -3:
+    ] != ("server-vm", name, "active"):
+        raise ValueError("invalid owned VM server marker")
+    with _registry(work) as record:
+        record.setdefault("serverVMs", {})[name] = relative.as_posix()
+
+
 def cleanup(work):
     """Delete registered owned resources only; return every cleanup failure."""
     errors = []
@@ -166,6 +180,17 @@ def cleanup(work):
     with _registry(work) as record:
         containers = dict(record["containers"])
         images = dict(record["images"])
+        servers = dict(record.get("serverVMs", {}))
+    for name, relative in servers.items():
+        marker = work / relative
+        if not marker.resolve().is_relative_to(work.resolve()) or marker.parts[-3:] != (
+            "server-vm",
+            name,
+            "active",
+        ):
+            errors.append("invalid registered VM server ownership")
+        elif marker.exists():
+            errors.append(f"VM server cleanup incomplete: {name}")
     if containers:
         try:
             current = {

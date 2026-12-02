@@ -1,4 +1,4 @@
-"""Container protocol peers for a host Mac socketpair Core.
+"""Protocol peers for the Mac full-workload benchmark.
 
 Explicit runtime contexts only. Existing PeerLab owns the VM, server supervisor,
 namespace/NAT setup and joins. This module does not build/start anything at import.

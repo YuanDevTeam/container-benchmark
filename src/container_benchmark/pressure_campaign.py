@@ -131,7 +131,7 @@ class Group:
             raise ValueError("a campaign group must contain one proxy protocol")
         self.root = root / f"group-{index}"
         self.root.mkdir()
-        for name in ("artifacts", "rules", "builder-tools"):
+        for name in ("artifacts", "rules"):
             shutil.copytree(
                 root / name, self.root / name, copy_function=materialize_readonly_input
             )

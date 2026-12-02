@@ -10,7 +10,9 @@ from container_benchmark.server_vm_runtime import (
     check_host_ports,
     install_alias,
     remove_alias,
+    require_topology_leases,
     role_addresses,
+    start,
 )
 
 _SPLIT_CONFIG = {
@@ -43,6 +45,93 @@ def _link(name, address, *, index):
 
 
 class ServerVmNetworkTests(unittest.TestCase):
+    def test_shared_interface_uses_one_lease_and_the_remote_machine(self):
+        config = {
+            key: value for key, value in _SPLIT_CONFIG.items() if key != "management"
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vm.json"
+            path.write_text(json.dumps(config))
+            links = [_link("lan0", "192.168.8.225", index=2)]
+            with patch("container_benchmark.server_vm.subprocess.run") as ssh:
+                self.assertTrue(configuration(path)["sharedInterface"])
+                ssh.assert_not_called()
+                ssh.return_value = SimpleNamespace(
+                    returncode=0, stdout=b"x86_64\n" + json.dumps(links).encode()
+                )
+                resolved = resolve_configuration(path)
+                ssh.assert_called_once()
+                self.assertIn("uname -m && ip -j -4 address", ssh.call_args.args[0][-1])
+        lease = {"interface": "lan0", "ipv4": "192.168.8.225", "prefixlen": 24}
+        self.assertEqual(resolved["serverMachine"], "x86_64")
+        self.assertIs(resolved["sharedInterface"], True)
+        self.assertEqual(resolved["management"], lease)
+        self.assertEqual(resolved["data"], lease)
+        self.assertEqual(resolved["proxy"]["interfaces"], ["lan0"])
+        require_topology_leases(links, resolved)
+        with self.assertRaisesRegex(ValueError, "one DHCP lease"):
+            require_topology_leases(
+                links,
+                resolved | {"management": lease | {"ipv4": "192.168.8.224"}},
+            )
+        for role, address in (("hit", "192.168.8.31"), ("miss", "192.168.8.32")):
+            self.assertEqual(
+                role_addresses(
+                    resolved["direct"],
+                    f"full-origin-{role}",
+                    links,
+                    [],
+                    owned_alias=True,
+                ),
+                ("lan0", f"{address}/32", "", address),
+            )
+        with patch(
+            "container_benchmark.server_vm_runtime.command",
+            return_value=SimpleNamespace(stdout='[{"dst":"192.168.8.0/24"}]'),
+        ):
+            self.assertEqual(
+                role_addresses(
+                    resolved["proxy"], "protocol-peer", links, [], owned_alias=True
+                ),
+                ("lan0", "10.254.252.2/30", "", "192.168.8.33"),
+            )
+        links[0]["addr_info"][0]["local"] = "192.168.8.224"
+        with self.assertRaisesRegex(ValueError, "data DHCP lease changed"):
+            require_topology_leases(links, resolved)
+
+    def test_shared_interface_rejects_machine_and_alias_conflicts(self):
+        config = {
+            key: value for key, value in _SPLIT_CONFIG.items() if key != "management"
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vm.json"
+            path.write_text(json.dumps(config))
+            with patch("container_benchmark.server_vm.subprocess.run") as ssh:
+                for machine, address, message in (
+                    ("riscv64", "192.168.8.225", "report aarch64 or x86_64"),
+                    ("aarch64", "192.168.8.31", "in the data DHCP subnet"),
+                ):
+                    with self.subTest(machine=machine, address=address):
+                        links = [_link("lan0", address, index=2)]
+                        ssh.return_value = SimpleNamespace(
+                            returncode=0,
+                            stdout=f"{machine}\n{json.dumps(links)}".encode(),
+                        )
+                        with self.assertRaisesRegex(ValueError, message):
+                            resolve_configuration(path)
+
+    def test_runtime_checks_the_discovered_machine_before_starting_a_role(self):
+        with (
+            patch(
+                "container_benchmark.server_vm_runtime.os.uname",
+                return_value=SimpleNamespace(machine="aarch64"),
+            ),
+            patch("container_benchmark.server_vm_runtime.kernel_proof") as kernel_proof,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "architecture changed"):
+                start(None, None, {"serverMachine": "x86_64"})
+            kernel_proof.assert_not_called()
+
     def test_separated_network_uses_one_data_interface_and_lease_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "vm.json"

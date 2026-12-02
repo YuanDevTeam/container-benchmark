@@ -19,13 +19,14 @@ from pathlib import Path, PurePosixPath
 
 from . import ownership
 from . import server_vm_files as files
-from .guest_architecture import architecture, machine_name
+from .guest_architecture import machine_name
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 
 CONFIG_ENV = "BENCHMARK_SERVER_VM"
 SSH_TARGET = re.compile(r"(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9_.-]*")
 INTERFACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}")
 _SUDO_PASSWORDS = {}
+_SERVER_ARCHITECTURES = {"aarch64": "arm64", "x86_64": "amd64"}
 
 
 def _network(value):
@@ -87,16 +88,15 @@ def configuration(path=None):
     value = json.loads(Path(selected).read_text())
     if not isinstance(value, dict) or set(value) not in (
         {"ssh", "direct", "proxy"},
+        {"ssh", "data", "proxy"},
         {"ssh", "management", "data", "proxy"},
     ):
         raise ValueError("unexpected server VM configuration")
     target = value.get("ssh")
     if not isinstance(target, str) or not SSH_TARGET.fullmatch(target):
         raise ValueError("server VM requires an SSH host or user@host")
-    if "management" in value:
-        return {"ssh": target} | _separated_networks(
-            value["management"], value["data"], value["proxy"]
-        )
+    if "data" in value:
+        return {"ssh": target} | _lan_networks(value)
     direct_value, proxy_value = value["direct"], value["proxy"]
     if isinstance(direct_value, dict) and "bind" in direct_value:
         return {"ssh": target} | _reused_networks(direct_value, proxy_value)
@@ -116,11 +116,13 @@ def configuration(path=None):
     }
 
 
-def _separated_networks(management, data, proxy):
-    for role, value, fields in (
-        ("management", management, {"interface"}),
-        ("data", data, {"interface", "ipv4"}),
-    ):
+def _lan_networks(config):
+    data, proxy = config["data"], config["proxy"]
+    shared = "management" not in config
+    networks = [("data", data, {"interface", "ipv4"})]
+    if not shared:
+        networks.append(("management", config["management"], {"interface"}))
+    for role, value, fields in networks:
         if (
             not isinstance(value, dict)
             or set(value) != fields
@@ -128,7 +130,9 @@ def _separated_networks(management, data, proxy):
             or not INTERFACE.fullmatch(value["interface"])
         ):
             raise ValueError(f"server VM requires a valid {role} interface")
-    if management["interface"] == data["interface"]:
+    interface = data["interface"]
+    management = {"interface": interface} if shared else config["management"]
+    if not shared and management["interface"] == interface:
         raise ValueError("server VM management and data require different interfaces")
     addresses = data["ipv4"]
     if (
@@ -141,13 +145,15 @@ def _separated_networks(management, data, proxy):
             "server VM data requires three distinct reserved IPv4 addresses"
         )
     if not isinstance(proxy, dict) or set(proxy) != {"private4", "clients4"}:
-        raise ValueError("server VM split proxy requires private4 and clients4")
+        raise ValueError("server VM LAN proxy requires private4 and clients4")
     cn, other, ingress = addresses
-    interface = data["interface"]
-    return _reused_networks(
+    resolved = _reused_networks(
         {"bind": [{"interface": interface, "ipv4": ip} for ip in (cn, other)]},
         proxy | {"interface": interface, "ingress4": ingress},
     ) | {"management": management, "data": {"interface": interface}}
+    if shared:
+        resolved["sharedInterface"] = True
+    return resolved
 
 
 def _reused_networks(direct, proxy):
@@ -248,15 +254,20 @@ def _dhcp_leases(links, interfaces):
 
 
 def resolve_configuration(path=None):
-    """Read both VM leases together before materializing the role addresses."""
+    """Discover VM leases before materializing the role addresses."""
     config = configuration(path)
     proxy = config["proxy"]
-    separated = "management" in config
-    if not separated and (proxy.get("kind") != "forward" or "ingress4" in proxy):
+    lan = "management" in config
+    shared = config.get("sharedInterface") is True
+    if not lan and (proxy.get("kind") != "forward" or "ingress4" in proxy):
         return config
     target = config["ssh"]
+    ip_command = ("ip", "-j", "-4", "address", "show", "scope", "global")
+    command = ip_command
+    if shared:
+        command = ("sh", "-c", "uname -m && " + shlex.join(ip_command))
     proc = subprocess.run(
-        _ssh_command(target, "ip", "-j", "-4", "address", "show", "scope", "global"),
+        _ssh_command(target, *command),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         check=False,
@@ -265,9 +276,16 @@ def resolve_configuration(path=None):
     if proc.returncode:
         message = proc.stderr.decode(errors="replace").strip()
         raise RuntimeError(f"VM DHCP discovery failed for {target}: {message}")
-    links = json.loads(proc.stdout)
-    if separated:
-        return _resolve_separated_networks(config, links)
+    addresses = proc.stdout
+    if shared:
+        machine, _, addresses = addresses.partition(b"\n")
+        machine = machine.decode("ascii", errors="replace").strip()
+        if machine not in _SERVER_ARCHITECTURES:
+            raise ValueError("server VM must report aarch64 or x86_64")
+        config["serverMachine"] = machine
+    links = json.loads(addresses)
+    if lan:
+        return _resolve_lan_networks(config, links)
     leases = _dhcp_leases(links, proxy["interfaces"])
     direct = {
         "bind": [
@@ -280,9 +298,9 @@ def resolve_configuration(path=None):
     return {"ssh": target} | _reused_networks(direct, forward)
 
 
-def _resolve_separated_networks(config, links):
+def _resolve_lan_networks(config, links):
     interfaces = {role: config[role]["interface"] for role in ("management", "data")}
-    leases = _dhcp_leases(links, interfaces.values())
+    leases = _dhcp_leases(links, dict.fromkeys(interfaces.values()))
     resolved = {}
     networks = {}
     for role, interface in interfaces.items():
@@ -298,7 +316,7 @@ def _resolve_separated_networks(config, links):
         }
         networks[role] = address.network
     lan = networks["data"]
-    if lan.overlaps(networks["management"]):
+    if not config.get("sharedInterface") and lan.overlaps(networks["management"]):
         raise ValueError("VM management and data DHCP networks must be disjoint")
     proxy = config["proxy"]
     private = ipaddress.IPv4Network(proxy["private4"])
@@ -699,6 +717,9 @@ class ServerGuest:
                 "data": self.config["data"],
                 "proxy": self.config["proxy"],
             }
+        if self.config.get("sharedInterface"):
+            payload["lanTopology"]["sharedInterface"] = True
+            payload["serverMachine"] = self.config["serverMachine"]
         try:
             ownership.register_server_vm(self.name, active)
             active.touch(exist_ok=False)
@@ -718,7 +739,8 @@ class ServerGuest:
             self._launch_attempted = True
             ready = json.loads(self._manage("start", json.dumps(payload), timeout=45))
             runtime = ready["serverVM"]
-            if runtime["machine"] != machine_name():
+            expected_machine = self.config.get("serverMachine") or machine_name()
+            if runtime["machine"] != expected_machine:
                 raise RuntimeError(
                     "server VM architecture differs from the staged Linux binaries"
                 )
@@ -728,7 +750,7 @@ class ServerGuest:
             self.record.update(
                 ready,
                 started=True,
-                architecture=architecture(),
+                architecture=_SERVER_ARCHITECTURES[expected_machine],
                 machine=runtime["machine"],
                 kernel_release=runtime["kernelRelease"],
                 network="bridged-vm",

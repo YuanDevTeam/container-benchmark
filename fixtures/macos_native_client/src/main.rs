@@ -31,7 +31,7 @@ use std::{
     future::Future,
     io::{self, Read, Write},
     mem::MaybeUninit,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     pin::Pin,
@@ -39,6 +39,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
     signal::unix::{SignalKind, signal},
 };
 use tokio_util::sync::CancellationToken;
@@ -60,6 +61,7 @@ struct Arguments {
     captures: BTreeSet<Ipv4Addr>,
     controls: BTreeSet<Ipv4Addr>,
     clock_boundaries: Option<ClockBoundaryEndpoints>,
+    origin_controls: Option<ClockBoundaryEndpoints>,
 }
 
 fn addresses(values: &[String]) -> io::Result<BTreeSet<Ipv4Addr>> {
@@ -82,11 +84,15 @@ impl Arguments {
         let separator = values.iter().position(|value| value == "--");
         if !matches!(values.len(), 10 | 13)
             || separator != Some(7)
-            || (values.len() == 13 && values[10] != "--clock-boundaries")
+            || (values.len() == 13
+                && !matches!(
+                    values[10].as_str(),
+                    "--clock-boundaries" | "--origin-controls"
+                ))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: macos-native-client MANIFEST OUTPUT UTUN_IF PHYSICAL_IF ORIGIN_IP ORIGIN_IP 198.18.0.1 -- CONTROL_IP CONTROL_IP [--clock-boundaries 127.0.0.1:HIT_PORT 127.0.0.1:MISS_PORT]",
+                "usage: macos-native-client MANIFEST OUTPUT UTUN_IF PHYSICAL_IF ORIGIN_IP ORIGIN_IP 198.18.0.1 -- CONTROL_IP CONTROL_IP [--clock-boundaries|--origin-controls 127.0.0.1:HIT_PORT 127.0.0.1:MISS_PORT]",
             ));
         }
         let manifest = PathBuf::from(&values[0]);
@@ -96,18 +102,23 @@ impl Arguments {
                 "manifest and output paths must be absolute",
             ));
         }
-        let clock_boundaries = if values.len() == 13 {
+        let (clock_boundaries, origin_controls) = if values.len() == 13 {
             let endpoint = |value: &str| {
                 value.parse().map_err(|_| {
-                    io::Error::other("clock boundary requires a numeric IPv4 endpoint")
+                    io::Error::other("forwarded control requires a numeric IPv4 endpoint")
                 })
             };
-            Some(ClockBoundaryEndpoints::new(
+            let endpoints = Some(ClockBoundaryEndpoints::new(
                 endpoint(&values[11])?,
                 endpoint(&values[12])?,
-            )?)
+            )?);
+            if values[10] == "--clock-boundaries" {
+                (endpoints, None)
+            } else {
+                (None, endpoints)
+            }
         } else {
-            None
+            (None, None)
         };
         Ok(Self {
             manifest,
@@ -117,15 +128,23 @@ impl Arguments {
             captures: addresses(&values[4..7])?,
             controls: addresses(&values[8..10])?,
             clock_boundaries,
+            origin_controls,
         })
     }
 
-    fn validate_clock_boundary_window(&self, manifest: &Value) -> io::Result<()> {
+    fn validate_control_window(&self, manifest: &Value) -> io::Result<()> {
         if self.clock_boundaries.is_some()
             && (manifest["path"] != "macos-ne-utun" || manifest["preflightOnly"] != false)
         {
             return Err(io::Error::other(
                 "clock boundaries require a formal macOS Network Extension window",
+            ));
+        }
+        if self.origin_controls.is_some()
+            && (manifest["path"] != "macos-ne-utun" || !manifest["preflightOnly"].is_boolean())
+        {
+            return Err(io::Error::other(
+                "forwarded origin controls require a macOS Network Extension window",
             ));
         }
         Ok(())
@@ -154,6 +173,37 @@ impl Arguments {
         }
         Ok(())
     }
+}
+
+fn origin_control_forwards(
+    manifest: &Value,
+    allowed: &BTreeSet<SocketAddr>,
+    endpoints: ClockBoundaryEndpoints,
+) -> io::Result<BTreeMap<SocketAddr, SocketAddr>> {
+    let invalid = || io::Error::other("origin control forwards differ from the owned branches");
+    let origins = manifest["origins"]
+        .as_array()
+        .filter(|origins| origins.len() == 2)
+        .ok_or_else(invalid)?;
+    let mut forwards = BTreeMap::new();
+    for origin in origins {
+        let destination = origin["controlAddress"]
+            .as_str()
+            .and_then(|value| value.parse::<SocketAddr>().ok())
+            .filter(|address| allowed.contains(address))
+            .ok_or_else(invalid)?;
+        let endpoint = origin["cnBranch"]
+            .as_str()
+            .and_then(|branch| endpoints.for_branch(branch))
+            .map(SocketAddr::V4)
+            .ok_or_else(invalid)?;
+        if forwards.values().any(|value| *value == endpoint)
+            || forwards.insert(destination, endpoint).is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(forwards)
 }
 
 fn read_manifest(path: &Path) -> io::Result<Value> {
@@ -235,10 +285,15 @@ async fn run(
     physical: Arc<Interface>,
     stop: CancellationToken,
     clock_boundaries: Option<ClockBoundaryEndpoints>,
+    origin_controls: Option<ClockBoundaryEndpoints>,
 ) -> io::Result<Value> {
     let source = plan.client;
     let targets = Arc::new(plan.tcp);
-    let controls = Arc::new(plan.controls);
+    let forwards = origin_controls
+        .map(|endpoints| origin_control_forwards(manifest, &plan.controls, endpoints))
+        .transpose()?
+        .unwrap_or_default();
+    let controls = plan.controls;
     let connections = Arc::new(Mutex::new(Connections::default()));
     let tcp_witnesses = connections.clone();
     let tcp_scope = tunnel.clone();
@@ -265,6 +320,7 @@ async fn run(
     let control_scope = physical.clone();
     let control: full_control::ControlDialer = Arc::new(move |destination| {
         let owned = controls.contains(&destination);
+        let forward = forwards.get(&destination).copied();
         let scope = control_scope.clone();
         let witnesses = control_witnesses.clone();
         Box::pin(async move {
@@ -274,15 +330,29 @@ async fn run(
                     "control endpoint outside owned scope",
                 ));
             }
-            let stream = scope.connect(None, destination).await?;
+            let stream = match forward {
+                Some(endpoint) => TcpStream::connect(endpoint).await?,
+                None => scope.connect(None, destination).await?,
+            };
+            let local = stream.local_addr()?;
+            let remote = stream.peer_addr()?;
+            let mut row = json!({"actualLocalAddress":local.to_string(),
+                "actualRemoteAddress":remote.to_string()});
+            if let Some(endpoint) = forward {
+                if local.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || remote != endpoint {
+                    return Err(io::Error::other(
+                        "TCP tuple differs from owned loopback forward",
+                    ));
+                }
+                row["logicalRemoteAddress"] = json!(destination.to_string());
+            }
             record_connection(
                 &mut witnesses
                     .lock()
                     .map_err(|_| io::Error::other("control evidence owner failed"))?
                     .control,
                 destination,
-                json!({"actualLocalAddress":stream.local_addr()?.to_string(),
-                    "actualRemoteAddress":stream.peer_addr()?.to_string()}),
+                row,
             );
             Ok(stream)
         })
@@ -309,7 +379,7 @@ async fn run(
         Some(dns),
         business,
         Some(control),
-        clock_boundaries,
+        clock_boundaries.or(origin_controls),
     )
     .await;
     let dns = dns_owner.finish().await;
@@ -350,7 +420,7 @@ fn write_result(file: &mut File, value: &Value) -> io::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Arguments::parse(&std::env::args().skip(1).collect::<Vec<_>>())?;
     let manifest = read_manifest(&args.manifest)?;
-    args.validate_clock_boundary_window(&manifest)?;
+    args.validate_control_window(&manifest)?;
     let plan = mac_socket_plan(&manifest)?;
     let dns_runtime = compound_dns::DnsRuntime::from_manifest(&manifest)?;
     args.validate_destinations(&plan)?;
@@ -387,6 +457,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             physical,
             stop.clone(),
             args.clock_boundaries,
+            args.origin_controls,
         )
         .await;
         stop.cancel();
@@ -502,22 +573,16 @@ mod tests {
             Some("127.0.0.1:28002".parse().unwrap())
         );
         assert!(
-            args.validate_clock_boundary_window(
-                &json!({"path":"macos-ne-utun","preflightOnly":false})
-            )
-            .is_ok()
+            args.validate_control_window(&json!({"path":"macos-ne-utun","preflightOnly":false}))
+                .is_ok()
         );
         assert!(
-            args.validate_clock_boundary_window(
-                &json!({"path":"macos-ne-utun","preflightOnly":true})
-            )
-            .is_err()
+            args.validate_control_window(&json!({"path":"macos-ne-utun","preflightOnly":true}))
+                .is_err()
         );
         assert!(
-            args.validate_clock_boundary_window(
-                &json!({"path":"linux-real-tun","preflightOnly":false})
-            )
-            .is_err()
+            args.validate_control_window(&json!({"path":"linux-real-tun","preflightOnly":false}))
+                .is_err()
         );
         for endpoint in [
             "127.0.0.1:0",
@@ -526,6 +591,53 @@ mod tests {
             "[::1]:28001",
             "localhost:28001",
         ] {
+            arguments[11] = endpoint.into();
+            assert!(Arguments::parse(&arguments).is_err(), "accepted {endpoint}");
+        }
+    }
+
+    #[test]
+    fn origin_controls_follow_the_frozen_branch_endpoints() {
+        let mut arguments = base_arguments().to_vec();
+        arguments
+            .extend(["--origin-controls", "127.0.0.1:28001", "127.0.0.1:28002"].map(str::to_owned));
+        let args = Arguments::parse(&arguments).unwrap();
+        assert!(args.clock_boundaries.is_none());
+        let endpoints = args.origin_controls.unwrap();
+        for preflight in [true, false] {
+            assert!(
+                args.validate_control_window(
+                    &json!({"path":"macos-ne-utun","preflightOnly":preflight})
+                )
+                .is_ok()
+            );
+        }
+        assert!(
+            args.validate_control_window(&json!({"path":"linux-real-tun","preflightOnly":true}))
+                .is_err()
+        );
+
+        let hit: SocketAddr = "192.168.10.31:28200".parse().unwrap();
+        let miss: SocketAddr = "192.168.10.30:28200".parse().unwrap();
+        let allowed = BTreeSet::from([hit, miss]);
+        let mut manifest = json!({"origins":[
+            {"cnBranch":"miss","controlAddress":miss.to_string()},
+            {"cnBranch":"hit","controlAddress":hit.to_string()}
+        ]});
+        assert_eq!(
+            origin_control_forwards(&manifest, &allowed, endpoints).unwrap(),
+            BTreeMap::from([
+                (hit, "127.0.0.1:28001".parse().unwrap()),
+                (miss, "127.0.0.1:28002".parse().unwrap()),
+            ])
+        );
+        manifest["origins"][0]["controlAddress"] = json!("192.168.10.29:28200");
+        assert!(origin_control_forwards(&manifest, &allowed, endpoints).is_err());
+        manifest["origins"][0]["controlAddress"] = json!(miss.to_string());
+        manifest["origins"][0]["cnBranch"] = json!("hit");
+        assert!(origin_control_forwards(&manifest, &allowed, endpoints).is_err());
+
+        for endpoint in ["127.0.0.1:0", "127.0.0.1:28002", "192.168.10.31:28001"] {
             arguments[11] = endpoint.into();
             assert!(Arguments::parse(&arguments).is_err(), "accepted {endpoint}");
         }

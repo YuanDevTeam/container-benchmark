@@ -29,6 +29,21 @@ macOS 真实 utun 的窗口按角色暂存工作目录。协议对端接收其�
 }
 ```
 
+异机 Windows VMware Workstation 也可用一张有线桥接网卡，同时承载 SSH 和测试业务。配置省略 `management`，其余仍填写 `data.interface`、三个业务别名和 `proxy`。编排通过 SSH 读取该网卡当前的 DHCP 租约及来宾架构，临时持有三个专用的 `/32`，并用原租约做管理。代理出口仍用 VM 私网。macOS NE 保护管理地址的物理路由，单网卡前检及正式窗的原站控制请求复用一条 SSH 连接。
+
+```json
+{
+  "ssh": "bench-vm",
+  "data": {
+    "interface": "ens33",
+    "ipv4": ["192.168.50.81", "192.168.50.82", "192.168.50.83"]
+  },
+  "proxy": {"private4": "10.254.252.0/30", "clients4": ["192.168.50.42"]}
+}
+```
+
+macOS NE 入口可接受架构对应的现成原站程序和官方对端目录。也可为两个参数分别提供包含 `linux-arm64` 和 `linux-amd64` 子目录的根目录。`--origin` 根目录下放置 `<平台>/mac-full-origin`，`--peer-artifacts` 根目录下放置 `<平台>/<对端文件>`。执行前按 SSH 发现的来宾架构选择并校验 ELF，Mac 上的 NE 和发生器保持本机架构。
+
 旧的双 LAN 网卡租约配置仍可读取。`direct.bind` 的两个接口依次承载 CN 和 OTHER 原站，`proxy.interface` 复用其中一个租约。
 
 ```json

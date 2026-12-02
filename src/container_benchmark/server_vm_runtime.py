@@ -460,7 +460,12 @@ def assigned_addresses(links):
 
 
 def require_topology_leases(links, topology):
-    for role in ("management", "data"):
+    roles = ("management", "data")
+    if topology.get("sharedInterface") is True:
+        if topology["management"] != topology["data"]:
+            raise ValueError("shared VM management and data must use one DHCP lease")
+        roles = ("data",)
+    for role in roles:
         expected = topology[role]
         name = expected["interface"]
         link = next((row for row in links if row["ifname"] == name), {})
@@ -628,6 +633,8 @@ def role_addresses(network, role, links, active, *, owned_alias=False):
 
 
 def start(state, token, data):
+    if "serverMachine" in data and os.uname().machine != data["serverMachine"]:
+        raise RuntimeError("server VM architecture changed since discovery")
     proof = kernel_proof()
     network = data["network"]
     kind = network.get("kind", "ipvlan")

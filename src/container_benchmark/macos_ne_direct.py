@@ -41,6 +41,7 @@ PROFILE_NAME = "Vole macOS NE Benchmark"
 FIXTURE_CLIENT = "198.18.0.2"
 FIXTURE_DNS = "198.18.0.1"
 DARWIN_IP_BOUND_IF = 25
+SERVER_ARTIFACTS = {"x86_64": ("linux-amd64", 62), "aarch64": ("linux-arm64", 183)}
 
 
 def _command(host, *args, timeout=45, input_data=None):
@@ -147,6 +148,30 @@ def _origins(config):
     return {key: row["ipv4"] for key, row in zip(("hit", "miss"), rows, strict=True)}
 
 
+def _server_artifacts(origin, peers, machine):
+    origin = origin.resolve(strict=True)
+    if not machine:
+        return origin, peers
+    platform, elf_machine = SERVER_ARTIFACTS[machine]
+    if origin.is_dir():
+        origin = (origin / platform / "mac-full-origin").resolve(strict=True)
+    if peers is not None and (peers / platform).is_dir():
+        peers = peers / platform
+    for binary in (origin, *(peers.iterdir() if peers is not None else ())):
+        if not binary.is_file():
+            raise ValueError(f"{binary.name} is not a server executable")
+        with binary.open("rb") as stream:
+            header = stream.read(64)
+        if (
+            len(header) != 64
+            or header[:7] != b"\x7fELF\x02\x01\x01"
+            or int.from_bytes(header[16:18], "little") not in (2, 3)
+            or int.from_bytes(header[18:20], "little") != elf_machine
+        ):
+            raise ValueError(f"{binary.name} must be a {platform} ELF executable")
+    return origin, peers
+
+
 def _warm_origin_control_paths(manifest, physical, sources):
     # Resolve both interface-scoped LAN neighbors before the NE captures the
     # same origin IPs. Darwin can otherwise select the gateway for a cold alias.
@@ -164,7 +189,7 @@ def _warm_origin_control_paths(manifest, physical, sources):
 
 @contextmanager
 def _origin_clock_forwards(root, manifest, vm_config, record):
-    """Keep boundary probes off the loaded business link."""
+    """Forward owned origin control endpoints over the verified SSH path."""
     origins = {row["cnBranch"]: row for row in manifest["origins"]}
     if set(origins) != {"hit", "miss"} or len(manifest["origins"]) != 2:
         raise ValueError("clock forwarding requires two owned origins")
@@ -202,7 +227,9 @@ def _origin_clock_forwards(root, manifest, vm_config, record):
             loopbacks[branch] = listen_at
             argv.extend(("-L", f"{listen_at}:{address}:{port}"))
     argv.append(vm_config["ssh"])
-    record["path"] = "vm-host-only-ssh"
+    record["path"] = (
+        "vm-shared-lan-ssh" if vm_config.get("sharedInterface") else "vm-host-only-ssh"
+    )
     with OwnedProcess(argv, root / "clock-forward.log", record) as owner:
         deadline = time.monotonic() + 8
         for branch, endpoint in loopbacks.items():
@@ -264,7 +291,11 @@ def _execute_generator(
         *addresses,
     ]
     if clock_boundaries:
-        argv.extend(("--clock-boundaries", *clock_boundaries))
+        shared_control = (
+            record.get("clockControl", {}).get("path") == "vm-shared-lan-ssh"
+        )
+        flag = "--origin-controls" if shared_control else "--clock-boundaries"
+        argv.extend((flag, *clock_boundaries))
     deadline = time.monotonic() + 150
     barrier_path = Path(manifest["measurementBarrierFile"])
     phase, drain_at = None, None
@@ -609,7 +640,7 @@ def run_window(
                     _warm_origin_control_paths(
                         manifest, args.physical_interface, sources
                     )
-                    if not preflight:
+                    if not preflight or args.vm_network.get("sharedInterface"):
                         clock_boundaries = stack.enter_context(
                             _origin_clock_forwards(
                                 root,
@@ -941,9 +972,6 @@ def main(argv=None):
     proxy = any(row[1] != "direct" for row in queue)
     if proxy and args.peer_artifacts is None:
         parser.error("proxy pressure requires the frozen official --peer-artifacts")
-    args.peer_artifact_inventory = (
-        macos_ne_proxy.artifact_inventory(args.peer_artifacts) if proxy else {}
-    )
     if bool(args.reference_build) != bool(args.reference_image):
         parser.error(
             "a Linux reference requires both --reference-build and --reference-image"
@@ -952,16 +980,25 @@ def main(argv=None):
         args.reference_build = _json(args.reference_build)
     root = mac_full_runtime._run_root(args.root)
     args.host = args.host.resolve(strict=True)
-    origin = args.origin.resolve(strict=True)
-    args.origin_record = {"binaryPath": str(origin), "binarySHA256": sha256(origin)}
     args.vm_network = resolve_configuration(args.vm_config)
+    origin, args.peer_artifacts = _server_artifacts(
+        args.origin,
+        args.peer_artifacts if proxy else None,
+        args.vm_network.get("serverMachine"),
+    )
+    args.origin_record = {"binaryPath": str(origin), "binarySHA256": sha256(origin)}
+    args.peer_artifact_inventory = (
+        macos_ne_proxy.artifact_inventory(args.peer_artifacts) if proxy else {}
+    )
     args.addresses = _origins(args.vm_network)
     if "management" in args.vm_network:
         if args.management_config is not None:
             parser.error("the VM config already defines the management interface")
         management_addresses = (args.vm_network["management"]["ipv4"],)
-        dedicated_management = management_addresses
         protected = (args.vm_network["data"]["ipv4"],)
+        dedicated_management = (
+            () if args.vm_network.get("sharedInterface") else management_addresses
+        )
     else:
         if args.management_config is None:
             parser.error("the VM config requires a separate --management-config")

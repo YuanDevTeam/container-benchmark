@@ -41,7 +41,7 @@ uv run --locked python -m container_benchmark.mac_full_campaign --list
 
 NE 的 IPv4 捕获仅包含本轮专用的合成业务地址及显式测试 DNS 地址。上游和控制连接走原出口。保持宿主默认路由、系统 DNS、代理、既有 VPN 和其他应用网络策略；测试域名和 CA 由测试发生器私有使用。确认设置前后默认网络路径一致，发现冲突或清理未完成时停止推进。ChatGPT 等应用的连接与正文不进入测试采集范围。
 
-`macos_ne_host_build` 以显式 Core 静态库构建和签名测试 App，`macos_native_client_build` 通过当前 Core 的 Cargo.lock 构建原生 socket 发生器。`macos_ne_direct` 接收两份构建记录、Linux 原站程序、固定 GeoData 和 VM 配置。推荐的双网卡配置在同一个 `--vm-config` 内声明管理网卡和业务网卡。旧配置通过 `--management-config` 单独提供管理地址。可省略 `--physical-interface`，由第一个原站的路由发现业务接口。`--preflight-only` 只执行有限 P0 窗口。Apple 签名和系统授权由本机 Xcode 及 Network Extension 提供。[VM 配置](server-vm.md#网络和输入)
+`macos_ne_host_build` 以显式 Core 静态库构建和签名测试 App，`macos_native_client_build` 通过当前 Core 的 Cargo.lock 构建原生 socket 发生器。`macos_ne_direct` 接收两份构建记录、Linux 原站程序、固定 GeoData 和 VM 配置。`--vm-config` 支持独立管理网卡，也支持异机单网卡桥接。后者通过 DHCP 地址管理与采样，校验管理地址保留物理路由，并按 SSH 发现的来宾架构选取原站及对端。旧配置通过 `--management-config` 单独提供管理地址。可省略 `--physical-interface`，由第一个原站的路由发现业务接口。`--preflight-only` 只执行有限 P0 窗口。Apple 签名和系统授权由本机 Xcode 及 Network Extension 提供。[VM 配置](server-vm.md#网络和输入)
 
 用 `--mode js` 或 `--mode mixed` 单独执行指定模式的预检和正式测量。始终复用同一个签名测试 App ID 和扩展 ID。升级时在原安装路径覆盖同一签名身份。测完断开测试 VPN 并清理当窗材料，保留测试 App 和 VPN 配置供后续复用。
 

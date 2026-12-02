@@ -10,6 +10,37 @@ from container_benchmark.mac_full_plan import build_plan
 from container_benchmark.pressure_catalog import catalogue
 
 
+class ServerArtifactTests(unittest.TestCase):
+    @staticmethod
+    def binary(path, elf_machine):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        header = bytearray(64)
+        header[:7] = b"\x7fELF\x02\x01\x01"
+        header[16:18] = b"\x02\x00"
+        header[18:20] = elf_machine.to_bytes(2, "little")
+        path.write_bytes(header)
+        return path
+
+    def test_selects_remote_machine_from_platform_directories(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            origins, peers = root / "origins", root / "peers"
+            origin = self.binary(origins / "linux-amd64/mac-full-origin", 62)
+            peer = self.binary(peers / "linux-amd64/mihomo", 62)
+            self.binary(origins / "linux-arm64/mac-full-origin", 183)
+            self.binary(peers / "linux-arm64/mihomo", 183)
+            self.assertEqual(
+                direct._server_artifacts(origins, peers, "x86_64"),
+                (origin.resolve(), peer.parent),
+            )
+
+    def test_rejects_linux_binary_for_other_machine(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            origin = self.binary(Path(temporary) / "mac-full-origin", 183)
+            with self.assertRaisesRegex(ValueError, "linux-amd64 ELF"):
+                direct._server_artifacts(origin, None, "x86_64")
+
+
 class NativeProxyQueueTests(unittest.TestCase):
     def test_all_rounds_keep_exact_plan_and_preflight_once_per_proxy_group(self):
         queue, skipped = direct._planned_proxy_queue(

@@ -467,4 +467,5 @@ class PeerKernelTests(unittest.TestCase):
             "ubuntu",
             role="protocol-peer",
             kernel=self.kernel,
+            upload_paths=(),
         )

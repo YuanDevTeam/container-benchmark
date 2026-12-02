@@ -18,12 +18,14 @@ import socket
 import subprocess
 import time
 from contextlib import ExitStack, suppress
+from itertools import groupby
 from pathlib import Path
 
 from . import mac_full_inputs, mac_full_runtime, macos_ne_proxy, ownership
 from .inputs import redact, save, sha256, source_identity
 from .mac_dns_relay import MacDNSRelay
 from .mac_driver import MacDriverProcess, _json, verify_inputs
+from .mac_full_campaign import _fatal_measurement_reasons, _main_measurement_complete
 from .mac_full_peer import observe_peer_window
 from .mac_full_plan import build_plan
 from .mac_http_h2_source import h2_source
@@ -349,8 +351,20 @@ def _run_tunnel(
             primary.add_note(f"test NE cleanup: {stop_error}")
 
 
+def _http_premature_terminations(record):
+    """Count incomplete protocol exchanges that terminated a Vole client flow."""
+    client = (record.get("driver") or {}).get("client") or {}
+    return sum(
+        row["terminalErrorCount"]
+        for row in client.get("httpFlows", ())
+        if type(row.get("terminalErrorCount")) is int
+        and row["terminalErrorCount"] > 0
+        and (row.get("lastTerminalObservation") or {}).get("protocolComplete") is False
+    )
+
+
 def run_window(
-    root, args, profile, mode, *, preflight, ne_build, generator_build, guard
+    root, args, profile, mode, *, preflight, group_id, ne_build, generator_build, guard
 ):
     root.mkdir(mode=0o700)
     platform_id = {
@@ -398,6 +412,11 @@ def run_window(
     }
     prepared = manifest = None
     try:
+        peer_executables = (
+            macos_ne_proxy.required_executables(profile, args.peer_artifact_inventory)
+            if profile.name != "direct"
+            else None
+        )
         baseline = guard.preflight()
         record["isolation"]["before"] = baseline.receipt
         with ExitStack() as stack:
@@ -424,6 +443,8 @@ def run_window(
                         tuple(origin.guest for origin in origins),
                         vm_config=args.vm_network,
                         peer_artifacts=args.peer_artifacts,
+                        peer_artifact_inventory=args.peer_artifact_inventory,
+                        peer_executables=peer_executables,
                         assets=args.assets,
                         core_files_root=root / "peer-core-files",
                         record=record["peer"],
@@ -459,6 +480,7 @@ def run_window(
                     dns_socket_priority=6,
                     controller_port=controller_port,
                     preflight_only=preflight,
+                    group_id=group_id,
                 )
                 record["preparation"] = prepared
                 manifest = _json(root / "inputs/manifest.json")
@@ -496,17 +518,20 @@ def run_window(
                 mac_full_runtime.attach_observations(
                     record, manifest, actual_sends=True
                 )
-                mac_full_runtime._maybe_reference(
-                    root,
-                    args.reference_image,
-                    manifest,
-                    prepared,
-                    record,
-                    peer,
-                    args.reference_build,
-                    ne_build["binarySHA256"],
-                    origins=tuple(origin.guest for origin in origins),
-                )
+                if _http_premature_terminations(record):
+                    record["referenceStatus"] = "NOT_RUN_HTTP_PREMATURE_TERMINATION"
+                else:
+                    mac_full_runtime._maybe_reference(
+                        root,
+                        args.reference_image,
+                        manifest,
+                        prepared,
+                        record,
+                        peer,
+                        args.reference_build,
+                        ne_build["binarySHA256"],
+                        origins=tuple(origin.guest for origin in origins),
+                    )
         verify_inputs(root / "inputs", prepared)
         record["inputVerification"]["after"] = True
         record["executionStatus"] = "DIAGNOSTIC" if preflight else "MEASURED"
@@ -540,6 +565,64 @@ def run_window(
     return record
 
 
+def _planned_proxy_queue(modes, execution_round, *, preflight_only, start_at=None):
+    plan = build_plan()
+    if execution_round is not None and not 1 <= execution_round <= len(plan["rounds"]):
+        raise ValueError(f"--round must be between 1 and {len(plan['rounds'])}")
+    selected = [
+        (row["profileID"], row["processingMode"], row["groupID"], row["executionRound"])
+        for row in plan["windows"]
+        if row["profileID"] != "direct"
+        and row["processingMode"] in modes
+        and (execution_round is None or row["executionRound"] == execution_round)
+    ]
+    skipped = []
+    if start_at is not None:
+        for index, (profile, mode, _, _) in enumerate(selected):
+            identifier = f"{profile}::{mode}"
+            if identifier == start_at:
+                selected = selected[index:]
+                break
+            skipped.append(identifier)
+        else:
+            raise ValueError(
+                "--start-at requires a window in the selected rounds and modes"
+            )
+    queue = []
+    for _, grouped in groupby(selected, key=lambda row: row[2]):
+        windows = list(grouped)
+        queue.append((True, *windows[0]))
+        if not preflight_only:
+            queue.extend((False, *row) for row in windows)
+    return queue, skipped
+
+
+def _resume_passes(rows, queue):
+    coordinates = {
+        (preflight, profile + "::" + mode): (group, execution_round)
+        for preflight, profile, mode, group, execution_round in queue
+    }
+    retained, seen = [], set()
+    for row in rows:
+        key = (row["preflight"], row["windowID"])
+        if key in seen or coordinates.get(key) != (
+            row["groupID"],
+            row["executionRound"],
+        ):
+            raise ValueError("resume summary differs from the exact saved queue")
+        seen.add(key)
+        preflight_passed = (row.get("diagnosticCheck") or {}).get("passed") is True
+        formal_passed = (
+            row.get("measurementComplete") is True
+            and row.get("formalGatePassed") is True
+        )
+        if row.get("isolationRestored") is True and (
+            preflight_passed if row["preflight"] else formal_passed
+        ):
+            retained.append(row)
+    return retained
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in (
@@ -561,34 +644,45 @@ def main(argv=None):
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--profile", default="direct")
     selection.add_argument("--first-round", action="store_true")
+    selection.add_argument("--round", dest="execution_round", type=int)
+    selection.add_argument("--all-rounds", action="store_true")
+    parser.add_argument("--start-at", metavar="PROFILE::MODE")
+    parser.add_argument("--resume-from", type=Path)
     parser.add_argument("--peer-artifacts", type=Path)
     parser.add_argument("--reference-build", type=Path)
     parser.add_argument("--reference-image")
     args = parser.parse_args(argv)
+    batch = args.first_round or args.execution_round is not None or args.all_rounds
+    if args.resume_from is not None and not batch:
+        parser.error("--resume-from requires --first-round, --round, or --all-rounds")
+    if args.start_at is not None and not batch:
+        parser.error("--start-at requires --first-round, --round, or --all-rounds")
     profiles = catalogue()
     modes = (args.mode,) if args.mode else ("js", "mixed")
-    if args.first_round:
-        plan = build_plan()
-        first = plan["rounds"][0]
-        formal = [
-            (row["profileID"], row["processingMode"], row["groupID"])
-            for row in plan["windows"]
-            if row["windowID"] in first["windowIDs"]
-            and row["profileID"] != "direct"
-            and row["processingMode"] in modes
-        ]
-        preflights = [formal[0]]
+    skipped_prefix = []
+    if batch:
+        try:
+            queue, skipped_prefix = _planned_proxy_queue(
+                modes,
+                1 if args.first_round else args.execution_round,
+                preflight_only=args.preflight_only,
+                start_at=args.start_at,
+            )
+        except ValueError as error:
+            parser.error(str(error))
     else:
         if args.profile not in profiles:
             parser.error("unknown pressure profile")
-        formal = [(args.profile, mode, None) for mode in modes]
-        preflights = formal
-    queue = [(True, *row) for row in preflights]
-    if not args.preflight_only:
-        queue.extend((False, *row) for row in formal)
-    proxy = any(profile != "direct" for _, profile, _, _ in queue)
+        formal = [(args.profile, mode, None, None) for mode in modes]
+        queue = [(True, *row) for row in formal]
+        if not args.preflight_only:
+            queue.extend((False, *row) for row in formal)
+    proxy = any(row[1] != "direct" for row in queue)
     if proxy and args.peer_artifacts is None:
         parser.error("proxy pressure requires the frozen official --peer-artifacts")
+    args.peer_artifact_inventory = (
+        macos_ne_proxy.artifact_inventory(args.peer_artifacts) if proxy else {}
+    )
     if bool(args.reference_build) != bool(args.reference_image):
         parser.error(
             "a Linux reference requires both --reference-build and --reference-image"
@@ -601,7 +695,10 @@ def main(argv=None):
     args.origin_record = {"binaryPath": str(origin), "binarySHA256": sha256(origin)}
     args.vm_network = resolve_configuration(args.vm_config)
     args.addresses = _origins(args.vm_network)
-    protected = tuple(_origins(resolve_configuration(args.management_config)).values())
+    management_addresses = tuple(
+        _origins(resolve_configuration(args.management_config)).values()
+    )
+    protected = management_addresses
     aliases = tuple(args.addresses.values())
     if len(set(aliases)) != 2 or set(aliases) & set(protected):
         raise ValueError("business origin aliases must differ from the VM DHCP leases")
@@ -619,6 +716,38 @@ def main(argv=None):
     generator_build, args.generator = _build_record(
         args.generator_build, args.source, generator=True
     )
+    source = source_identity(args.source)
+    benchmark = source_identity(BENCHMARK_ROOT)
+    selection_record = {
+        "source": source,
+        "benchmark": benchmark,
+        "neSHA256": ne_build["binarySHA256"],
+        "generatorSHA256": generator_build["binarySHA256"],
+        "originSHA256": args.origin_record["binarySHA256"],
+        "vm": args.vm_network,
+        "managementIPv4": list(management_addresses),
+        "physicalInterface": args.physical_interface,
+        "geoRevision": args.revision,
+        "geoSHA256": [
+            sha256(args.assets / name) for name in ("geoip.dat", "geosite.dat")
+        ],
+        "peerArtifactsSHA256": args.peer_artifact_inventory,
+        "referenceSHA256": (args.reference_build or {}).get("binarySHA256"),
+        "referenceImage": args.reference_image,
+        "excluded": ["direct::js", "direct::mixed"] if batch else [],
+        "startAt": args.start_at,
+        "skippedPrefix": skipped_prefix,
+        "windows": [
+            {
+                "preflight": preflight,
+                "profileID": profile,
+                "processingMode": mode,
+                "groupID": group,
+                "executionRound": execution_round,
+            }
+            for preflight, profile, mode, group, execution_round in queue
+        ],
+    }
     app = args.host.parents[2]
     if app.parent != Path("/Applications") or not extension.is_relative_to(app):
         raise ValueError(
@@ -653,23 +782,43 @@ def main(argv=None):
                 "BENCHMARK_CACHE_FREEZE": "1",
             }
         )
-        save(
-            root / "selection.json",
-            {
-                "excluded": ["direct::js", "direct::mixed"] if args.first_round else [],
-                "windows": [
-                    {
-                        "preflight": preflight,
-                        "profileID": profile,
-                        "processingMode": mode,
-                        "groupID": group,
-                    }
-                    for preflight, profile, mode, group in queue
-                ],
-            },
-        )
         summaries = []
-        for preflight, profile, mode, group in queue:
+        if args.resume_from is not None:
+            prior = args.resume_from.resolve(strict=True)
+            if (
+                prior == root
+                or not prior.is_relative_to((BENCHMARK_ROOT / ".work").resolve())
+                or _json(prior / "selection.json") != selection_record
+            ):
+                raise ValueError(
+                    "resume requires the exact saved proxy queue and inputs"
+                )
+            summaries = _resume_passes(_json(prior / "summary.json"), queue)
+        save(root / "selection.json", selection_record)
+        save(root / "summary.json", summaries)
+        completed = {(row["preflight"], row["windowID"]) for row in summaries}
+        current_round = None
+        for preflight, profile, mode, group, execution_round in queue:
+            if (
+                current_round is not None
+                and execution_round != current_round
+                and any(
+                    row["executionRound"] == current_round
+                    and not row["preflight"]
+                    and not row["formalGatePassed"]
+                    for row in summaries
+                )
+            ):
+                return 1
+            current_round = execution_round
+            identifier = profile + "::" + mode
+            if (preflight, identifier) in completed:
+                continue
+            if (
+                source_identity(args.source) != source
+                or source_identity(BENCHMARK_ROOT) != benchmark
+            ):
+                raise ValueError("the frozen benchmark source changed between windows")
             label = ("preflight-" if preflight else "formal-") + mode
             if profile != "direct":
                 label = profile + "-" + label
@@ -679,21 +828,30 @@ def main(argv=None):
                 profiles[profile],
                 mode,
                 preflight=preflight,
+                group_id=group or 1,
                 ne_build=ne_build,
                 generator_build=generator_build,
                 guard=guard,
             )
             assessment = result.get("acceptance", {})
+            terminal_errors = (
+                _http_premature_terminations(result)
+                if not preflight and result["executionStatus"] == "MEASURED"
+                else 0
+            )
             summary = {
                 "window": label,
-                "windowID": profile + "::" + mode,
+                "windowID": identifier,
                 "groupID": group,
+                "executionRound": execution_round,
                 "preflight": preflight,
                 "executionStatus": result["executionStatus"],
                 "formalGatePassed": result["formalGatePassed"],
+                "measurementComplete": _main_measurement_complete(result, assessment),
                 "acceptanceStatus": assessment.get("status"),
                 "diagnosticCheck": result.get("diagnosticCheck"),
                 "metrics": assessment.get("metrics"),
+                "httpPrematureTerminations": terminal_errors,
                 "gates": {
                     name: gate["status"]
                     for name, gate in assessment.get("gates", {}).items()
@@ -705,6 +863,9 @@ def main(argv=None):
                 "proxyOriginSourceIPv4": result.get("proxyOriginSourceIPv4"),
                 "isolationRestored": result["isolation"]["restored"],
                 "error": result.get("errorMessage"),
+                "invalidExecutionReasons": []
+                if preflight
+                else _fatal_measurement_reasons(result, assessment),
             }
             summaries.append(summary)
             save(root / "summary.json", summaries)
@@ -712,6 +873,8 @@ def main(argv=None):
             if (
                 not summary["isolationRestored"]
                 or summary["error"]
+                or summary["invalidExecutionReasons"]
+                or terminal_errors
                 or preflight
                 and (summary["diagnosticCheck"] or {}).get("passed") is not True
             ):

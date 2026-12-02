@@ -271,6 +271,7 @@ def prepare(
     ports=None,
     guest_root=GUEST_ROOT,
     preflight_only=False,
+    group_id=1,
 ):
     """Freeze one fresh full window; resource execution belongs to its caller."""
     # The complete profile budget is checked before even validating a destination
@@ -280,7 +281,7 @@ def prepare(
         raise ValueError("preflight_only must be an explicit boolean")
     if type(controller_port) is not int or not 1024 <= controller_port <= 65535:
         raise ValueError("controller requires a private nonprivileged loopback port")
-    public = manifest_for_profile(profile, mode)
+    public = manifest_for_profile(profile, mode, group_id=group_id)
     flows = full_flows(public)
     origins = _branch_addresses(origin_ipv4)
     expected_sources = _branch_addresses(expected_origin_source_ipv4)

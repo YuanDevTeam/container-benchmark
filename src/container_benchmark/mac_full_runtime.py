@@ -260,7 +260,7 @@ def build_origin(root, image):
     return record
 
 
-def stage_peer_artifacts(source, destination):
+def stage_peer_artifacts(source, destination, *, expected_inventory=None):
     """Place the supplied peer inputs inside this window's guest mount."""
     source = Path(source).resolve(strict=True)
     entries = []
@@ -272,10 +272,18 @@ def stage_peer_artifacts(source, destination):
         entries.append(path)
     if not entries:
         raise ValueError("peer artifact inputs must not be empty")
+    if expected_inventory is not None and {path.name for path in entries} != set(
+        expected_inventory
+    ):
+        raise ValueError("peer artifact inventory changed before staging")
     destination = Path(destination)
     destination.mkdir(mode=0o700)
     for path in sorted(entries):
-        expected = sha256(path)
+        expected = (
+            sha256(path)
+            if expected_inventory is None
+            else expected_inventory[path.name]
+        )
         target = destination / path.name
         # A relative link into a shared host cache escapes LinuxGuest's mount.
         # Executables also need private inodes for the existing VirtioFS rule.

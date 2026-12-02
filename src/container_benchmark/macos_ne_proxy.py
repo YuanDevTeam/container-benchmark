@@ -10,6 +10,50 @@ from . import mac_full_peer, mac_full_runtime
 from .geodata import witnesses
 from .port_budget import validate_case_ports, validate_profile_ports
 from .pressure_catalog import catalogue
+from .pressure_peer_health import file_identity
+
+PEER_EXECUTABLES = {
+    "custom": (),
+    "mihomo": (),
+    "xray": ("xray",),
+    "v2ray": ("v2ray",),
+    "caddy": ("caddy", "xray"),
+    "tuic": ("tuic-server",),
+    "hysteria2": ("hysteria2",),
+    "mieru": ("mita",),
+    "shadowsocks-rust": ("ssserver",),
+    "v2ray-plugin": ("v2ray-plugin",),
+}
+
+
+def artifact_inventory(source):
+    source = Path(source).resolve(strict=True)
+    mac_full_peer.reject_historical_hop_artifacts(source)
+    entries = sorted(source.iterdir())
+    if not 1 <= len(entries) <= 128 or any(
+        not path.is_file() or path.stat().st_size == 0 for path in entries
+    ):
+        raise ValueError("provide a bounded directory of frozen official peer files")
+    return {path.name: file_identity(path)["sha256"] for path in entries}
+
+
+def required_executables(profile, inventory):
+    if profile.backend in ("masque", "wireguard"):
+        raise ValueError(
+            f"{profile.name}: {profile.backend} requires a VM peer adapter for "
+            "an attested prebuilt server; the current builder needs a container image"
+        )
+    if profile.backend not in PEER_EXECUTABLES:
+        raise ValueError(f"{profile.name}: unsupported macOS proxy peer backend")
+    names = {"mihomo", *PEER_EXECUTABLES[profile.backend]}
+    if (profile.case or {}).get("ech") and profile.backend == "custom":
+        names.add("xray")
+    if missing := names - inventory.keys():
+        raise ValueError(
+            f"{profile.name}: missing frozen official --peer-artifacts "
+            + ", ".join(sorted(missing))
+        )
+    return {"/work/artifacts/" + name: inventory[name] for name in names}
 
 
 def _scope(vm_config):
@@ -46,6 +90,8 @@ def serving(
     *,
     vm_config,
     peer_artifacts,
+    peer_artifact_inventory,
+    peer_executables,
     assets,
     core_files_root,
     record,
@@ -59,7 +105,9 @@ def serving(
         raise ValueError("the running origin pair differs from the frozen VM bindings")
     root = Path(root)
     samples = witnesses(assets, positive="www.qq.com")
-    mac_full_runtime.stage_peer_artifacts(peer_artifacts, root / "artifacts")
+    mac_full_runtime.stage_peer_artifacts(
+        peer_artifacts, root / "artifacts", expected_inventory=peer_artifact_inventory
+    )
     with mac_full_peer.serving(
         root,
         None,
@@ -69,6 +117,13 @@ def serving(
         core_files_root=core_files_root,
         record=record,
     ) as selected:
+        actual = selected["identityExpected"]["artifactSHA256"]
+        if any(
+            actual.get(path) != checksum for path, checksum in peer_executables.items()
+        ):
+            raise ValueError(
+                f"{profile.name}: live peer differs from frozen executable inputs"
+            )
         node, env = selected["node"], selected["environment"]
         publication = env.get("publishedPorts", {})
         peer_ports = sorted(

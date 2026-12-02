@@ -43,6 +43,8 @@ NE 的 IPv4 捕获仅包含本轮专用的合成业务地址及显式测试 DNS 
 
 用 `--mode js` 或 `--mode mixed` 单独执行指定模式的预检和正式测量。始终复用同一个签名测试 App ID 和扩展 ID。升级时在原安装路径覆盖同一签名身份。测完断开测试 VPN 并清理当窗材料，保留测试 App 和 VPN 配置供后续复用。
 
-PROXY 用独立的 VM IPv4 监听地址发布代理，VM 内代理命名空间的私网 IPv4 作为两个原站的预期业务来源。监听入口和 VM 管理地址留在物理接口。用 `--profile vless-xhttp-reality --preflight-only --mode js` 单独校验来源和分流。批量执行使用 `--all-rounds`、`--round N` 或等同 `--round 1` 的 `--first-round`。队列排除 DIRECT，并在每个剩余组首窗做有限预检。遇到 HTTP 提前终止时保存该窗并暂停后续窗口。每轮存在未通过窗口时在轮末暂停。
+PROXY 用独立的 VM IPv4 监听地址发布代理，VM 内代理命名空间的私网 IPv4 作为两个原站的预期业务来源。监听入口和 VM 管理地址留在物理接口。用 `--profile vless-xhttp-reality --preflight-only --mode js` 单独校验来源和分流。批量执行使用 `--all-rounds`、`--round N` 或等同 `--round 1` 的 `--first-round`。队列排除 DIRECT，并在每个剩余组首窗做有限预检。
+
+正式测量有效且已恢复隔离时，遇到 HTTP 提前终止先保存首窗，再用相同配置在独立目录复测一次。逐窗摘要保留复测结果和首窗记录，复测仍提前终止时登记为重复断流，继续测完本轮后集中定位。复测无提前终止时按原门槛评估，首次断流记录保留。前检、执行有效性和隔离异常立即停止。每轮存在未通过窗口时在轮末暂停。
 
 `--resume-from` 要求原队列、构建和冻结输入一致，沿用已通过行并重试待测和未通过行。`--start-at PROFILE::MODE` 从选中队列内的精确窗开始，记录略过的前缀。提供官方 `--peer-artifacts` 并在每窗校验所需对端的实际摘要。使用 `--reference-build` 和 `--reference-image` 为默认性能未达标的窗口启用 Linux Mihomo 对照。

@@ -623,6 +623,105 @@ def _resume_passes(rows, queue):
     return retained
 
 
+def _window_summary(result, coordinate, label):
+    preflight, profile, mode, group, execution_round = coordinate
+    assessment = result.get("acceptance", {})
+    gates = assessment.get("gates", {})
+    terminal_errors = (
+        _http_premature_terminations(result)
+        if not preflight and result["executionStatus"] == "MEASURED"
+        else 0
+    )
+    return {
+        "window": label,
+        "windowID": profile + "::" + mode,
+        "groupID": group,
+        "executionRound": execution_round,
+        "preflight": preflight,
+        "executionStatus": result["executionStatus"],
+        "formalGatePassed": result["formalGatePassed"],
+        "measurementComplete": _main_measurement_complete(result, assessment),
+        "acceptanceStatus": assessment.get("status"),
+        "diagnosticCheck": result.get("diagnosticCheck"),
+        "metrics": assessment.get("metrics"),
+        "httpPrematureTerminations": terminal_errors,
+        "gates": {name: gate["status"] for name, gate in gates.items()},
+        "peakPhysFootprintBytes": gates.get("memory", {}).get("peakBytes"),
+        "referenceStatus": result.get("referenceStatus"),
+        "proxyOriginSourceIPv4": result.get("proxyOriginSourceIPv4"),
+        "isolationRestored": result["isolation"]["restored"],
+        "error": result.get("errorMessage"),
+        "invalidExecutionReasons": []
+        if preflight
+        else _fatal_measurement_reasons(result, assessment),
+    }
+
+
+def _invalid_window(summary):
+    return (
+        not summary["isolationRestored"]
+        or bool(summary["error"])
+        or bool(summary["invalidExecutionReasons"])
+        or (
+            (summary["diagnosticCheck"] or {}).get("passed") is not True
+            if summary["preflight"]
+            else not summary["measurementComplete"]
+        )
+    )
+
+
+def _run_queue(root, queue, summaries, execute):
+    completed = {(row["preflight"], row["windowID"]) for row in summaries}
+    current_round = None
+    for coordinate in queue:
+        preflight, profile, mode, _, execution_round = coordinate
+        if (
+            current_round is not None
+            and execution_round != current_round
+            and any(
+                row["executionRound"] == current_round
+                and not row["preflight"]
+                and not row["formalGatePassed"]
+                for row in summaries
+            )
+        ):
+            return 1
+        current_round = execution_round
+        if (preflight, profile + "::" + mode) in completed:
+            continue
+
+        label = ("preflight-" if preflight else "formal-") + mode
+        if profile != "direct":
+            label = profile + "-" + label
+        first_attempt = None
+        for attempt_label in (label, label + "-http-retry"):
+            result = execute(root / attempt_label, coordinate)
+            summary = _window_summary(result, coordinate, attempt_label)
+            invalid = _invalid_window(summary)
+            if first_attempt is None:
+                summaries.append(summary)
+            else:
+                summary["httpRetry"] = {
+                    "firstAttempt": first_attempt,
+                    "repeated": None
+                    if invalid
+                    else summary["httpPrematureTerminations"] > 0,
+                }
+                summaries[-1] = summary
+            save(root / "summary.json", summaries)
+            print(json.dumps(summary), flush=True)
+            if invalid:
+                return 1
+            if first_attempt is not None or not summary["httpPrematureTerminations"]:
+                break
+            first_attempt = summary
+    return (
+        0
+        if all(row["formalGatePassed"] for row in summaries if not row["preflight"])
+        else 1
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in (
@@ -796,34 +895,16 @@ def main(argv=None):
             summaries = _resume_passes(_json(prior / "summary.json"), queue)
         save(root / "selection.json", selection_record)
         save(root / "summary.json", summaries)
-        completed = {(row["preflight"], row["windowID"]) for row in summaries}
-        current_round = None
-        for preflight, profile, mode, group, execution_round in queue:
-            if (
-                current_round is not None
-                and execution_round != current_round
-                and any(
-                    row["executionRound"] == current_round
-                    and not row["preflight"]
-                    and not row["formalGatePassed"]
-                    for row in summaries
-                )
-            ):
-                return 1
-            current_round = execution_round
-            identifier = profile + "::" + mode
-            if (preflight, identifier) in completed:
-                continue
+
+        def execute(path, coordinate):
+            preflight, profile, mode, group, _ = coordinate
             if (
                 source_identity(args.source) != source
                 or source_identity(BENCHMARK_ROOT) != benchmark
             ):
                 raise ValueError("the frozen benchmark source changed between windows")
-            label = ("preflight-" if preflight else "formal-") + mode
-            if profile != "direct":
-                label = profile + "-" + label
-            result = run_window(
-                root / label,
+            return run_window(
+                path,
                 args,
                 profiles[profile],
                 mode,
@@ -833,57 +914,8 @@ def main(argv=None):
                 generator_build=generator_build,
                 guard=guard,
             )
-            assessment = result.get("acceptance", {})
-            terminal_errors = (
-                _http_premature_terminations(result)
-                if not preflight and result["executionStatus"] == "MEASURED"
-                else 0
-            )
-            summary = {
-                "window": label,
-                "windowID": identifier,
-                "groupID": group,
-                "executionRound": execution_round,
-                "preflight": preflight,
-                "executionStatus": result["executionStatus"],
-                "formalGatePassed": result["formalGatePassed"],
-                "measurementComplete": _main_measurement_complete(result, assessment),
-                "acceptanceStatus": assessment.get("status"),
-                "diagnosticCheck": result.get("diagnosticCheck"),
-                "metrics": assessment.get("metrics"),
-                "httpPrematureTerminations": terminal_errors,
-                "gates": {
-                    name: gate["status"]
-                    for name, gate in assessment.get("gates", {}).items()
-                },
-                "peakPhysFootprintBytes": assessment.get("gates", {})
-                .get("memory", {})
-                .get("peakBytes"),
-                "referenceStatus": result.get("referenceStatus"),
-                "proxyOriginSourceIPv4": result.get("proxyOriginSourceIPv4"),
-                "isolationRestored": result["isolation"]["restored"],
-                "error": result.get("errorMessage"),
-                "invalidExecutionReasons": []
-                if preflight
-                else _fatal_measurement_reasons(result, assessment),
-            }
-            summaries.append(summary)
-            save(root / "summary.json", summaries)
-            print(json.dumps(summary), flush=True)
-            if (
-                not summary["isolationRestored"]
-                or summary["error"]
-                or summary["invalidExecutionReasons"]
-                or terminal_errors
-                or preflight
-                and (summary["diagnosticCheck"] or {}).get("passed") is not True
-            ):
-                return 1
-        return (
-            0
-            if all(row["formalGatePassed"] for row in summaries if not row["preflight"])
-            else 1
-        )
+
+        return _run_queue(root, queue, summaries, execute)
 
 
 if __name__ == "__main__":

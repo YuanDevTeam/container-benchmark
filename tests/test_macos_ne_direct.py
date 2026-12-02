@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -184,6 +185,153 @@ class NativeProxyQueueTests(unittest.TestCase):
                 direct.mac_full_runtime.stage_peer_artifacts(
                     source, root / "staged", expected_inventory=inventory
                 )
+
+
+class NativeHttpRetryTests(unittest.TestCase):
+    js = (False, "test-proxy", "js", 2, 1)
+    mixed = (False, "test-proxy", "mixed", 2, 1)
+    later = (False, "later-proxy", "js", 7, 2)
+
+    @staticmethod
+    def measurement(*, terminal=False, performance_passed=True, valid=True):
+        gates = {
+            name: {"status": "PASS"}
+            for name in ("input", "identity", "lifecycle", "cleanup")
+        }
+        if not valid:
+            gates["input"]["status"] = "FAIL"
+        gates["tcpIntegrity"] = {"status": "FAIL" if terminal else "PASS"}
+        gates["performance"] = {"status": "PASS" if performance_passed else "FAIL"}
+        passed = all(gate["status"] == "PASS" for gate in gates.values())
+        return {
+            "preflightOnly": False,
+            "executionStatus": "MEASURED",
+            "formalGatePassed": passed,
+            "acceptance": {"status": "PASS" if passed else "FAIL", "gates": gates},
+            "isolation": {"restored": True},
+            "driver": {
+                "client": {
+                    "httpFlows": [
+                        {
+                            "terminalErrorCount": int(terminal),
+                            "lastTerminalObservation": {
+                                "protocolComplete": not terminal,
+                            },
+                        },
+                    ],
+                },
+            },
+        }
+
+    def test_clean_retry_keeps_original_failure_and_applies_performance_gate(self):
+        for performance_passed in (True, False):
+            with self.subTest(performance_passed=performance_passed):
+                self.assert_clean_retry(performance_passed)
+
+    def assert_clean_retry(self, performance_passed):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("builtins.print"),
+        ):
+            root = Path(directory)
+            first = self.measurement(terminal=True)
+            retry = self.measurement(performance_passed=performance_passed)
+            pending = [
+                (self.js, first),
+                (self.js, retry),
+                (self.mixed, self.measurement()),
+            ]
+
+            def execute(path, coordinate):
+                expected, result = pending.pop(0)
+                self.assertEqual(coordinate, expected)
+                path.mkdir()
+                (path / "run-report.json").write_text(json.dumps(result))
+                if path.name.endswith("-http-retry"):
+                    saved = json.loads((root / "summary.json").read_text())
+                    self.assertEqual(len(saved), 1)
+                    self.assertFalse(saved[0]["formalGatePassed"])
+                    self.assertEqual(saved[0]["httpPrematureTerminations"], 1)
+                return result
+
+            rows = []
+            self.assertEqual(
+                direct._run_queue(root, [self.js, self.mixed], rows, execute),
+                0 if performance_passed else 1,
+            )
+            self.assertEqual(pending, [])
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(rows[0]["window"].endswith("-http-retry"))
+            self.assertEqual(rows[0]["formalGatePassed"], performance_passed)
+            self.assertIs(rows[0]["httpRetry"]["repeated"], False)
+            first_summary = rows[0]["httpRetry"]["firstAttempt"]
+            self.assertFalse(first_summary["formalGatePassed"])
+            self.assertTrue(
+                (root / first_summary["window"] / "run-report.json").is_file()
+            )
+            self.assertEqual(
+                direct._resume_passes(rows, [self.js, self.mixed]),
+                rows if performance_passed else [rows[1]],
+            )
+
+    def test_repeated_termination_continues_same_round_and_stops_before_next(self):
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.print"):
+            root = Path(directory)
+            execute = Mock(
+                side_effect=[
+                    self.measurement(terminal=True),
+                    self.measurement(terminal=True),
+                    self.measurement(),
+                ]
+            )
+            rows = []
+            queue = [self.js, self.mixed, self.later]
+            self.assertEqual(direct._run_queue(root, queue, rows, execute), 1)
+            self.assertEqual(
+                [call.args[1] for call in execute.call_args_list],
+                [self.js, self.js, self.mixed],
+            )
+            self.assertIs(rows[0]["httpRetry"]["repeated"], True)
+            self.assertFalse(rows[0]["formalGatePassed"])
+            self.assertTrue(rows[1]["formalGatePassed"])
+            next_execute = Mock(return_value=self.measurement())
+            resumed = direct._resume_passes(rows, queue)
+            resumed_root = root / "resumed"
+            resumed_root.mkdir()
+            self.assertEqual(
+                direct._run_queue(resumed_root, queue, resumed, next_execute), 0
+            )
+            self.assertEqual(
+                [call.args[1] for call in next_execute.call_args_list],
+                [self.js, self.later],
+            )
+
+    def test_invalid_attempt_stops_without_more_retries_or_windows(self):
+        for failure_on_retry in (False, True):
+            with (
+                self.subTest(failure_on_retry=failure_on_retry),
+                tempfile.TemporaryDirectory() as directory,
+                patch("builtins.print"),
+            ):
+                rows = []
+                invalid = self.measurement(terminal=True, valid=False)
+                execute = Mock(
+                    side_effect=[self.measurement(terminal=True), invalid]
+                    if failure_on_retry
+                    else [invalid]
+                )
+                self.assertEqual(
+                    direct._run_queue(
+                        Path(directory), [self.js, self.mixed], rows, execute
+                    ),
+                    1,
+                )
+                self.assertEqual(execute.call_count, 2 if failure_on_retry else 1)
+                self.assertFalse(rows[0]["measurementComplete"])
+                if failure_on_retry:
+                    self.assertIsNone(rows[0]["httpRetry"]["repeated"])
+                else:
+                    self.assertNotIn("httpRetry", rows[0])
 
 
 class NativeIsolationTests(unittest.TestCase):

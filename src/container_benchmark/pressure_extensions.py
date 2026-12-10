@@ -118,6 +118,7 @@ def configure(profile, root, peer, pin):
         if options := value.get("realm-opts"):
             options["server-url"] = "https://" + quic_clients.address(local, control)
             options["stun-servers"] = [quic_clients.address(local, stun)]
+    public = case.get("android_published_ipv4", peer.ipv4)
     node["realm-opts"]["server-url"] = "https://" + quic_clients.address(
         peer.ipv4, control
     )
@@ -137,13 +138,13 @@ def configure(profile, root, peer, pin):
             "q.stun(Path(sys.argv[1]), published_peer=sys.argv[3:] or None)",
             "/work",
             str(stun),
-            *([local, peer.ipv4, str(case["port"])] if local != peer.ipv4 else []),
+            *([local, public, str(case["port"])] if local != public else []),
         ],
         "udp_ports": [stun],
     }
     commands[1].update(
         ready_ports=[9091, control],
         ready_log_contains=["events connected realm=" + case["id"] + " "],
-        quiet_after_ready=True,
+        quiet_after_ready="android_published_ipv4" not in case,
     )
     return node, commands

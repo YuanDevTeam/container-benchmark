@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -29,12 +30,13 @@ SCOPE = (
 def prepare_guest_kernel(root, *, manifest=None):
     """Freeze and verify before acquiring a guest; never fall back to stock."""
     if container_backend.is_windows():
-        raise RuntimeError(
-            "All benchmark containers require the latest stable 7.3 kernel, "
-            "MPTCP and trusted TCP Brutal. WSLC uses its WSL session kernel; "
-            "an independently verified matching WSL kernel/module profile is "
-            "required. Apple ARM64 artifacts cannot attest or replace it."
+        from .docker_kernel_profile import prepare_docker_kernel
+
+        docker_manifest = manifest or os.environ.get(
+            "BENCHMARK_DOCKER_KERNEL_MANIFEST",
+            BENCHMARK_ROOT / ".cache/kernels/docker-desktop-current.json",
         )
+        return prepare_docker_kernel(Path(root) / "kernel-environment", docker_manifest)
     if architecture() != "arm64":
         raise RuntimeError("the verified benchmark kernel profile requires ARM64")
     selected_manifest = (
@@ -61,17 +63,24 @@ def prepare_guest_kernel(root, *, manifest=None):
 
 def kernel_arguments(binding):
     """Manager arguments also freeze the release expected by guest fixtures."""
+    expected = [
+        "--env",
+        "BENCHMARK_KERNEL_RELEASE=" + binding["frozen"]["expectedRelease"],
+    ]
+    if binding["frozen"].get("backend") == "docker-desktop":
+        return expected
     return [
         "--kernel",
         str(binding["paths"]["image"]),
-        "--env",
-        "BENCHMARK_KERNEL_RELEASE=" + binding["frozen"]["expectedRelease"],
+        *expected,
     ]
 
 
 def kernel_mount_arguments(binding, *, guest_path=GUEST_DIRECTORY):
     if guest_path != GUEST_DIRECTORY:
         raise ValueError("benchmark kernel artifacts use the fixed readonly mount")
+    if binding["frozen"].get("backend") == "docker-desktop":
+        return []
     paths = binding["paths"]
     directory = paths["image"].parent
     if any(path.parent != directory for path in paths.values()):
@@ -97,6 +106,10 @@ def verify_kernel_override(binding, path):
 def verify_guest_kernel(binding, execute, record, log_dir):
     """Load once in this new VM and retain raw, independently checked evidence."""
     root, frozen = binding["root"], binding["frozen"]
+    if frozen.get("backend") == "docker-desktop":
+        from .docker_kernel_profile import verify_docker_kernel
+
+        return verify_docker_kernel(binding, execute, record, log_dir)
     verify_origin_kernel(root, frozen)
     record["kernelEnvironment"] = frozen
     record["kernelReleaseCheck"] = binding["latest"]

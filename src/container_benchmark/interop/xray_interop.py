@@ -19,7 +19,7 @@ TROJAN_GRPC_SERVICE = "interop-trojan"
 DECODER_PORT = 24690
 
 
-def freedom_outbound(origin_ips, **settings):
+def freedom_outbound(origin_ips, *, cases=(), **settings):
     """Allow only exact owned origin addresses before Xray's private-IP guard."""
     addresses = []
     for value in origin_ips:
@@ -29,9 +29,24 @@ def freedom_outbound(origin_ips, **settings):
             addresses.append(network)
     if not addresses:
         raise ValueError("Xray fixture requires an owned origin address")
+    rules = [{"action": "allow", "ip": addresses}]
+    published = dict.fromkeys(
+        tuple(service)
+        for case in cases
+        for service in case.get("published_origin_services", ())
+    )
+    for address, protocol, port in published:
+        rules.append(
+            {
+                "action": "allow",
+                "ip": [f"{ipaddress.IPv4Address(address)}/32"],
+                "network": protocol,
+                "port": port,
+            }
+        )
     return {
         "protocol": "freedom",
-        "settings": settings | {"finalRules": [{"action": "allow", "ip": addresses}]},
+        "settings": settings | {"finalRules": rules},
     }
 
 
@@ -396,7 +411,9 @@ def configure(selected, root, origin_ip, pin, guest, *, allowed_origin_ips=None)
                 "log": {"loglevel": "none"},
                 "dns": {"hosts": {ORIGIN_NAME: origin_ip}},
                 "inbounds": inbounds,
-                "outbounds": [freedom_outbound(origin_ips, domainStrategy="UseIP")],
+                "outbounds": [
+                    freedom_outbound(origin_ips, cases=selected, domainStrategy="UseIP")
+                ],
             },
             indent=2,
         )

@@ -24,6 +24,10 @@ def main(argv=None):
         from .core_comparison import main as execute
 
         values.pop(0)
+    elif values and values[0] == "kernel-restart":
+        from .windows_kernel_restart import main as execute
+
+        values.pop(0)
     elif values and values[0] == "experience":
         from .experience import main as execute
 

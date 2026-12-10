@@ -397,7 +397,7 @@ def _caddy(selected, root, pin, guest, origin_ips):
                     },
                 }
             ],
-            "outbounds": [freedom_outbound(origin_ips)],
+            "outbounds": [freedom_outbound(origin_ips, cases=selected)],
         },
     )
     for case in selected:

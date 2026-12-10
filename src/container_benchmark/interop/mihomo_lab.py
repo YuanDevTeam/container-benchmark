@@ -213,11 +213,14 @@ class _ContainerGuest:
         self.resource_arguments, self.memory_bytes = allocation(role, source=source)
         self.capabilities = capabilities
         self.drop_capabilities = drop_capabilities
+        self.baseline_capabilities = (
+            () if container_backend.is_windows() else BASELINE_CAPABILITIES
+        )
         self.record = {
             "role": role,
             "name": self.name,
             "joined": False,
-            "baseline_capabilities": list(BASELINE_CAPABILITIES),
+            "baseline_capabilities": list(self.baseline_capabilities),
         }
         if self.drop_capabilities or role in {"icmp-peer", "quic-witness-peer"}:
             self.record.update(
@@ -272,9 +275,14 @@ class _ContainerGuest:
             architecture(),
             *kernel_arguments(binding),
             *kernel_mount_arguments(binding),
+            *(
+                container_backend.DOCKER_TUN_DEVICE
+                if container_backend.is_windows() and "NET_ADMIN" in self.capabilities
+                else ()
+            ),
             *[
                 argument
-                for item in BASELINE_CAPABILITIES
+                for item in self.baseline_capabilities
                 for argument in ("--cap-add", item)
             ],
             *[

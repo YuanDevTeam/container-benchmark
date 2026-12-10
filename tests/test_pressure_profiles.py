@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -131,6 +132,22 @@ class PressureProfileTests(unittest.TestCase):
                     ]
                     self.assertEqual(dns["nameserver"], ["udp://198.51.100.5:24004"])
                     self.assertFalse(dns["use-system-hosts"])
+
+                    physical = replace(
+                        profile,
+                        case=profile.case | {"android_published_ipv4": "192.168.20.50"},
+                    )
+                    _, commands = owner.masque(physical)
+                    oracle = json.loads(
+                        (root / "peer/android-node-dns.json").read_text()
+                    )
+                    self.assertEqual(
+                        (
+                            commands[0].get("ready_host", "127.0.0.1"),
+                            commands[0]["ready_ports"],
+                        ),
+                        (oracle["listen"], [oracle["port"]]),
+                    )
 
     def test_single_group_serving_scopes_wireguard_offloads_for_both_clients(self):
         with tempfile.TemporaryDirectory() as temporary:

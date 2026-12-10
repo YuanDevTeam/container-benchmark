@@ -29,9 +29,17 @@ PACKET_PATH = "macos-ne-utun"
 ACCEPTANCE_SCOPE = "macOS Network Extension with real utun"
 LINUX_PACKET_PATH = "linux-real-tun"
 LINUX_ACCEPTANCE_SCOPE = "linux-real-tun-mitm-js-v1"
+ANDROID_PACKET_PATH = "android-vpnservice-real-tun"
+ANDROID_ACCEPTANCE_SCOPE = (
+    "Android physical VpnService with a protected Ethernet underlay"
+)
+WINDOWS_PACKET_PATH = "windows-uwp"
+WINDOWS_ACCEPTANCE_SCOPE = "Windows UWP VPN with native WinRT packet callbacks"
 ACCEPTANCE_SCOPES = {
     PACKET_PATH: ACCEPTANCE_SCOPE,
     LINUX_PACKET_PATH: LINUX_ACCEPTANCE_SCOPE,
+    WINDOWS_PACKET_PATH: WINDOWS_ACCEPTANCE_SCOPE,
+    ANDROID_PACKET_PATH: ANDROID_ACCEPTANCE_SCOPE,
 }
 PROCESSING_MODES = ("js", "mixed")
 ACTUAL_SEND_ACCOUNTING = "actual-sent-v2"
@@ -42,6 +50,7 @@ RATE_MBPS = 1000
 HTTP_BODY_BYTES = 65536
 UDP_PAYLOAD_BYTES = 1200
 GROUPS_PER_ROUND = 5
+MAX_PRODUCTION_CANDIDATES = 20
 BUILD_IDENTITY_FIELDS = (
     "coreSourceSHA256",
     "coreBinarySHA256",
@@ -182,6 +191,7 @@ def manifest_for_profile(
     processing_mode: str,
     *,
     group_id=1,
+    execution_round=None,
     packet_path=PACKET_PATH,
     weak_network=False,
 ) -> dict:
@@ -190,6 +200,10 @@ def manifest_for_profile(
     identifier = window_id(profile.name, processing_mode)
     if type(group_id) is not int or group_id < 1:
         raise ValueError("group ID must be positive")
+    if execution_round is None:
+        execution_round = (group_id - 1) // GROUPS_PER_ROUND + 1
+    if type(execution_round) is not int or execution_round < 1:
+        raise ValueError("execution round must be positive")
     if packet_path not in ACCEPTANCE_SCOPES or (
         weak_network and packet_path != PACKET_PATH
     ):
@@ -206,7 +220,7 @@ def manifest_for_profile(
         "protocolFamily": protocol_family(profile),
         "processingMode": processing_mode,
         "groupID": group_id,
-        "executionRound": (group_id - 1) // GROUPS_PER_ROUND + 1,
+        "executionRound": execution_round,
         "packetPath": packet_path,
         "acceptanceScope": WEAK_ACCEPTANCE_SCOPE
         if weak_network
@@ -235,9 +249,17 @@ def manifest_for_profile(
             "visionDirectModeInferred": False,
             "nativeMPTCP": "DARWIN_FALLBACK_REQUIRES_WITNESS"
             if packet_path == PACKET_PATH
+            else "WINDOWS_CAPABILITY_REQUIRES_WITNESS"
+            if packet_path == WINDOWS_PACKET_PATH
+            else "ANDROID_NEGOTIATION_REQUIRES_WITNESS"
+            if packet_path == ANDROID_PACKET_PATH
             else "LINUX_NEGOTIATION_REQUIRES_WITNESS",
             "nativeTCPBrutal": "UNAVAILABLE_ON_DARWIN"
             if packet_path == PACKET_PATH
+            else "UNAVAILABLE_ON_WINDOWS"
+            if packet_path == WINDOWS_PACKET_PATH
+            else "ANDROID_SOCKET_REQUIRES_WITNESS"
+            if packet_path == ANDROID_PACKET_PATH
             else "LINUX_SOCKET_REQUIRES_WITNESS",
             "remoteMPTCPOrBrutal": "SCENARIO_SPECIFIC_EVIDENCE_REQUIRED",
             "hysteriaQUICBrutal": "RETAIN_PROFILE_BEHAVIOR",
@@ -256,7 +278,7 @@ def manifest_for_profile(
                 else {}
             ),
             "maximumCandidatePorts": 50,
-            "maximumProductionCandidatesPerWindow": 20,
+            "maximumProductionCandidatesPerWindow": MAX_PRODUCTION_CANDIDATES,
         },
         "identity": {},
         "comparisonContext": {},

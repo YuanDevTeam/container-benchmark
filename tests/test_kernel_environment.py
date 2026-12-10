@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from container_benchmark import docker_kernel_profile
 from container_benchmark import kernel_environment as policy
 from container_benchmark.guest_kernel_profile import REQUIRED_CONFIG
 
@@ -69,15 +70,76 @@ class KernelEnvironmentTests(unittest.TestCase):
             policy.prepare_guest_kernel(self.root / "guest")
         refresh.assert_not_called()
 
-    def test_windows_cannot_borrow_apple_proof_or_silently_use_its_session_kernel(self):
+    def test_windows_requires_a_docker_manifest_before_old_apple_artifacts(self):
         with (
             patch.object(policy.container_backend, "is_windows", return_value=True),
             patch.object(policy, "stage_origin_kernel") as stage,
-            self.assertRaisesRegex(RuntimeError, "WSLC.*WSL session"),
+            self.assertRaisesRegex(
+                ValueError, "Docker Desktop.*frozen kernel manifest"
+            ),
         ):
-            policy.prepare_guest_kernel(self.root / "windows")
+            policy.prepare_guest_kernel(
+                self.root / "windows", manifest=self.root / "missing-docker.json"
+            )
         stage.assert_not_called()
         self.assertFalse((self.root / "windows").exists())
+
+    def test_docker_kernel_launch_and_readback_bind_the_existing_vm(self):
+        manifest = self.root / "docker.json"
+        manifest.write_text("frozen Docker manifest", encoding="ascii")
+        frozen = {
+            "backend": "docker-desktop",
+            "manifestPath": str(manifest),
+            "manifestSHA256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            "expectedRelease": "7.3.7-vole-wsl",
+            "brutalVersion": "2.0.1",
+            "defaultCongestionControl": "bbr",
+            "brutalBuildIDNote": "a" * 72,
+            "artifacts": {"config": {"sha256": "b" * 64}},
+        }
+        binding = {"root": self.root, "frozen": frozen, "paths": {}, "latest": {}}
+        self.assertEqual(
+            policy.kernel_arguments(binding),
+            ["--env", "BENCHMARK_KERNEL_RELEASE=7.3.7-vole-wsl"],
+        )
+        self.assertEqual(policy.kernel_mount_arguments(binding), [])
+        lines = [
+            "7.3.7-vole-wsl",
+            "x86_64",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "b" * 64 + "  -",
+            "1",
+            "bbr",
+            "reno bbr brutal",
+            "2.0.1",
+            "a" * 72,
+            "4096",
+        ]
+
+        def execute(argv, log, *, timeout):
+            self.assertEqual(argv[:2], ["/bin/sh", "-ec"])
+            self.assertNotIn("modprobe", argv[2])
+            self.assertEqual(timeout, 30)
+            log.write_text("\n".join(lines), encoding="ascii")
+
+        with (
+            patch.object(docker_kernel_profile, "_artifact_identities"),
+            patch.object(docker_kernel_profile, "machine_name", return_value="x86_64"),
+        ):
+            record = {}
+            self.assertEqual(
+                policy.verify_guest_kernel(binding, execute, record, self.root)[
+                    "status"
+                ],
+                "PASS",
+            )
+            self.assertEqual(record["kernelPreflight"]["brutalBuildIDNote"], "a" * 72)
+            for index, invalid in ((4, "0"), (8, "0" * 72), (9, "8192")):
+                original = lines[index]
+                lines[index] = invalid
+                with self.assertRaisesRegex(ValueError, "TCP Brutal failed validation"):
+                    policy.verify_guest_kernel(binding, execute, {}, self.root)
+                lines[index] = original
 
     def test_frozen_inputs_reused_but_latest_requirement_rechecked_before_each_guest(
         self,

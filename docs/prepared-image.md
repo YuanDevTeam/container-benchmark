@@ -11,6 +11,8 @@
 
 依赖镜像的公共入口为 `prepared_image.ensure_prepared_image`；压力／体验和旧 interop 入口共用该实现。`containers.shared_image` 返回派生镜像身份，官方 Ubuntu 拉取由 `containers.official_image` 负责，避免将本地派生镜像误当成 Ubuntu 官方 registry digest。
 
+Windows 通用容器通过 Docker Desktop 的 `desktop-linux` 引擎运行。记录本地派生镜像的 config digest 和官方基础镜像的 registry digest。UWP 专项单独冻结 `--docker-origin-image` 和 `--linux-reference-image`，在窗口收据中记录各自的容器和镜像身份。 [Windows 容器合同](windows-docker.md)
+
 运行工具的逻辑入口限于 `/usr/bin`、`/usr/sbin` 及其 `/bin`、`/sbin` 别名，拒绝可写目录中的同名程序或符号链接。身份冻结保留最终文件的有界哈希与前后 stat 校验；Ubuntu 的 `env` applet 仅额外允许精确目标 `/usr/lib/cargo/bin/coreutils/env`，不开放其余 libexec 路径。
 
 ## 依赖变更

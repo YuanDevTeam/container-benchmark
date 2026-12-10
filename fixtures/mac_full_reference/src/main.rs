@@ -25,10 +25,12 @@ use std::{
     future::Future,
     io,
     net::{Ipv4Addr, SocketAddr},
+    os::fd::RawFd,
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -144,7 +146,11 @@ fn input(path: &PathBuf) -> io::Result<(Value, Role)> {
     Ok((value, Role::Reference))
 }
 
-fn origin_control(manifest: &Value) -> io::Result<ControlDialer> {
+fn origin_control(manifest: &Value, role: Role) -> io::Result<Option<ControlDialer>> {
+    let uses_docker_carrier = manifest["referenceControlCarrier"] == "docker-netns-fd";
+    if role == Role::Reference && !uses_docker_carrier {
+        return Ok(None);
+    }
     let origins = manifest["origins"]
         .as_array()
         .filter(|rows| rows.len() == 2)
@@ -167,7 +173,26 @@ fn origin_control(manifest: &Value) -> io::Result<ControlDialer> {
             "origin management endpoints must be distinct",
         ));
     }
-    Ok(Arc::new(move |destination| {
+    let native_namespace = if uses_docker_carrier {
+        let fd = std::env::var("BENCHMARK_ORIGIN_NETWORK_FD")
+            .ok()
+            .and_then(|value| value.parse::<RawFd>().ok())
+            .filter(|fd| *fd >= 3)
+            .ok_or_else(|| io::Error::other("missing owned Docker management namespace"))?;
+        let carrier = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        if !carrier.to_string_lossy().starts_with("net:[")
+            || carrier != std::fs::read_link("/proc/1/ns/net")?
+            || carrier == std::fs::read_link("/proc/self/ns/net")?
+        {
+            return Err(io::Error::other(
+                "invalid owned Docker management namespace",
+            ));
+        }
+        Some(fd)
+    } else {
+        None
+    };
+    Ok(Some(Arc::new(move |destination| {
         let allowed = endpoints.contains(&destination);
         Box::pin(async move {
             if !allowed {
@@ -176,7 +201,10 @@ fn origin_control(manifest: &Value) -> io::Result<ControlDialer> {
                     "origin management socket is outside the owned endpoints",
                 ));
             }
-            let stream = TcpStream::connect(destination).await?;
+            let stream = match native_namespace {
+                Some(fd) => native_origin_socket(fd, destination).await?,
+                None => TcpStream::connect(destination).await?,
+            };
             let local = stream.local_addr()?;
             if !matches!(local, SocketAddr::V4(value) if value.ip().is_private() && *value.ip() != CLIENT)
                 || stream.peer_addr()? != destination
@@ -187,7 +215,27 @@ fn origin_control(manifest: &Value) -> io::Result<ControlDialer> {
             }
             Ok(stream)
         })
-    }))
+    })))
+}
+
+async fn native_origin_socket(fd: RawFd, destination: SocketAddr) -> io::Result<TcpStream> {
+    let stream = tokio::task::spawn_blocking(move || {
+        // A short-lived thread owns the namespace switch. Tokio workers remain
+        // in the client network namespace; only this management socket leaves it.
+        std::thread::Builder::new()
+            .spawn(move || {
+                if unsafe { libc::setns(fd, libc::CLONE_NEWNET) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                std::net::TcpStream::connect_timeout(&destination, Duration::from_secs(3))
+            })?
+            .join()
+            .map_err(|_| io::Error::other("WSL management socket owner failed"))?
+    })
+    .await
+    .map_err(io::Error::other)??;
+    stream.set_nonblocking(true)?;
+    TcpStream::from_std(stream)
 }
 
 async fn execute(manifest: &Value, role: Role) -> io::Result<Value> {
@@ -227,11 +275,7 @@ async fn execute(manifest: &Value, role: Role) -> io::Result<Value> {
             .map_err(|_| io::Error::other("target port invalid"))?;
         destinations.push(Some(SocketAddr::from((ip, port))));
     }
-    let control_dialer = if role == Role::Vole {
-        Some(origin_control(manifest)?)
-    } else {
-        None
-    };
+    let control_dialer = origin_control(manifest, role)?;
     let mut report = role.receipt(manifest);
     let destinations = Arc::new(destinations);
     let tcp_records = Arc::new(Mutex::new(TcpReceipts::default()));
@@ -355,7 +399,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if arguments.len() != 2 {
-        return Err("usage: mac-full-reference MANIFEST OUTPUT".into());
+        return Err(concat!("usage: ", env!("CARGO_BIN_NAME"), " MANIFEST OUTPUT").into());
     }
     let (manifest, role) = input(&PathBuf::from(&arguments[0]))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -402,6 +446,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_reference_validates_the_owned_origin_control_carrier() {
+        assert!(matches!(
+            origin_control(&json!({}), Role::Reference),
+            Ok(None)
+        ));
+
+        let docker = json!({"referenceControlCarrier": "docker-netns-fd"});
+        let error = origin_control(&docker, Role::Reference).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "two owned origin management endpoints required"
+        );
+    }
 
     #[test]
     fn tcp_receipt_retention_does_not_limit_successful_connections() {

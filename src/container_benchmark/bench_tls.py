@@ -66,7 +66,7 @@ def _directory(path: Path, *, private: bool = True) -> None:
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or not _owned(info):
         raise ValueError("Apple TLS requires an owned directory without symlinks")
-    if private and stat.S_IMODE(info.st_mode) != 0o700:
+    if private and os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o700:
         raise ValueError("Apple TLS private directories require mode 0700")
 
 
@@ -78,7 +78,8 @@ def _read_private(path: Path) -> bytes:
         if (
             not stat.S_ISREG(info.st_mode)
             or not _owned(info)
-            or stat.S_IMODE(info.st_mode) != 0o600
+            or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600)
+            or getattr(info, "st_file_attributes", 0) & 0x400
             or info.st_size > 1024 * 1024
             or path.is_symlink()
         ):
@@ -122,7 +123,8 @@ def _lock(path: Path):
         if (
             not stat.S_ISREG(info.st_mode)
             or not _owned(info)
-            or stat.S_IMODE(info.st_mode) != 0o600
+            or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600)
+            or getattr(info, "st_file_attributes", 0) & 0x400
             or path.is_symlink()
         ):
             raise ValueError("Apple TLS cache lock is not private and owned")
@@ -361,15 +363,25 @@ def _generate(directory: Path, names: list[str], key: str) -> None:
     _inspect(directory, names, key)
 
 
-def stage_tls(root: Path, names: Sequence[str]) -> dict:
+def stage_tls(
+    root: Path, names: Sequence[str], *, cache_root: Path | None = None
+) -> dict:
     """Stage cached origin/MITM identities; the origin CA key stays in the cache."""
     root = Path(root)
+    if os.name == "nt":
+        from .windows_private import private_windows_path, private_windows_root
+
+        root = private_windows_path(root)
+        cache_root = private_windows_path(
+            cache_root or private_windows_root() / "tls-cache"
+        )
+    else:
+        cache_root = cache_root or CACHE_ROOT
     _directory(root, private=False)
     names = _names(names)
     key = hashlib.sha256(
         json.dumps(names, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    cache_root = CACHE_ROOT
     cache_root.parent.mkdir(parents=True, exist_ok=True)
     _directory(cache_root.parent, private=False)
     cache_root.mkdir(mode=0o700, exist_ok=True)

@@ -1,11 +1,12 @@
 //! Owned origin management and bounded monotonic clock mapping.
 //! Management TCP never contributes to business counters.
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     net::{SocketAddr, SocketAddrV4},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -65,9 +66,7 @@ fn same_parent_paths(manifest: &Value) -> io::Result<Option<(PathBuf, PathBuf)>>
     );
     let normal_absolute = |path: &Path| {
         path.is_absolute()
-            && path
-                .components()
-                .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+            && path.components().all(local_path_component)
             && path.file_name().is_some()
     };
     if !normal_absolute(&target)
@@ -80,6 +79,53 @@ fn same_parent_paths(manifest: &Value) -> io::Result<Option<(PathBuf, PathBuf)>>
         ));
     }
     Ok(Some((target, output)))
+}
+
+fn local_path_component(component: Component<'_>) -> bool {
+    #[cfg(windows)]
+    if let Component::Prefix(prefix) = component {
+        return matches!(
+            prefix.kind(),
+            std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+        );
+    }
+    matches!(component, Component::RootDir | Component::Normal(_))
+}
+
+#[cfg(unix)]
+fn private_barrier_directory(metadata: &fs::Metadata) -> bool {
+    // SAFETY: geteuid only reads this process's effective user identity.
+    let uid = unsafe { libc::geteuid() };
+    metadata.is_dir()
+        && !metadata.file_type().is_symlink()
+        && metadata.uid() == uid
+        && metadata.mode() & 0o022 == 0
+}
+
+#[cfg(windows)]
+fn private_barrier_directory(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    // A run-scoped Windows directory has its ACL applied by the harness.
+    metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
+#[cfg(windows)]
+fn barrier_file_identity(file: &fs::File) -> io::Result<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file handle remains live and the information buffer is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+    ))
 }
 
 /// Publish a scheduling declaration after preparation, before any load owner.
@@ -104,12 +150,7 @@ pub(crate) fn measurement_barrier(
         .parent()
         .ok_or_else(|| error("measurement barrier parent missing"))?;
     let metadata = fs::symlink_metadata(parent)?;
-    // SAFETY: geteuid only reads this process's effective user identity.
-    let uid = unsafe { libc::geteuid() };
-    if !metadata.is_dir()
-        || metadata.file_type().is_symlink()
-        || metadata.uid() != uid
-        || metadata.mode() & 0o022 != 0
+    if !private_barrier_directory(&metadata)
         || parent.canonicalize()?
             != output
                 .parent()
@@ -137,16 +178,20 @@ pub(crate) fn measurement_barrier(
             .as_u64()
             .ok_or_else(|| error("measurement barrier timestamp unavailable"))?
     ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&temporary)?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut file = options.write(true).create_new(true).open(&temporary)?;
+    #[cfg(unix)]
     let identity = file.metadata()?;
+    #[cfg(windows)]
+    let identity = barrier_file_identity(&file)?;
     let published = (|| {
         file.write_all(&bytes)?;
         file.sync_all()?;
+        #[cfg(unix)]
         if file.metadata()?.mode() & 0o777 != 0o600 {
             return Err(error("measurement barrier file is not private 0600"));
         }
@@ -155,6 +200,7 @@ pub(crate) fn measurement_barrier(
     drop(file);
     // Remove only the exact newly created temporary inode. Never remove or
     // replace a pre-existing target, including after a failed publication.
+    #[cfg(unix)]
     let cleanup = match fs::symlink_metadata(&temporary) {
         Ok(metadata) if metadata.dev() == identity.dev() && metadata.ino() == identity.ino() => {
             fs::remove_file(&temporary)
@@ -162,6 +208,20 @@ pub(crate) fn measurement_barrier(
         Ok(_) => Err(error("measurement barrier temporary identity changed")),
         Err(error) => Err(error),
     };
+    #[cfg(windows)]
+    let cleanup = (|| {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        let found = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&temporary)?;
+        if barrier_file_identity(&found)? != identity {
+            return Err(error("measurement barrier temporary identity changed"));
+        }
+        fs::remove_file(&temporary)
+    })();
     published?;
     cleanup?;
     Ok(record)
@@ -435,7 +495,7 @@ pub(crate) struct ClockBoundaryEndpoints {
 }
 
 impl ClockBoundaryEndpoints {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn new(hit: SocketAddrV4, miss: SocketAddrV4) -> io::Result<Self> {
         let local = std::net::Ipv4Addr::LOCALHOST;
         if *hit.ip() != local
@@ -720,20 +780,29 @@ mod tests {
 
     #[test]
     fn measurement_barrier_cannot_target_output_or_an_external_parent() {
-        for path in [
-            "/owned/result.json",
-            "/external/barrier.json",
-            "/owned/../barrier.json",
-            "relative.json",
-        ] {
-            let manifest = json!({"outputFile":"/owned/result.json","measurementBarrierFile":path});
+        let (output, valid, foreign, traverse) = if cfg!(windows) {
+            (
+                "C:/owned/result.json",
+                "C:/owned/measurement-barrier.json",
+                "D:/external/barrier.json",
+                "C:/owned/../barrier.json",
+            )
+        } else {
+            (
+                "/owned/result.json",
+                "/owned/measurement-barrier.json",
+                "/external/barrier.json",
+                "/owned/../barrier.json",
+            )
+        };
+        for path in [output, foreign, traverse, "relative.json"] {
+            let manifest = json!({"outputFile":output,"measurementBarrierFile":path});
             assert!(same_parent_paths(&manifest).is_err());
         }
         assert!(
-            same_parent_paths(&json!({"outputFile":"/owned/result.json",
-            "measurementBarrierFile":"/owned/measurement-barrier.json"}))
-            .unwrap()
-            .is_some()
+            same_parent_paths(&json!({"outputFile":output,"measurementBarrierFile":valid}))
+                .unwrap()
+                .is_some()
         );
     }
 

@@ -15,6 +15,36 @@ from container_benchmark.interop import xray_interop as xray
 
 
 class XrayInteropTests(unittest.TestCase):
+    def test_wired_android_grants_only_published_origin_services(self):
+        from container_benchmark import android_wired_peer, mac_full_inputs
+
+        hit = mac_full_inputs.DEFAULT_PORTS
+        miss = hit | dict(
+            control=28210, plain=28211, tlsH1=28212, tlsH2=28213, udpBase=28400
+        )
+        alias = "192.168.8.242"
+        case = {
+            "published_origin_services": [
+                (alias, proto, ports)
+                for _, proto, ports in android_wired_peer._business_services(
+                    {"hit": hit, "miss": miss}, 64
+                )
+            ]
+        }
+        rules = xray.freedom_outbound(["192.168.66.10", "192.168.66.11"], cases=[case])[
+            "settings"
+        ]["finalRules"]
+        self.assertEqual(rules[0]["ip"], ["192.168.66.10/32", "192.168.66.11/32"])
+        self.assertEqual(
+            {(r["network"], r["port"]) for r in rules if r["ip"] == [alias + "/32"]},
+            {
+                ("tcp", "28201,28202,28203"),
+                ("tcp", "28211,28212,28213"),
+                ("udp", "28300-28363"),
+                ("udp", "28400-28463"),
+            },
+        )
+
     def test_cases_cover_only_current_native_listener_gaps(self):
         selected = xray.cases(["ss", "trojan", "vless"])
         self.assertEqual(len(selected), 21)

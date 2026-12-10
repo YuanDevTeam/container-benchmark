@@ -1,5 +1,6 @@
 import unittest
 from copy import deepcopy
+from functools import partial
 from types import SimpleNamespace
 
 from container_benchmark.mac_full_acceptance import (
@@ -17,6 +18,7 @@ from container_benchmark.mac_full_plan import (
     LINUX_PACKET_PATH,
     MEMORY_LIMIT_BYTES,
     PACKET_PATH,
+    WINDOWS_PACKET_PATH,
     WORKLOAD_VERSION,
     bind_manifest,
     manifest_for_profile,
@@ -271,9 +273,9 @@ def reference_for(manifest, mbps=650):
     return reference
 
 
-def closed_relative_stage(manifest):
+def closed_relative_stage(manifest, count=2, *, close_early=True):
     ledger = CandidateLedger()
-    for index in (1, 2):
+    for index in range(1, count + 1):
         ledger.add(
             manifest,
             {
@@ -284,7 +286,7 @@ def closed_relative_stage(manifest):
                 "runKind": "production-optimization",
                 "closedWindow": {
                     "scopeSHA256": scope_digest(manifest),
-                    "reportSHA256": "b" * 64,
+                    "reportSHA256": f"{100 + index:064x}",
                     "runID": f"run-{index}",
                     "fullWindow": True,
                     "inputValid": True,
@@ -293,10 +295,33 @@ def closed_relative_stage(manifest):
                 },
             },
         )
-    return ledger.close_strict(manifest, reason="two independent approaches closed")
+    stage = ledger.policy(manifest)
+    if close_early and not stage["eligible"]:
+        return ledger.close_strict(manifest, reason="independent approaches closed")
+    return stage
 
 
 class MacFullAcceptanceTests(unittest.TestCase):
+    def test_windows_requires_native_vpn_identity_without_memory_budget(self):
+        manifest = example_manifest(packet_path=WINDOWS_PACKET_PATH)
+        evidence = closed_evidence(manifest)
+        evidence["identity"].update(
+            platform="Windows",
+            packetPath=WINDOWS_PACKET_PATH,
+            freshProvider=True,
+            freshSessionHost=True,
+            vpnSessionContinuous=True,
+            nativeExecutionVerified=True,
+        )
+        evidence["lifecycle"]["coreExited"] = True
+        evidence.pop("memory")
+        result = assess_window(manifest, evidence)
+        self.assertEqual(result["status"], "PASS_DEFAULT")
+        self.assertEqual(result["gates"]["memory"]["status"], "NOT_APPLICABLE")
+        self.assertIsNone(result["gates"]["memory"]["gateMet"])
+        evidence["identity"]["vpnSessionContinuous"] = False
+        self.assertEqual(assess_window(manifest, evidence)["status"], "FAIL")
+
     def test_forty_percent_throughput_requires_closed_stage_in_both_modes(self):
         for mode in ("js", "mixed"):
             with self.subTest(mode=mode):
@@ -326,6 +351,113 @@ class MacFullAcceptanceTests(unittest.TestCase):
                         manifest, evidence, reference=reference, stage=policy
                     )["accepted"]
                 )
+
+    def test_tenth_closed_candidate_enables_throughput_only_on_uwp_and_android(self):
+        from container_benchmark.mac_full_plan import ANDROID_PACKET_PATH
+
+        for path, mode in (
+            (WINDOWS_PACKET_PATH, "js"),
+            (WINDOWS_PACKET_PATH, "mixed"),
+            (ANDROID_PACKET_PATH, "js"),
+            (ANDROID_PACKET_PATH, "mixed"),
+        ):
+            with self.subTest(mode=mode, path=path):
+                manifest = example_manifest(mode, packet_path=path)
+                evidence = closed_evidence(manifest, http_cell_bytes=140625000)
+                evidence["identity"].update(
+                    platform="Android" if path == ANDROID_PACKET_PATH else "Windows",
+                    packetPath=path,
+                    freshVPNProcess=True,
+                    freshProvider=True,
+                    freshSessionHost=True,
+                    vpnSessionContinuous=True,
+                    nativeExecutionVerified=True,
+                )
+                evidence["lifecycle"]["coreExited"] = True
+                for cell in evidence["udpCells"]:
+                    cell.update(
+                        uniqueValidReceivedPackets=156250,
+                        activeUniqueValidReceivedPackets=156250,
+                        activeUniqueValidBytes=156250 * 1200,
+                    )
+                ref = reference_for(manifest, 650)
+                assess = partial(assess_window, manifest, evidence, reference=ref)
+                open_stage = closed_relative_stage(manifest, 9, close_early=False)
+                self.assertEqual(
+                    assess(stage=open_stage)["performance"]["relative"]["status"],
+                    "STAGE_NOT_ELIGIBLE",
+                )
+                early = closed_relative_stage(manifest, 9)
+                relative = assess(stage=early)["performance"]["relative"]
+                self.assertEqual(relative["status"], "FAIL")
+                self.assertEqual(relative["minimumEffectiveMbps"], 390)
+                self.assertEqual(relative["maximumWeightedUDPLoss"], 0.028)
+                self.assertFalse(
+                    assess(
+                        stage=early
+                        | {"optimizationCandidateCount": 10, "eligible": True}
+                    )["accepted"]
+                )
+                full = closed_relative_stage(manifest, 10, close_early=False)
+                self.assertIsNone(full["closure"])
+                self.assertTrue(full["eligible"])
+                self.assertFalse(full["limitReached"])
+                result = assess(stage=full)
+                self.assertEqual(result["metrics"]["effectiveGoodputMbps"], 325)
+                self.assertEqual(result["metrics"]["udpLossRate"], 0.60)
+                self.assertEqual(result["status"], "PASS_RELATIVE")
+                self.assertEqual(
+                    result["reference"]["relativePolicy"],
+                    ("android" if path == ANDROID_PACKET_PATH else "windows")
+                    + "-10-throughput-only-v1",
+                )
+                self.assertEqual(
+                    result["performance"]["relative"]["minimumEffectiveMbps"], 325
+                )
+                self.assertIsNone(
+                    result["performance"]["relative"]["maximumWeightedUDPLoss"]
+                )
+                self.assertTrue(result["referenceRequired"])
+                for count in (11, 12, 19, 20):
+                    with self.subTest(count=count):
+                        later = closed_relative_stage(
+                            manifest, count, close_early=False
+                        )
+                        self.assertEqual(later["limitReached"], count == 20)
+                        self.assertEqual(assess(stage=later)["status"], "PASS_RELATIVE")
+                self.assertFalse(assess(stage=full, reference=None)["accepted"])
+                self.assertFalse(
+                    assess(stage=full, reference=ref | {"windowID": "unrelated::js"})[
+                        "accepted"
+                    ]
+                )
+                cell = evidence["httpCells"][0]
+                cell["verifiedFinalActiveBytes"] -= 1
+                self.assertFalse(assess(stage=full)["accepted"])
+                cell["verifiedFinalActiveBytes"] += 1
+                evidence["udpCells"][0]["sourceValid"] = False
+                self.assertFalse(assess(stage=full)["accepted"])
+
+    def test_non_windows_ten_candidates_do_not_automatically_close_the_stage(self):
+        for packet_path in (PACKET_PATH, LINUX_PACKET_PATH):
+            with self.subTest(packet_path=packet_path):
+                manifest = example_manifest(packet_path=packet_path)
+                stage = closed_relative_stage(manifest, 10, close_early=False)
+                self.assertFalse(stage["eligible"])
+                self.assertFalse(stage["strictStageEnded"])
+
+    def test_mac_keeps_udp_relative_gate_after_twenty_candidates(self):
+        manifest = example_manifest()
+        result = assess_window(
+            manifest,
+            closed_evidence(manifest),
+            reference=reference_for(manifest),
+            stage=closed_relative_stage(manifest, 20),
+        )
+        self.assertEqual(result["reference"]["relativeMinimumMbps"], 390)
+        self.assertEqual(
+            result["performance"]["relative"]["maximumWeightedUDPLoss"], 0.028
+        )
 
     def test_forty_percent_loss_is_proportional_with_an_inclusive_boundary(self):
         for mode in ("js", "mixed"):

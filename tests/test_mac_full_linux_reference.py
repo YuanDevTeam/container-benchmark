@@ -1,8 +1,9 @@
 """Resource-free Linux comparison contracts and provenance checks."""
 
+import tomllib
 import unittest
 from copy import deepcopy
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 
 from container_benchmark import mac_full_linux_reference as subject
@@ -11,6 +12,64 @@ from container_benchmark.mac_http_h2_source import REGISTRY, VERSION
 
 
 class LinuxReferenceTests(unittest.TestCase):
+    def test_split_origin_udp_receipt_requires_the_observed_branch_port_and_rule(self):
+        ip = "192.168.8.242"
+        payload = f"((Network,udp),(IPCIDR,{ip}/32),(DstPort,28400-28463))"
+        manifest = {
+            "targets": [{"cnBranch": "miss", "ipv4": ip, "host": "miss.example"}],
+            "origins": [{"cnBranch": "miss", "udpBasePort": 28400}],
+            "udpBasePort": 28300,
+            "fullFlows": [
+                {
+                    "family": "udp",
+                    "flow": 60,
+                    "cnBranch": "miss",
+                    "associationDestinations": 64,
+                }
+            ],
+            "proxyNodeName": "peer",
+            "portRoutingWitnesses": {
+                "udp": {"miss": {"rule": "AND", "rulePayload": payload}}
+            },
+        }
+        connection = {
+            "metadata": {
+                "sourceIP": subject.CLIENT_ADDRESS,
+                "sourcePort": 54060,
+                "network": "udp",
+                "destinationIP": ip,
+                "destinationPort": 28463,
+            },
+            "chains": ["peer", "OTHER"],
+            "rule": "AND",
+            "rulePayload": payload.replace("),(", ") && ("),
+        }
+        self.assertTrue(subject._routing_connection(manifest, connection)["valid"])
+        connection["rulePayload"] = connection["rulePayload"].replace("28400", "28300")
+        self.assertFalse(subject._routing_connection(manifest, connection)["valid"])
+        connection["metadata"]["destinationPort"] = 28300
+        self.assertIsNone(subject._routing_connection(manifest, connection))
+
+    def test_reference_manifest_stages_guest_paths_on_a_windows_host(self):
+        original = {"runID": "test-run", "windowID": "direct::mixed"}
+        with patch.object(subject, "NATIVE_RUNTIME_ROOT", PureWindowsPath(r"\run")):
+            prepared = subject._reference_guest_manifest(
+                original, guest_mount="/run/benchmark/reference"
+            )
+        self.assertRegex(
+            prepared["outputFile"], r"^/run/mac-full-reference-.+/driver\.json$"
+        )
+        self.assertRegex(
+            prepared["measurementBarrierFile"],
+            r"^/run/mac-full-reference-.+/prepared\.json$",
+        )
+
+    def test_cargo_package_matches_the_staged_load_generator(self):
+        manifest = tomllib.loads((subject.FIXTURE / "Cargo.toml.in").read_text())
+        name = manifest["package"]["name"]
+        self.assertEqual(name, "vole-load-generator")
+        self.assertEqual(subject.LOAD_GENERATOR_ARTIFACT, f"artifacts/{name}")
+
     def test_binding_rejects_even_matching_legacy_vendor_records(self):
         selected = {"kind": "vendor", "version": VERSION, "source": None}
         reference = {

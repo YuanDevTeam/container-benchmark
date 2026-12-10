@@ -6,7 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, call, patch, sentinel
 
-from container_benchmark import mac_full_peer, server_vm_files
+from container_benchmark import mac_full_peer, server_vm_files, windows_uwp_compound
 from container_benchmark import mac_full_runtime as subject
 from container_benchmark.server_vm import ServerGuest
 
@@ -333,6 +333,62 @@ class MacFullRuntimeOwnerTests(unittest.TestCase):
 
 
 class MacFullRouteObserverTests(unittest.TestCase):
+    def test_windows_captures_short_lived_h1_other_before_active(self):
+        manifest = route_manifest()
+        documents = route_documents(manifest)
+        missing = ("negative.load.test", 28202)
+        elapsed_ms = 0
+        observer = windows_uwp_compound.WindowsRouteObserver(manifest)
+        observer.stop = Mock()
+        observer.stop.is_set.side_effect = lambda: elapsed_ms >= 400
+
+        def advance(seconds):
+            nonlocal elapsed_ms
+            elapsed_ms += round(seconds * 1000)
+
+        def sample(resource):
+            if resource == "rules" or 40 <= elapsed_ms <= 110:
+                return documents[resource]
+            return {
+                "connections": [
+                    row
+                    for row in documents["connections"]["connections"]
+                    if (row["metadata"]["host"], row["metadata"]["destinationPort"])
+                    != missing
+                ]
+            }
+
+        observer.stop.wait.side_effect = advance
+        with patch.object(observer, "_get", side_effect=sample):
+            observer._observe()
+        self.assertIn("https-h1-miss", observer.record["actualWitnesses"])
+        self.assertEqual(
+            observer.record["actualWitnesses"], observer.record["requiredWitnesses"]
+        )
+        self.assertLessEqual(elapsed_ms, 110)
+
+    def test_windows_keeps_both_query_deadlines_clear_of_active(self):
+        manifest = route_manifest()
+        barrier = dict(
+            runID=manifest["runID"],
+            windowID=manifest["windowID"],
+            activeStartUnixNS=2_100_000_000,
+            uncertaintyNS=10_000_000,
+        )
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "barrier.json"
+            path.touch()
+            manifest["measurementBarrierFile"] = str(path)
+            observer = windows_uwp_compound.WindowsRouteObserver(manifest)
+            with (
+                patch.object(subject.mac_driver, "_json", return_value=barrier),
+                patch.object(subject.time, "time_ns", return_value=990_000_000),
+                patch.object(observer, "_get") as query,
+            ):
+                observer._observe()
+        query.assert_not_called()
+        self.assertEqual(observer.record["samples"], 0)
+
     def test_all_six_http_and_sixteen_udp_sources_stop_after_two_controller_calls(self):
         manifest = route_manifest()
         observer = observer_without_resources(manifest, route_documents(manifest))
@@ -349,6 +405,51 @@ class MacFullRouteObserverTests(unittest.TestCase):
         self.assertEqual(observer.record["samples"], 1)
         self.assertEqual(observer.stop.waits, [])
         self.assertEqual(observer.record["lastQueryFinishedUnixNS"], 1000)
+
+    def test_shared_origin_uses_port_and_sniffed_host_for_branch_witness(self):
+        manifest = route_manifest()
+        address = "10.23.1.2"
+        bases = {"hit": 28300, "miss": 28400}
+        manifest["origins"] = [
+            {"cnBranch": branch, "ipv4": address, "udpBasePort": base}
+            for branch, base in bases.items()
+        ]
+        witnesses = {
+            family: {
+                branch: {"rule": "AND", "rulePayload": f"{family}-{branch}"}
+                for branch in bases
+            }
+            for family in ("http", "udp")
+        }
+        manifest["portRoutingWitnesses"] = witnesses
+        documents = route_documents(manifest)
+        rows = documents["connections"]["connections"]
+        targets = manifest["targets"]
+        for target, row in zip(targets, rows[: len(targets)], strict=True):
+            row["metadata"]["sniffHost"] = target["host"]
+            row.update(witnesses["http"][target["cnBranch"]])
+        for flow, row in zip(manifest["fullFlows"], rows[len(targets) :], strict=True):
+            branch = flow["cnBranch"]
+            row["metadata"].update(
+                host=manifest["businessHostnames"]["miss"],
+                destinationIP=address,
+                destinationPort=bases[branch] + flow["flow"] % 64,
+            )
+            row.update(witnesses["udp"][branch])
+
+        observer = observer_without_resources(manifest, documents)
+        observer._observe()
+        self.assertTrue(observer.record["witnessesComplete"])
+
+        rows[0]["metadata"]["sniffHost"] = ""
+        rows[-1]["metadata"]["destinationPort"] = bases["hit"]
+        observer = observer_without_resources(manifest, documents)
+        observer._observe()
+        self.assertNotIn(targets[0]["name"], observer.record["actualWitnesses"])
+        self.assertNotIn(
+            f"udp-{manifest['fullFlows'][-1]['flow']}",
+            observer.record["actualWitnesses"],
+        )
 
 
 class MacFullAttachedObservationsTests(unittest.TestCase):

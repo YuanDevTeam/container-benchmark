@@ -6,15 +6,17 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     io,
-    mem::MaybeUninit,
-    net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket},
-    os::fd::AsFd,
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::{io::unix::AsyncFd, net::UdpSocket, sync::mpsc, task::JoinHandle};
+#[cfg(unix)]
+use std::{mem::MaybeUninit, net::UdpSocket as StdUdpSocket, os::fd::AsFd};
+#[cfg(unix)]
+use tokio::io::unix::AsyncFd;
+use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -137,14 +139,19 @@ impl UdpSendScratch {
 #[derive(Clone)]
 pub(crate) struct UdpSender {
     sockets: Arc<BTreeMap<SocketAddr, Arc<UdpSocket>>>,
-    transmit: Option<(SocketAddr, Arc<AsyncFd<StdUdpSocket>>)>,
+    transmit: Option<(SocketAddr, Arc<TransmitSocket>)>,
     sent: Arc<AtomicU64>,
     stop: CancellationToken,
     raw: Arc<OnceLock<RawWindow>>,
     destinations: Option<Arc<BoundDestinations>>,
 }
 pub(crate) type BoundDestinations = BTreeMap<SocketAddr, BTreeSet<SocketAddr>>;
+#[cfg(unix)]
+type TransmitSocket = AsyncFd<StdUdpSocket>;
+#[cfg(windows)]
+type TransmitSocket = socket2::Socket;
 
+#[cfg(unix)]
 pub(crate) fn monotonic_ns() -> Option<u64> {
     let mut time = MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: clock_gettime initializes the supplied timespec on success.
@@ -159,6 +166,27 @@ pub(crate) fn monotonic_ns() -> Option<u64> {
     seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
 }
 
+#[cfg(windows)]
+pub(crate) fn monotonic_ns() -> Option<u64> {
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+
+    static FREQUENCY: OnceLock<Option<u64>> = OnceLock::new();
+    let frequency = (*FREQUENCY.get_or_init(|| {
+        let mut frequency = 0_i64;
+        // SAFETY: QueryPerformanceFrequency writes one i64 into this live slot.
+        (unsafe { QueryPerformanceFrequency(&mut frequency) } != 0 && frequency > 0)
+            .then_some(frequency as u64)
+    }))?;
+    let mut ticks = 0_i64;
+    // SAFETY: QueryPerformanceCounter writes one i64 into this live slot.
+    if unsafe { QueryPerformanceCounter(&mut ticks) } == 0 || ticks < 0 {
+        return None;
+    }
+    u64::try_from(u128::from(ticks as u64) * 1_000_000_000 / u128::from(frequency)).ok()
+}
+
 impl UdpSender {
     /// One owned duplicate of this job's existing source socket, never all sockets.
     pub(crate) fn bind_transmit_to_current_runtime(&self, source: SocketAddr) -> io::Result<Self> {
@@ -171,16 +199,26 @@ impl UdpSender {
             .sockets
             .get(&source)
             .ok_or_else(|| io::Error::other("native UDP source is not owned"))?;
-        let owned = socket.as_fd().try_clone_to_owned()?;
-        let duplicate = StdUdpSocket::from(owned);
-        if duplicate.local_addr()? != source {
-            return Err(io::Error::other("native UDP duplicate source changed"));
-        }
-        // SAFETY: AsyncFd exclusively owns this stable nonblocking duplicate.
-        // The original descriptor and its receive registration are not changed.
-        let transmit =
-            unsafe { AsyncFd::register_with_interest(duplicate, tokio::io::Interest::WRITABLE) }
-                .map_err(io::Error::from)?;
+        #[cfg(unix)]
+        let transmit = {
+            let duplicate = StdUdpSocket::from(socket.as_fd().try_clone_to_owned()?);
+            if duplicate.local_addr()? != source {
+                return Err(io::Error::other("native UDP duplicate source changed"));
+            }
+            // SAFETY: AsyncFd exclusively owns this stable nonblocking duplicate.
+            // The original descriptor and its receive registration are not changed.
+            unsafe { AsyncFd::register_with_interest(duplicate, tokio::io::Interest::WRITABLE) }?
+        };
+        #[cfg(windows)]
+        let transmit = {
+            let duplicate = socket2::SockRef::from(socket.as_ref()).try_clone()?;
+            if duplicate.local_addr()?.as_socket() != Some(source) {
+                return Err(io::Error::other("native UDP duplicate source changed"));
+            }
+            // A duplicated WinSock handle shares the underlying IOCP association.
+            // The duplicate sends; the original Tokio registration supplies readiness.
+            duplicate
+        };
         Ok(Self {
             transmit: Some((source, Arc::new(transmit))),
             ..self.clone()
@@ -195,14 +233,27 @@ impl UdpSender {
     ) -> io::Result<(usize, Option<u64>)> {
         match &self.transmit {
             Some((bound, transmit)) if *bound == source => {
-                transmit
+                #[cfg(unix)]
+                let result = transmit
                     .async_io(tokio::io::Interest::WRITABLE, |socket| {
                         // Discard timestamps for unsuccessful syscall attempts.
                         let before = if OBSERVE { monotonic_ns() } else { None };
                         let length = socket.send_to(payload, destination)?;
                         Ok((length, before))
                     })
-                    .await
+                    .await;
+                #[cfg(windows)]
+                let result = self
+                    .sockets
+                    .get(&source)
+                    .ok_or_else(|| io::Error::other("native UDP source is not owned"))?
+                    .async_io(tokio::io::Interest::WRITABLE, || {
+                        let before = if OBSERVE { monotonic_ns() } else { None };
+                        let length = transmit.send_to(payload, &destination.into())?;
+                        Ok((length, before))
+                    })
+                    .await;
+                result
             }
             Some(_) => Err(io::Error::other(
                 "native UDP transmit source differs from owned registration",
@@ -344,7 +395,7 @@ impl UdpIo {
             .iter()
             .map(|flow| {
                 (
-                    SocketAddr::from((flow.client_ipv4, 54000 + flow.flow as u16)),
+                    flow.source(),
                     RawFlow {
                         flow: flow.flow,
                         up: flow.direction == "up",
@@ -405,7 +456,7 @@ impl Owner {
         Self::bind_with(client, ports, raw_measurement, None, UdpSocket::bind).await
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) async fn bind_scoped(
         client: Ipv4Addr,
         destinations: BoundDestinations,
@@ -437,12 +488,17 @@ impl Owner {
     where
         F: Future<Output = io::Result<UdpSocket>>,
     {
+        let source_base = if cfg!(windows) {
+            crate::full_udp::WINDOWS_SOURCE_BASE
+        } else {
+            crate::full_udp::LEGACY_SOURCE_BASE
+        };
         if client != Ipv4Addr::new(198, 18, 0, 2)
             || ports.is_empty()
             || ports.len() > 16
             || ports
                 .iter()
-                .any(|port| *port != 53000 && !(54000..54064).contains(port))
+                .any(|port| *port != 53000 && !(source_base..source_base + 64).contains(port))
         {
             return Err(io::Error::other(
                 "native UDP fixture requires the actual owned TUN address and bounded ports",
@@ -548,7 +604,11 @@ impl Owner {
             .all(|row| row["joined"] == true && row["error"].is_null());
         let addresses: Vec<_> = self.addresses.iter().map(ToString::to_string).collect();
         let kind = if self.interface_scoped {
-            "macos-utun-bound-udp-sockets"
+            if cfg!(windows) {
+                "windows-uwp-bound-udp-sockets"
+            } else {
+                "macos-utun-bound-udp-sockets"
+            }
         } else {
             "linux-native-udp-sockets"
         };
@@ -679,7 +739,7 @@ mod deadline_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod owned_transmit_lifecycle_tests {
     use super::*;
     use std::os::fd::AsRawFd;

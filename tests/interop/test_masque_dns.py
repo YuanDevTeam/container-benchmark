@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 from container_benchmark.interop import masque_interop as masque
 from container_benchmark.paths import FIXTURE_ROOT
@@ -21,8 +21,8 @@ dns = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(dns)
 
 
-def query(kind=1, edns=False):
-    name = b"".join(bytes([len(label)]) + label for label in dns.DOMAIN.split(b"."))
+def query(kind=1, edns=False, domain=dns.DOMAIN):
+    name = b"".join(bytes([len(label)]) + label for label in domain.split(b"."))
     return (
         struct.pack("!6H", 7, 0x100, 1, 0, 0, int(edns))
         + name
@@ -33,6 +33,54 @@ def query(kind=1, edns=False):
 
 
 class MasqueDnsTests(unittest.TestCase):
+    def test_android_publishes_the_h3_carrier_separately_from_node_dns(self):
+        from container_benchmark.android_udp_publication import peer_udp_carrier
+        from container_benchmark.port_budget import masque_dns_port
+        from container_benchmark.pressure_catalog import catalogue
+
+        profiles = catalogue()
+        for name in ("masque-h3-l4proxy-dns", "masque-h3-ip-dns", "masque-h2-ip-dns"):
+            with self.subTest(profile=name):
+                profile = profiles[name]
+                port = profile.case["port"]
+                dns_port = masque_dns_port(profile.case)
+                via_h2 = profile.case.get("network") == "h2"
+                ingress = {
+                    "tcp": sorted({dns_port, port} if via_h2 else {dns_port}),
+                    "udp": sorted({dns_port} if via_h2 else {dns_port, port}),
+                }
+                self.assertEqual(
+                    peer_udp_carrier(profile, ingress), None if via_h2 else port
+                )
+                dns_only = {"tcp": [dns_port], "udp": [dns_port]}
+                self.assertIsNone(peer_udp_carrier(profile, dns_only))
+
+    def test_android_peer_counts_only_its_own_delivered_node_dns_answers(self):
+        name = "miss.masque-witness.invalid"
+        answers = {"hit.masque-witness.invalid": "192.168.65.20", name: "192.168.65.21"}
+        server = "192.168.65.22"
+        packet = query(domain=name.encode())
+        for transport, source in (("tcp", server), ("udp", "192.0.2.2")):
+            with self.subTest(transport=transport), patch.object(dns, "_snapshot"):
+                oracle = dns.AndroidPressureOracle(
+                    {
+                        "listen": server,
+                        "port": 24553,
+                        "expected_peer": source,
+                        "witness": "/work/peer/android-node-dns-witness.json",
+                        "answers": answers,
+                        "transport": transport,
+                    }
+                )
+                self.assertIsNone(oracle.respond(packet, "192.168.65.1", transport))
+                self.assertIsNone(oracle.respond(query(), source, transport))
+                reply = oracle.respond(packet, source, transport)
+                self.assertEqual(reply[-4:], socket.inet_aton(answers[name]))
+                row = oracle.counters["names"][name]
+                self.assertEqual((row["a_queries"], row["a_answers"]), (1, 0))
+                oracle.delivered(packet)
+                self.assertEqual((row["a_answers"], row["source_matches"]), (1, 1))
+
     def test_reserved_answer_accepts_edns_and_returns_aaaa_nodata(self):
         answer = dns.answer_packet(query(edns=True), "192.0.2.20")
         self.assertEqual(struct.unpack("!6H", answer[:12]), (7, 0x8180, 1, 1, 0, 0))

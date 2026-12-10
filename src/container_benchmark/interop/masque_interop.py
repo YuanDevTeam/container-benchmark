@@ -219,11 +219,12 @@ def build(guest, root, identity):
     (root / "go.tar.gz").unlink()
 
 
-def _keys(root):
+def _keys(root, *, run=None):
+    run = run or subprocess.run
     directory = root / "peer"
     for side in ("server", "client"):
         key = directory / ("masque-" + side + ".pem")
-        subprocess.run(
+        run(
             [
                 "openssl",
                 "ecparam",
@@ -245,7 +246,7 @@ def _keys(root):
         )
         for public, suffix in outputs:
             output = directory / ("masque-" + side + "-" + suffix + ".der")
-            subprocess.run(
+            run(
                 [
                     "openssl",
                     "ec",
@@ -265,7 +266,7 @@ def _keys(root):
         key.chmod(0o600)
         if side == "client":
             key.unlink()
-    subprocess.run(
+    run(
         [
             "openssl",
             "req",

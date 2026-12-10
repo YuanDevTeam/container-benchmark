@@ -6,6 +6,7 @@ import unittest
 from copy import deepcopy
 
 from container_benchmark.mac_full_collect import (
+    _windows_peer_cleanup,
     bind_window,
     collect,
     public_record,
@@ -23,6 +24,42 @@ from container_benchmark.mac_memory import (
     PROCESS_SCOPE,
 )
 from container_benchmark.pressure_catalog import Profile
+
+
+class WindowsPeerCleanupTests(unittest.TestCase):
+    def test_native_peer_uses_its_join_and_listener_receipts(self):
+        process = {
+            "pid": 4567,
+            "startTicks": 58804,
+            "listeners": [["172.24.63.250", 24510]],
+        }
+        close = {
+            "joined": True,
+            "exit_code": -15,
+            "exited_before_close": False,
+            "forced_signals": [],
+        }
+        peer = {
+            "snapshots": {
+                "before": {"processes": [process]},
+                "after": {"processes": [process]},
+            },
+            "environment": {
+                "server_cleanup": {
+                    "status": "STOPPED",
+                    "joined": True,
+                    "processes": [close],
+                }
+            },
+        }
+        self.assertTrue(_windows_peer_cleanup(peer))
+        peer["environment"]["server_cleanup"]["processes"] = [
+            close | {"forced_signals": [9]}
+        ]
+        self.assertFalse(_windows_peer_cleanup(peer))
+        peer["environment"]["server_cleanup"]["processes"] = [close]
+        peer["snapshots"]["after"]["processes"] = [process | {"startTicks": 59903}]
+        self.assertFalse(_windows_peer_cleanup(peer))
 
 
 def fixture():

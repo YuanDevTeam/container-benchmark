@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, io, net::Ipv4Addr, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-fn question(id: u16, host: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn question(id: u16, host: &str) -> io::Result<Vec<u8>> {
     let mut message = vec![0; 12];
     message[..2].copy_from_slice(&id.to_be_bytes());
     message[2] = 1;
@@ -43,7 +43,7 @@ fn name_end(bytes: &[u8], mut offset: usize) -> io::Result<usize> {
     Err(error("DNS name exceeds bound"))
 }
 
-fn answer(bytes: &[u8], id: u16, expected: Ipv4Addr) -> io::Result<()> {
+pub(crate) fn answer(bytes: &[u8], id: u16, expected: Ipv4Addr) -> io::Result<()> {
     if bytes.len() < 12
         || bytes[..2] != id.to_be_bytes()
         || bytes[2] & 0x80 == 0

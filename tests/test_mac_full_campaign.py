@@ -357,10 +357,11 @@ class CandidateCompletionTests(unittest.TestCase):
             )
         return owner, profiles, retained
 
-    def review(self, owner):
+    def review(self, owner, *, targets=None):
         active = owner.active_candidate
         transition = owner.ledger.state["candidates"][-1]
-        targets = transition["requiredRegression"]
+        if targets is None:
+            targets = transition["requiredRegression"]
         return {
             "schemaVersion": 1,
             "kind": "mac-full-candidate-completion-v1",
@@ -394,6 +395,130 @@ class CandidateCompletionTests(unittest.TestCase):
         return mac_full_campaign.apply_checkpoint_action(
             owner, "complete-candidate", proof, report=report
         )
+
+    def empty_regression_candidate(self):
+        plan, _ = simple_plan()
+        owner = Campaign(
+            plan,
+            build_identity="build-a",
+            source_freeze=SOURCE,
+            run_configuration=CONFIGURATION,
+        )
+        targets = sorted(owner.ledger.windows)
+
+        def record(key, *, passed, kind, suffix):
+            manifest = owner.ledger.windows[key]
+            assessment = synthetic_assessment(manifest, passed=passed)
+            assessment["measurementComplete"] = True
+            assessment["identity"].update(
+                coreSourceSHA256=digest(owner.source_freeze["core"]),
+                coreBinarySHA256=owner.configuration["binarySHA256"],
+                benchmarkSHA256=digest(owner.source_freeze["benchmark"]),
+            )
+            report = {
+                "runID": f"synthetic-{suffix}-{key}",
+                "preflightOnly": False,
+                "executionStatus": "MEASURED",
+                "acceptance": assessment,
+                "evidence": {"originAccounting": {"sealed": True}},
+            }
+            run_id, report_hash = owner._save_report(report, None)
+            owner.ledger.record(
+                key,
+                assessment,
+                build_identity=owner.ledger.state["currentBuildIdentity"],
+                run_kind=kind,
+                run_id=run_id,
+                report_sha256=report_hash,
+            )
+            if suffix == "first-candidate-attempt":
+                owner._count_closed_candidate(
+                    manifest, assessment, report, run_id, report_hash
+                )
+
+        for key in targets:
+            record(key, passed=False, kind="primary", suffix="primary")
+        owner.ledger.checkpoint()
+        transition = owner.begin_candidate(
+            build_identity="build-b",
+            source_freeze=SOURCE | {"core": {"commit": "f" * 40}},
+            run_configuration=CONFIGURATION | {"binarySHA256": "e" * 64},
+            candidate_id="shared-b",
+            change_sha256="b" * 64,
+            reason="synthetic shared production change",
+        )
+        self.assertEqual(transition["requiredRegression"], [])
+        record(
+            targets[0],
+            passed=False,
+            kind="retest",
+            suffix="first-candidate-attempt",
+        )
+        for key in targets:
+            record(key, passed=True, kind="retest", suffix="candidate-pass")
+        return owner, targets
+
+    def test_empty_regression_completes_with_all_real_same_build_window_proofs(self):
+        owner, targets = self.empty_regression_candidate()
+        before = owner.snapshot()
+        report = self.review(owner, targets=targets)
+        result = self.apply(owner, report)
+        self.assertEqual(result["finishedTargetWindowIDs"], targets)
+        self.assertFalse(result["candidateCreditGranted"])
+        self.assertFalse(result["sourceImpactQualificationGranted"])
+        self.assertIsNone(owner.active_candidate)
+        after = owner.snapshot()
+        for key in before.keys() - {"activeCandidate", "reviewedReportSHA256s"}:
+            self.assertEqual(before[key], after[key], key)
+
+    def test_empty_regression_rejects_pending_tasks_and_partial_coverage(self):
+        owner, targets = self.empty_regression_candidate()
+        report = self.review(owner, targets=targets)
+        owner.ledger.state["optimizationTasks"].append(targets[0])
+        with self.assertRaisesRegex(ValueError, "closed applicable round"):
+            self.apply(owner, report)
+        owner.ledger.state["optimizationTasks"].clear()
+        owner.ledger.state["currentPasses"].pop(targets[-1])
+        with self.assertRaisesRegex(ValueError, "current-build closed PASS"):
+            self.apply(owner, report)
+
+    def test_empty_regression_rejects_source_drift_and_missing_attribution(self):
+        owner, targets = self.empty_regression_candidate()
+        report = self.review(owner, targets=targets)
+        original = owner.source_freeze
+        owner.source_freeze = original | {"core": {"commit": "9" * 40}}
+        with self.assertRaisesRegex(ValueError, "current-build closed PASS"):
+            self.apply(owner, report)
+        owner.source_freeze = original
+        owner.reports[:] = [
+            row
+            for row in owner.reports
+            if "first-candidate-attempt" not in row["runID"]
+        ]
+        with self.assertRaisesRegex(ValueError, "real candidate attribution"):
+            self.apply(owner, report)
+
+    def test_fully_unsupported_windows_round_cannot_supply_candidate_credit(self):
+        from container_benchmark.windows_uwp_plan import build_windows_plan
+
+        owner = Campaign(
+            build_windows_plan(),
+            build_identity="build-b",
+            source_freeze=SOURCE,
+            run_configuration=CONFIGURATION,
+        )
+        owner.ledger.state["executionRound"] = 13
+        unsupported = owner.ledger._round()["windowIDs"]
+        owner.ledger.checkpoint(platform_unsupported=unsupported)
+        with self.assertRaisesRegex(ValueError, "closed applicable round"):
+            owner._empty_regression_completion_scope(
+                {
+                    "sharedPathChange": True,
+                    "historicalPassedWindowIDs": [],
+                    "initiatingExecutionRound": 13,
+                },
+                unsupported,
+            )
 
     def test_complete_candidate_preserves_history_restore_and_future_counts(self):
         owner, profiles, _ = self.prepared_candidate()

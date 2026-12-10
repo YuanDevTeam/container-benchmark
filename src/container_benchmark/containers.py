@@ -163,7 +163,7 @@ class ContainerPeer:
             address = row["status"]["networks"][0]["ipv4Address"].split("/")[0]
             try:
                 if container_backend.is_windows():
-                    # WSLC bridge addresses need not be reachable from Windows.
+                    # The Docker Desktop bridge lives inside its Linux VM.
                     command(
                         "exec",
                         self.name,
@@ -171,7 +171,8 @@ class ContainerPeer:
                         "-B",
                         "-c",
                         "import socket,sys; socket.create_connection("
-                        "('127.0.0.1',int(sys.argv[1])),timeout=0.2).close()",
+                        "(sys.argv[1],int(sys.argv[2])),timeout=0.2).close()",
+                        address,
                         str(port),
                         timeout=5,
                     )

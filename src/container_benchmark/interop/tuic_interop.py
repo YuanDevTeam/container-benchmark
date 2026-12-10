@@ -131,6 +131,52 @@ def _restrict_mac_origins(guest, root, allowed, listener_port, udp_destinations)
     return ",".join([*(f"tcp/{port}" for port in tcp), f"udp/{udp}"])
 
 
+def _restrict_android_origins(guest, root, addresses, case, destinations):
+    from ..android_wired_peer import _business_services
+    from ..mac_full_runtime import private_ipv4
+
+    owner = guest.guest
+    if (
+        owner.role != "protocol-peer"
+        or owner.record.get("network_mode") != "nat"
+        or len(addresses) != 2
+        or len(set(addresses)) != 2
+    ):
+        raise ValueError("Android TUIC requires an owned peer and two private origins")
+    host = private_ipv4(case["android_published_ipv4"])
+    branches = dict(zip(("hit", "miss"), map(private_ipv4, addresses), strict=True))
+    if host in branches.values():
+        raise ValueError("published host overlaps a private origin")
+    acl = {host: []}
+    lines = [
+        "table inet vole_tuic_origins {",
+        " chain output { type filter hook output priority 0; policy drop;",
+        '  oifname "lo" accept',
+        f"  ct direction reply udp sport {case['port']} accept",
+    ]
+    for branch, proto, services in _business_services(
+        case["android_origin_ports"], destinations
+    ):
+        target = branches[branch]
+        ports = services.split(",")
+        limit = "{ " + ", ".join(ports) + " }" if len(ports) > 1 else ports[0]
+        lines.append(f"  ip daddr {target} {proto} dport {limit} accept")
+        accepted = [f"{proto}/{p}" for p in ports]
+        acl[host].extend(accepted)
+        acl.setdefault(target, []).extend(accepted)
+    rules = root / "peer/tuic-android-origins.nft"
+    rules.write_text("\n".join([*lines, " }", "}", ""]))
+    guest.execute(
+        ["nft", "-f", "/work/peer/" + rules.name],
+        root / "peer/tuic-android-origins.log",
+        timeout=30,
+    )
+    return [
+        {"outbound": "default", "addr": address + "/32", "ports": ",".join(ports)}
+        for address, ports in acl.items()
+    ] + [{"outbound": "drop", "addr": "*"}]
+
+
 def configure(
     selected,
     root,
@@ -207,12 +253,17 @@ def configure(
             "log_level": "warn",
         }
         if mac_udp_destinations is not None:
-            ports = _restrict_mac_origins(
-                guest, root, allowed, case["port"], mac_udp_destinations
-            )
             config["experimental"] = {"drop_private": False, "drop_loopback": True}
-            for rule in config["acl"][:-1]:
-                rule["ports"] = ports
+            if "android_published_ipv4" in case:
+                config["acl"] = _restrict_android_origins(
+                    guest, root, allowed, case, mac_udp_destinations
+                )
+            else:
+                ports = _restrict_mac_origins(
+                    guest, root, allowed, case["port"], mac_udp_destinations
+                )
+                for rule in config["acl"][:-1]:
+                    rule["ports"] = ports
         path = root / "peer" / (case["id"] + "-tuic.json")
         save(path, config)
         path.chmod(0o600)

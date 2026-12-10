@@ -25,7 +25,12 @@ from .inputs import (
 from .interop import mihomo_interop as reference
 from .peer_buffers import RECEIVE_BYTES, receive_buffer_profile
 from .port_budget import masque_dns_port, validate_profile_ports
-from .pressure_peer_health import MAX_PROCESSES, bounded_text, read_json
+from .pressure_peer_health import (
+    MASQUE_DNS_SCRIPT,
+    MAX_PROCESSES,
+    bounded_text,
+    read_json,
+)
 from .protocol_peer import COVER_PORT, PORT, _reality_keys
 from .server_vm import ServerGuest
 
@@ -250,6 +255,14 @@ class PeerLab:
             }
             for path in files
         ]
+        if any(MASQUE_DNS_SCRIPT in command["argv"] for command in commands):
+            oracle = BENCHMARK_ROOT / MASQUE_DNS_SCRIPT.removeprefix("/benchmark/")
+            source_files.append(
+                {
+                    "path": MASQUE_DNS_SCRIPT,
+                    "sha256": file_identity(oracle, limit=1024 * 1024)["sha256"],
+                }
+            )
         return {
             "schemaVersion": 1,
             "guestID": guest_id,
@@ -877,7 +890,6 @@ class PeerLab:
     def public_ports(profile, node, commands, feature_ports):
         """Publish client ingress only, excluding observers and helper listeners."""
         public = set(feature_ports)
-        case = profile.case or {}
         tcp = (
             {port for command in commands for port in command.get("ready_ports", ())}
             | {command.get("ready_port") for command in commands}
@@ -893,12 +905,7 @@ class PeerLab:
             udp.update(feature_ports)
         if node.get("udp") and (
             node["type"] == "socks5"
-            or (
-                node["type"] in ("ss", "shadowsocks")
-                and not (
-                    case.get("uot") or case.get("ss_plugin") or case.get("shadow_tls")
-                )
-            )
+            or (node["type"] in ("ss", "shadowsocks") and not node.get("udp-over-tcp"))
         ):
             udp.update(tcp)
         if missing := public - tcp - udp:
@@ -992,14 +999,25 @@ class PeerLab:
         if len(self.origins) != 2:
             raise ValueError("MASQUE pressure requires both owned origins")
         targets = {origin.ipv4: origin.ipv4 for origin in self.origins} | self.names
+        if public := profile.case.get("android_published_ipv4"):
+            # Both Android branches use the published host IP; per-branch
+            # OUTPUT/PREROUTING rules in this guest admit their service ports.
+            from .mac_full_runtime import private_ipv4
+
+            targets[private_ipv4(public)] = public
         instance = profile.case.get("pressure_instance")
         dns_port = (
             masque_dns_port(profile.case)
             if profile.case.get("node_dns")
             else native.DNS_PORT
         )
+        native_case = {
+            key: value
+            for key, value in profile.case.items()
+            if key not in ("android_published_ipv4", "android_origin_ports")
+        }
         commands = native.configure(
-            [profile.case],
+            [native_case],
             self.root,
             self.origins[0],
             self.guest,
@@ -1011,12 +1029,55 @@ class PeerLab:
         if profile.case.get("connect_ip"):
             native.check_tun(self.guest, self.root)
         node = native.node(
-            profile.case,
+            native_case,
             self.guest.ipv4,
             self.root / "peer",
             instance=instance,
         )
-        if profile.case.get("node_dns"):
+        if profile.case.get("node_dns") and (
+            profile.case.get("android_published_ipv4")
+            or profile.case.get("windows_node_dns")
+        ):
+            from .mac_full_inputs import NODE_DNS_NAMES
+
+            config = self.root / "peer/android-node-dns.json"
+            source = (
+                native.CLIENT_IP
+                if profile.case.get("connect_ip")
+                else self.guest.source_ipv4
+            )
+            save(
+                config,
+                {
+                    "scope": "android-physical-node-dns",
+                    "listen": self.guest.ipv4,
+                    "port": dns_port,
+                    "transport": "udp" if profile.case.get("connect_ip") else "tcp",
+                    "expected_peer": source,
+                    "answers": dict(
+                        zip(NODE_DNS_NAMES, (o.ipv4 for o in self.origins), strict=True)
+                    ),
+                    "witness": "/work/peer/android-node-dns-witness.json",
+                },
+            )
+            commands.insert(
+                0,
+                {
+                    "argv": [
+                        "env",
+                        "VOLE_INTEROP_ISOLATED=1",
+                        "python3",
+                        "-B",
+                        MASQUE_DNS_SCRIPT,
+                        "/work/peer/android-node-dns.json",
+                    ],
+                    "ready_host": self.guest.ipv4,
+                    "ready_ports": [dns_port],
+                    "udp_ports": [dns_port],
+                    "batch_merge": False,
+                },
+            )
+        elif profile.case.get("node_dns"):
             config = self.root / "peer/pressure-dns.json"
             save(
                 config,
@@ -1250,17 +1311,27 @@ def lab(
     upload_paths=(),
     apple_container=False,
     kernel_manifest=None,
+    publish_ports=(),
+    ipvlan_addresses=(),
 ):
+    ipvlan_addresses = tuple(ipvlan_addresses)
+    if ipvlan_addresses and (
+        apple_container or image is None or not container_backend.is_windows()
+    ):
+        raise ValueError("Docker IPvlan peers require a prepared Windows guest image")
     if apple_container and (image is None or sys.platform != "darwin"):
         raise ValueError("Apple Container peers require a prepared macOS guest image")
-    if kernel_manifest is not None and not apple_container:
-        raise ValueError("an explicit Apple kernel manifest requires its owned guest")
+    container_guest = apple_container or bool(ipvlan_addresses)
+    if publish_ports and not apple_container:
+        raise ValueError("published peer ports require an owned Apple container")
+    if kernel_manifest is not None and not container_guest:
+        raise ValueError("an explicit kernel manifest requires an owned guest")
     directory = root / "pressure-peers"
     directory.mkdir()
     materialize_input_directory(root / "artifacts", directory / "artifacts", copy=True)
     pin = reference._certificate(directory)
     with contextlib.ExitStack() as stack:
-        if apple_container:
+        if container_guest:
             from .linux_builder import LinuxGuest, install_tools
 
             guest = stack.enter_context(
@@ -1269,7 +1340,13 @@ def lab(
                     image,
                     role="protocol-peer",
                     kernel=kernel,
+                    **({"publish_ports": publish_ports} if publish_ports else {}),
                     **({"kernel_manifest": kernel_manifest} if kernel_manifest else {}),
+                    **(
+                        {"ipvlan_addresses": ipvlan_addresses}
+                        if ipvlan_addresses
+                        else {}
+                    ),
                 )
             )
             install_tools(guest, toolchain=False)
@@ -1309,7 +1386,7 @@ def lab(
             ],
             directory / "host-names.log",
         )
-        if apple_container:
+        if container_guest:
             guest.record["udp_receive_buffer"] = stack.enter_context(
                 receive_buffer_profile(guest, directory)
             )
@@ -1354,7 +1431,7 @@ def lab(
             dns,
             origins=origins,
             names=names,
-            apple_container=apple_container,
+            apple_container=container_guest,
         )
         try:
             yield owner

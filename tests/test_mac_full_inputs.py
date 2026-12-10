@@ -238,3 +238,70 @@ class MacFullInputPreparationTests(unittest.TestCase):
                         self.assertIn('data.replaceAll("a", "c")', script["source"])
                 self.assertNotIn("workspace", json.dumps(policy))
                 self.assertNotIn("body-limit", json.dumps(policy))
+
+    def test_single_ipv4_uses_disjoint_resources_and_exact_route_witnesses(self):
+        ipv4 = "192.168.64.2"
+        ports = {
+            "hit": dict(
+                control=28200, plain=28201, tlsH1=28202, tlsH2=28203, udpBase=28300
+            ),
+            "miss": dict(
+                control=28210, plain=28211, tlsH1=28212, tlsH2=28213, udpBase=28400
+            ),
+        }
+        root, prepared = self.prepare(
+            origin_ipv4=ipv4, origin_ports_by_branch=ports, dns_upstream=(ipv4, 24004)
+        )
+        manifest = json.loads((root / "manifest.json").read_text())
+        config = json.loads((root / "core-config.json").read_text())["config"]
+        self.assertEqual(
+            (
+                manifest["offeredMbps"],
+                manifest["seconds"],
+                manifest["drainSeconds"],
+                manifest["flows"],
+            ),
+            (1000, 60, 10, 64),
+        )
+        self.assertEqual(manifest["dnsCarrier"]["frontAddress"], [ipv4, 24004])
+        self.assertEqual(
+            prepared["originPorts"], manifest["originPortsByBranch"]["hit"]
+        )
+        self.assertNotEqual(*(row["controlToken"] for row in manifest["origins"]))
+        for origin in manifest["origins"]:
+            branch = origin["cnBranch"]
+            server = json.loads((root / "origins" / f"{branch}.json").read_text())
+            self.assertEqual(
+                origin["controlAddress"], f"{ipv4}:{ports[branch]['control']}"
+            )
+            self.assertEqual(origin["udpBasePort"], server["udp_base_port"])
+            self.assertEqual(server["udp_destinations"], 64)
+            self.assertEqual(manifest["originPortsByBranch"][branch], server["ports"])
+        rules = config["rules"]
+        self.assertEqual(
+            rules[0],
+            f"AND,((NETWORK,tcp),(IP-CIDR,{ipv4}/32,no-resolve),(DST-PORT,28201/28202/28203),(GEOSITE,cn)),CN",
+        )
+        self.assertEqual(
+            rules[1],
+            f"AND,((NETWORK,tcp),(IP-CIDR,{ipv4}/32,no-resolve),(DST-PORT,28201/28202/28203)),REJECT",
+        )
+        self.assertEqual(rules[-2:], ["GEOIP,cn,REJECT", "MATCH,REJECT"])
+        self.assertEqual(
+            manifest["portRoutingWitnesses"]["udp"]["miss"],
+            {
+                "rule": "AND",
+                "rulePayload": f"((Network,udp),(IPCIDR,{ipv4}/32),"
+                "(DstPort,28400-28463))",
+            },
+        )
+        self.assertEqual(
+            config["sniffer"]["sniff"]["TLS"]["ports"], [28202, 28203, 28212, 28213]
+        )
+        ports["miss"]["udpBase"] = 28363
+        with self.assertRaisesRegex(ValueError, "collide"):
+            self.prepare(
+                origin_ipv4=ipv4,
+                origin_ports_by_branch=ports,
+                dns_upstream=(ipv4, 24004),
+            )

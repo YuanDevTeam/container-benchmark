@@ -25,7 +25,11 @@ class LinuxGuestHostnameTests(unittest.TestCase):
         self.socket.sethostname = self.set_hostname
         self.socket.gethostname = lambda: self.readback or self.hostname
         self.guest = SimpleNamespace(
-            root=root, log_dir=root, record={}, execute=self.execute
+            root=root,
+            log_dir=root,
+            record={},
+            execute=self.execute,
+            declared_hostname=None,
         )
         verifier = patch("container_benchmark.prepared_image.verify_prepared_guest")
         self.verify_image = verifier.start()
@@ -78,6 +82,52 @@ class LinuxGuestHostnameTests(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "UTS denied"):
             linux_builder.install_tools(self.guest, toolchain=False)
         self.assertNotIn("hostname", self.guest.record)
+
+    def test_docker_peer_builder_verifies_manager_hostname_without_setting_it(self):
+        self.guest.declared_hostname = "benchmark"
+        self.hostname = "benchmark"
+        self.setter_error = PermissionError("owned compiler cannot change UTS")
+        linux_builder.install_tools(self.guest, toolchain=False)
+        self.assertEqual(self.guest.record["hostname"], "benchmark")
+        self.assertNotIn("sethostname", self.commands[0][3])
+
+        self.guest.record = {}
+        self.readback = "different"
+        with self.assertRaisesRegex(RuntimeError, "hostname differs"):
+            linux_builder.install_tools(self.guest, toolchain=False)
+        self.assertNotIn("hostname", self.guest.record)
+
+    def test_windows_non_runtime_roles_declare_docker_hostname(self):
+        with tempfile.TemporaryDirectory() as root:
+            image = "ubuntu@sha256:" + "0" * 64
+            non_runtime = (
+                "builder",
+                "full-reference-builder",
+                "peer-binary-builder",
+                "image-builder",
+                "packages",
+            )
+            runtime = ("core", "protocol-peer", "full-reference", "full-origin-hit")
+            with patch.object(
+                linux_builder.container_backend, "is_windows", return_value=True
+            ):
+                for role in non_runtime:
+                    with self.subTest(platform="windows", role=role):
+                        guest = linux_builder.LinuxGuest(root, image, role=role)
+                        self.assertFalse(guest.runtime_tun)
+                        self.assertEqual(guest.declared_hostname, "benchmark")
+                for role in runtime:
+                    with self.subTest(platform="windows", role=role):
+                        guest = linux_builder.LinuxGuest(root, image, role=role)
+                        self.assertTrue(guest.runtime_tun)
+                        self.assertIsNone(guest.declared_hostname)
+            with patch.object(
+                linux_builder.container_backend, "is_windows", return_value=False
+            ):
+                for role in (*non_runtime, *runtime):
+                    with self.subTest(platform="non-windows", role=role):
+                        guest = linux_builder.LinuxGuest(root, image, role=role)
+                        self.assertIsNone(guest.declared_hostname)
 
 
 if __name__ == "__main__":

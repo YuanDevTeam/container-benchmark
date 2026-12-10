@@ -1,4 +1,4 @@
-"""Build the private macOS real-NE workload generator from the Core lock."""
+"""Build the shared native workload generator from the Core lock."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ from .mac_full_plan import digest
 from .mac_http_h2_source import h2_source
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 
-PACKAGE = "macos-native-client"
-FIXTURE = FIXTURE_ROOT / "macos_native_client"
+PACKAGE = "vole-load-generator"
+FIXTURE = FIXTURE_ROOT / "native_load_generator"
 COMMON = FIXTURE_ROOT / "mac_http" / "src"
 UDP = FIXTURE_ROOT / "mac_full_reference" / "src" / "udp_io.rs"
 CARGO_COMPILER_OVERRIDES = {
@@ -41,8 +41,10 @@ def _lock_packages(path):
     }
 
 
-def build(root, source, *, release=True):
-    if sys.platform != "darwin":
+def build(root, source, *, release=True, windows=False):
+    if windows and sys.platform != "win32":
+        raise RuntimeError("Windows generator must be built on Windows")
+    if not windows and sys.platform != "darwin":
         raise RuntimeError("macOS generator must be built on Darwin")
     source = Path(source).resolve(strict=True)
     selected_h2 = h2_source(source)
@@ -101,14 +103,17 @@ def build(root, source, *, release=True):
         env=cargo_env,
         check=True,
     )
-    binary = target / ("release" if release else "debug") / PACKAGE
+    executable = PACKAGE + (".exe" if windows else "")
+    binary = target / ("release" if release else "debug") / executable
     if not binary.is_file():
         raise RuntimeError("cargo did not produce the expected native generator")
     record = {
         "schemaVersion": 1,
         "source": core_identity,
         "benchmarkSource": benchmark_identity,
-        "kind": "macos-ne-native-generator",
+        "kind": (
+            "windows-uwp-native-generator" if windows else "macos-ne-native-generator"
+        ),
         "profile": "release" if release else "debug",
         "binaryPath": str(binary),
         "binarySHA256": sha256(binary),

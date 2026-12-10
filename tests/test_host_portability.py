@@ -76,7 +76,9 @@ class HostPortabilityTests(unittest.TestCase):
                     mihomo_interop.run(
                         ["socks5"], backends=["mihomo"], source_dir=Path(temporary)
                     )
-            manager.assert_called_once_with(["wslc", "run", "--help"])
+            manager.assert_called_once_with(
+                ["docker", "--context", "desktop-linux", "container", "run", "--help"]
+            )
             for operation in (
                 comparison_session,
                 interop_session,
@@ -86,6 +88,30 @@ class HostPortabilityTests(unittest.TestCase):
                 peers,
             ):
                 operation.assert_not_called()
+
+    def test_windows_stock_docker_kernel_stops_direct_before_session(self):
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(backend.platform, "system", return_value="Windows"),
+            patch.object(backend.platform, "machine", return_value="AMD64"),
+            patch.object(
+                backend,
+                "_run_options",
+                return_value={"--cap-add", "--cap-drop", "--device"},
+            ),
+            patch.object(
+                backend,
+                "docker_engine_info",
+                return_value={"KernelVersion": "6.18.58.1-microsoft-standard-WSL2"},
+            ),
+            patch.object(session, "Session") as start_session,
+            self.assertRaisesRegex(backend.ContainerError, r"6\.18\.58\.1.*7\.3"),
+        ):
+            core_comparison.main(
+                ["--source", "vole=" + temporary, "--protocols", "direct"],
+                stress=True,
+            )
+        start_session.assert_not_called()
 
     def test_offline_catalogues_do_not_require_a_container_runtime(self):
         with (

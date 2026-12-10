@@ -1,3 +1,4 @@
+import subprocess
 from dataclasses import replace
 from unittest import TestCase
 from unittest.mock import patch
@@ -383,3 +384,51 @@ class NetworkIsolationTests(TestCase):
             self.assertRaisesRegex(isolation.IsolationError, "unknown state"),
         ):
             isolation._vpn_status()
+
+    def test_darwin_ipv6_route_lookup_handles_zero_exit_absent_route(self):
+        absent_stderr = "route: writing to routing socket: not in table\n"
+        for allow_absent, returncode, stdout, stderr, expected in (
+            (True, 0, "", absent_stderr, None),
+            (True, 1, "", absent_stderr, None),
+            (
+                True,
+                0,
+                "interface: en7\nflags: <UP,GATEWAY>\ngateway: fe80::1%en7\n",
+                "",
+                isolation._Route("en7", "fe80::1%en7"),
+            ),
+        ):
+            completed = subprocess.CompletedProcess(
+                ["route"], returncode, stdout, stderr
+            )
+            with (
+                self.subTest(allow_absent=allow_absent, returncode=returncode),
+                patch.object(isolation.subprocess, "run", return_value=completed),
+            ):
+                self.assertEqual(
+                    isolation._route_lookup(
+                        "default", ipv6=True, allow_absent=allow_absent
+                    ),
+                    expected,
+                )
+
+        for allow_absent, returncode, stdout, stderr in (
+            (False, 0, "", absent_stderr),
+            (True, 0, "", ""),
+            (True, 0, "interface: en7\nflags: <UP,REJECT>\n", ""),
+            (True, 0, "interface: en7\nflags: <UP,BLACKHOLE>\n", ""),
+        ):
+            completed = subprocess.CompletedProcess(
+                ["route"], returncode, stdout, stderr
+            )
+            with (
+                self.subTest(
+                    allow_absent=allow_absent,
+                    returncode=returncode,
+                    stdout=stdout,
+                    stderr=stderr,
+                ),
+                patch.object(isolation.subprocess, "run", return_value=completed),
+                self.assertRaises(isolation.IsolationError),
+            ):
+                isolation._route_lookup("default", ipv6=True, allow_absent=allow_absent)

@@ -75,8 +75,9 @@ def _private_ipv4(value):
 
 
 class PressureReceipt:
-    def __init__(self, config, config_path, listen):
-        receipt = config["pressure_receipt"]
+    def __init__(self, config, config_path, listen, *, reference=False):
+        field = "reference_pressure_receipt" if reference else "pressure_receipt"
+        receipt = config[field]
         if not isinstance(receipt, dict) or set(receipt) != {
             "run_id",
             "nonce",
@@ -94,9 +95,11 @@ class PressureReceipt:
             raise ValueError("invalid DNS nonce")
         self.source = _private_ipv4(receipt["source_ipv4"])
         self.result = Path(receipt["result_path"])
+        filename = (
+            "dns-reference-result.json" if reference else "dns-origin-result.json"
+        )
         if (
-            self.result
-            != config_path.resolve(strict=True).parent.parent / "dns-origin-result.json"
+            self.result != config_path.resolve(strict=True).parent.parent / filename
             or self.result.exists()
             or self.result.is_symlink()
         ):
@@ -220,11 +223,40 @@ def _bind(dns, config, listen):
         Path(config["ready_file"]).touch()
 
 
+def _pressure_receipts(config, config_path, listen):
+    primary = PressureReceipt(config, config_path, listen)
+    if "reference_pressure_receipt" not in config:
+        return (primary,)
+    reference = PressureReceipt(config, config_path, listen, reference=True)
+    if (
+        reference.nonce == primary.nonce
+        or reference.identity["runID"] == primary.identity["runID"]
+        or reference.source == primary.source
+    ):
+        raise ValueError("each DNS scope needs an independent run, nonce and source")
+    return primary, reference
+
+
+def _pressure_owner(receipts, packet, source):
+    if len(receipts) == 1:
+        return receipts[0]
+    # This prefix only selects the independent ledger. The chosen owner still
+    # validates the complete DNS question and the source before answering.
+    if len(packet) >= 30 and packet[12] >= 18 and packet[29:30] == b"-":
+        nonce = packet[13:29]
+        for receipt in receipts:
+            if nonce == receipt.nonce.encode("ascii"):
+                return receipt
+    return next(
+        (receipt for receipt in receipts if source[0] == receipt.source), receipts[0]
+    )
+
+
 def _serve_pressure(config, config_path, listen):
     # The origin is also copied as a standalone fixture for the legacy path.
     from dns_relay import question_bytes
 
-    receipt = PressureReceipt(config, config_path, listen)
+    receipts = _pressure_receipts(config, config_path, listen)
     stopped = False
 
     def stop(_signum, _frame):
@@ -236,15 +268,17 @@ def _serve_pressure(config, config_path, listen):
         with socket.socket(type=socket.SOCK_DGRAM) as dns:
             dns.settimeout(0.1)
             _bind(dns, config, listen)
-            if dns.getsockname() != (receipt.identity["listenIPv4"], DNS_PORT):
+            if dns.getsockname() != (receipts[0].identity["listenIPv4"], DNS_PORT):
                 raise RuntimeError("owned DNS socket bound to a different endpoint")
             while not stopped:
                 try:
                     packet, source = dns.recvfrom(513)
                 except TimeoutError:
                     continue
-                receipt.reply(packet, source, dns.sendto, question_bytes)
-        receipt.seal()
+                owner = _pressure_owner(receipts, packet, source)
+                owner.reply(packet, source, dns.sendto, question_bytes)
+        for receipt in receipts:
+            receipt.seal()
     finally:
         signal.signal(signal.SIGTERM, previous)
 

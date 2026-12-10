@@ -107,7 +107,7 @@ class MemoryPolicyTests(unittest.TestCase):
         scope = execution_scope(
             client_os="linux",
             client_arch="arm64",
-            backend="wslc",
+            backend="docker-desktop",
             tun_kind="linux-real-tun",
         )
         self.assertEqual(scope["clientOS"], "linux")
@@ -156,7 +156,7 @@ class ReservedClientMemoryTests(unittest.TestCase):
 
     def test_linux_containers_are_not_windows_or_android_client_backends(self):
         for platform, backend in (
-            ("windows", "wslc"),
+            ("windows", "docker-desktop"),
             ("windows", "apple-container"),
             ("android", "apple-container"),
             ("tvos", "apple-device"),

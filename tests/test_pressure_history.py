@@ -109,7 +109,11 @@ class PassedWindowsTests(unittest.TestCase):
         self.assertTrue(self.remember())
         original = deepcopy(next(iter(self.history.entries.values())))
         scope = original["execution_scope"]
-        host = "wslc" if scope["backend"] != "wslc" else "apple-container"
+        host = (
+            "docker-desktop"
+            if scope["backend"] != "docker-desktop"
+            else "apple-container"
+        )
         other = scope | {"backend": host}
         for mismatch in (other, scope | {"memoryPolicyID": "old-memory-policy"}):
             self.assertFalse(

@@ -39,7 +39,12 @@ def observe_peer_window(peer, manifest, phase, *, kind="mac"):
     can retain measurements and joins. Callers must stop before starting a
     window unless its before verdict is exactly True.
     """
-    if phase not in ("before", "after") or kind not in ("mac", "linux"):
+    if phase not in ("before", "after") or kind not in (
+        "mac",
+        "linux",
+        "android",
+        "windows",
+    ):
         raise ValueError("explicit peer window kind and boundary required")
     scope = {
         "runID": manifest.get("runID"),
@@ -111,7 +116,7 @@ def observe_peer_window(peer, manifest, phase, *, kind="mac"):
                 }
         result.update(verified)
     window[phase + "Verification"] = result
-    if kind == "mac":
+    if kind in ("mac", "windows"):
         # A successful before observation only permits starting; it cannot
         # independently close the primary process identity gate.
         record["identityVerified"] = (
@@ -130,11 +135,11 @@ def reject_historical_hop_artifacts(artifacts):
             raise ValueError("instrumented HY2 artifacts are historical only")
 
 
-def observe_macos_hop_ports(peer, profile, identity):
-    """Read owned pre-NAT counters around Mac work, before any comparator."""
+def observe_native_hop_ports(peer, profile, identity):
+    """Read owned pre-NAT counters around the physical client, before its comparator."""
     if (
         profile.name not in NATIVE_HOP_PROFILES
-        or identity.get("kind") != "mac"
+        or identity.get("kind") not in ("mac", "android", "windows")
         or identity.get("phase") not in ("before", "after")
         or identity.get("verified") is not True
     ):
@@ -157,7 +162,16 @@ def observe_macos_hop_ports(peer, profile, identity):
         subprocess.SubprocessError,
     ) as error:
         snapshot.update(status="UNKNOWN", failureKind=type(error).__name__)
-    peer["_identityRecord"].setdefault("macHopPortSnapshots", {})[phase] = snapshot
+    key = {
+        "android": "androidHopPortSnapshots",
+        "windows": "windowsHopPortSnapshots",
+    }.get(identity["kind"], "macHopPortSnapshots")
+    peer["_identityRecord"].setdefault(key, {})[phase] = snapshot
+
+
+def observe_macos_hop_ports(peer, profile, identity):
+    if identity.get("kind") == "mac":
+        observe_native_hop_ports(peer, profile, identity)
 
 
 @contextlib.contextmanager
@@ -172,6 +186,8 @@ def serving(
     record,
     apple_container=False,
     kernel_manifest=None,
+    publish_ports=(),
+    ipvlan_addresses=(),
 ):
     """Validate before allocation and serve the exact Linux-catalogue profile."""
     candidates = validate_profile_ports(profile)
@@ -203,7 +219,9 @@ def serving(
             origins[0],
             upload_paths=PEER_UPLOAD_PATHS,
             apple_container=apple_container,
+            **({"publish_ports": publish_ports} if publish_ports else {}),
             **({"kernel_manifest": kernel_manifest} if kernel_manifest else {}),
+            **({"ipvlan_addresses": ipvlan_addresses} if ipvlan_addresses else {}),
         ) as lab:
             guest = lab.guest.guest
             with lab.serving(profile) as selected:

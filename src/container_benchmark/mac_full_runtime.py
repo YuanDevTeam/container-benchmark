@@ -27,7 +27,12 @@ from .linux_builder import LinuxGuest, install_tools
 from .mac_full_acceptance import RAW_DELIVERY_POLICY
 from .mac_full_collect import native_tun_verified
 from .mac_full_peer import observe_peer_window
-from .mac_full_plan import LINUX_PACKET_PATH, WEAK_WORKLOAD_VERSION, digest
+from .mac_full_plan import (
+    LINUX_PACKET_PATH,
+    WEAK_WORKLOAD_VERSION,
+    WINDOWS_PACKET_PATH,
+    digest,
+)
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 from .pressure_peers import PeerLab
 from .server_vm import ServerGuest
@@ -73,6 +78,8 @@ def route_source(address, port):
 class FullRouteObserver:
     """Collect finite actual branch witnesses, then leave Controller idle."""
 
+    poll_interval_ms = 200
+
     def __init__(self, manifest):
         self.manifest = manifest
         self.stop = threading.Event()
@@ -80,6 +87,7 @@ class FullRouteObserver:
         self.record = {
             "started": False,
             "joined": False,
+            "pollIntervalMS": self.poll_interval_ms,
             "samples": 0,
             "connections": [],
             "rules": [],
@@ -114,17 +122,27 @@ class FullRouteObserver:
         required = {row["name"] for row in manifest["targets"]}
         udp_flows = [row for row in manifest["fullFlows"] if row["family"] == "udp"]
         required.update("udp-" + str(row["flow"]) for row in udp_flows)
-        names = manifest["businessHostnames"]
+        port_witnesses = manifest.get("portRoutingWitnesses")
+        origins = (
+            {row["cnBranch"]: row for row in manifest["origins"]}
+            if port_witnesses
+            else {}
+        )
+        udp_source_base = manifest.get("udpSourceBasePort", 54000)
         udp_targets = {}
         for row in udp_flows:
+            branch = row["cnBranch"]
+            if port_witnesses:
+                address = origins[branch]["ipv4"]
+                base = origins[branch]["udpBasePort"]
+            else:
+                address = manifest["businessHostnames"][branch]
+                base = manifest["udpBasePort"]
             for offset in range(row["associationDestinations"]):
-                udp_targets[
-                    names[row["cnBranch"]], str(manifest["udpBasePort"] + offset)
-                ] = row["cnBranch"]
+                udp_targets[address, str(base + offset)] = branch
         seen, rules, covered = {}, {}, set()
-        for _ in range(240):
-            if self.stop.is_set():
-                break
+        deadline = time.monotonic() + 48
+        while not self.stop.is_set() and time.monotonic() < deadline:
             barrier_file = manifest.get("measurementBarrierFile")
             if barrier_file and Path(barrier_file).is_file():
                 barrier = mac_driver._json(barrier_file, limit=4096)
@@ -151,16 +169,21 @@ class FullRouteObserver:
                         str(metadata.get("destinationPort")),
                     )
                     target = targets.get(endpoint)
+                    udp_endpoint = (
+                        (metadata.get("destinationIP"), endpoint[1])
+                        if port_witnesses
+                        else endpoint
+                    )
                     if target:
                         key, branch = target["name"], target["cnBranch"]
-                    elif endpoint in udp_targets:
-                        branch = udp_targets[endpoint]
+                    elif udp_endpoint in udp_targets:
+                        branch = udp_targets[udp_endpoint]
                         port = str(metadata.get("sourcePort"))
                         flow = next(
                             (
                                 row
                                 for row in udp_flows
-                                if str(54000 + row["flow"]) == port
+                                if str(udp_source_base + row["flow"]) == port
                                 and row["cnBranch"] == branch
                             ),
                             None,
@@ -172,12 +195,23 @@ class FullRouteObserver:
                         continue
                     rule = str(connection.get("rule", "")).lower()
                     chains = connection.get("chains", [])
-                    rule_ok = (
-                        rule == "geosite"
-                        and str(connection.get("rulePayload", "")).lower() == "cn"
-                        if branch == "hit"
-                        else rule in ("ipcidr", "ip-cidr")
-                    )
+                    if port_witnesses:
+                        witness = port_witnesses["http" if target else "udp"][branch]
+                        rule_ok = (
+                            rule == witness["rule"].lower()
+                            and connection.get("rulePayload") == witness["rulePayload"]
+                            and (
+                                target is None
+                                or metadata.get("sniffHost") == target["host"]
+                            )
+                        )
+                    else:
+                        rule_ok = (
+                            rule == "geosite"
+                            and str(connection.get("rulePayload", "")).lower() == "cn"
+                            if branch == "hit"
+                            else rule in ("ipcidr", "ip-cidr")
+                        )
                     valid = (
                         rule_ok
                         and ("CN" if branch == "hit" else "OTHER") in chains
@@ -196,6 +230,14 @@ class FullRouteObserver:
                             "target": key,
                             "cnBranch": branch,
                             "host": endpoint[0],
+                            **(
+                                {
+                                    "sniffHost": metadata.get("sniffHost"),
+                                    "destinationIP": metadata.get("destinationIP"),
+                                }
+                                if port_witnesses
+                                else {}
+                            ),
                             "destinationPort": metadata.get("destinationPort"),
                             "sourcePort": metadata.get("sourcePort"),
                             "chains": chains,
@@ -225,7 +267,7 @@ class FullRouteObserver:
             if required <= covered:
                 self.record["witnessesComplete"] = True
                 break
-            self.stop.wait(0.2)
+            self.stop.wait(self.poll_interval_ms / 1000)
 
     def __exit__(self, *_arguments):
         self.stop.set()
@@ -233,6 +275,12 @@ class FullRouteObserver:
         self.record["joined"] = not self.thread.is_alive()
         if not self.record["joined"]:
             raise RuntimeError("owned route observer did not join")
+
+
+class WindowsRouteObserver(FullRouteObserver):
+    """Capture short-lived Windows warmup connections before the active barrier."""
+
+    poll_interval_ms = 20
 
 
 def build_origin(root, image):
@@ -302,9 +350,18 @@ class Origin:
     """One branch's actual VM and normal Go server lifecycle."""
 
     def __init__(
-        self, root, image, branch, build, *, apple_container=False, kernel_manifest=None
+        self,
+        root,
+        image,
+        branch,
+        build,
+        *,
+        apple_container=False,
+        kernel_manifest=None,
+        ipvlan_addresses=(),
     ):
         self.root, self.branch, self.build = Path(root), branch, build
+        ipvlan_addresses = tuple(ipvlan_addresses)
         uploads = (
             "artifacts/mac-full-origin",
             f"inputs/origins/{branch}.json",
@@ -316,8 +373,14 @@ class Origin:
             uploads += ("inputs/dns-origin.json",)
         role = "full-origin-" + branch
         self.guest = (
-            LinuxGuest(self.root, image, role=role, kernel_manifest=kernel_manifest)
-            if apple_container
+            LinuxGuest(
+                self.root,
+                image,
+                role=role,
+                kernel_manifest=kernel_manifest,
+                **({"ipvlan_addresses": ipvlan_addresses} if ipvlan_addresses else {}),
+            )
+            if apple_container or ipvlan_addresses
             else ServerGuest(self.root, image, role=role, upload_paths=uploads)
         )
         self.record = {
@@ -354,7 +417,17 @@ class Origin:
         owner_root = self.root / ("origin-owner-" + self.branch)
         owner_root.mkdir(mode=0o700)
         (owner_root / "peer").mkdir(mode=0o700)
-        ports = manifest["originPorts"]
+        ports = manifest.get("originPortsByBranch", {}).get(
+            self.branch, manifest["originPorts"]
+        )
+        udp_base = next(
+            (
+                origin.get("udpBasePort", manifest["udpBasePort"])
+                for origin in manifest.get("origins", ())
+                if origin["cnBranch"] == self.branch
+            ),
+            manifest["udpBasePort"],
+        )
         commands = [
             {
                 "argv": [
@@ -368,8 +441,8 @@ class Origin:
                 "ready_host": self.guest.ipv4,
                 "udp_ports": list(
                     range(
-                        manifest["udpBasePort"],
-                        manifest["udpBasePort"]
+                        udp_base,
+                        udp_base
                         + (
                             manifest["fullWorkload"]["udpDestinationsPerAssociation"]
                             or 1
@@ -381,7 +454,7 @@ class Origin:
         if self.branch == "hit":
             dns_bind = (
                 ["env", f"BENCHMARK_ORIGIN_IPV4={self.guest.ipv4}"]
-                if manifest.get("path") == LINUX_PACKET_PATH
+                if manifest.get("path") in (LINUX_PACKET_PATH, WINDOWS_PACKET_PATH)
                 else []
             )
             commands.append(
@@ -765,7 +838,17 @@ def _reference_context(bound, prepared, reference_prepared, build, report):
 
 
 def _run_failure_reference(
-    root, image, manifest, prepared, record, peer, build, bound, *, origins=()
+    root,
+    image,
+    manifest,
+    prepared,
+    record,
+    peer,
+    build,
+    bound,
+    *,
+    origins=(),
+    ipvlan_addresses=(),
 ):
     """Join the reference guest before converting its measured report for policy."""
     entry = {
@@ -781,13 +864,25 @@ def _run_failure_reference(
     reference_root = root / REFERENCE_DIRECTORY
     adapter_path = Path(mac_full_linux_reference.__file__)
     adapter_sha = sha256(adapter_path)
+    ipvlan_addresses = tuple(ipvlan_addresses)
     try:
         build = _reference_build(build, record["build"]["record"])
-        guest = LinuxGuest(root, image, role="full-reference")
+        guest = LinuxGuest(
+            root,
+            image,
+            role="full-reference",
+            **({"ipvlan_addresses": ipvlan_addresses} if ipvlan_addresses else {}),
+        )
         with guest:
             entry["attempted"] = True
             install_tools(guest, toolchain=False)
-            source = peer["source"] if peer else direct_source(guest, origins)[0]
+            source = (
+                peer["source"]
+                if peer
+                else ipvlan_addresses[0]
+                if ipvlan_addresses
+                else direct_source(guest, origins)[0]
+            )
             reference_prepared = mac_full_linux_reference.prepare_reference(
                 reference_root,
                 manifest,
@@ -1022,7 +1117,17 @@ def _reference_attempt_public(entry, index, *, selected, stop_reason):
 
 
 def _run_reference_series(
-    root, image, manifest, prepared, record, peer, build, bound, *, origins=()
+    root,
+    image,
+    manifest,
+    prepared,
+    record,
+    peer,
+    build,
+    bound,
+    *,
+    origins=(),
+    ipvlan_addresses=(),
 ):
     """Record the single raw comparison, including invalid measurements."""
     from .mac_full_acceptance import assess_protocol_reference
@@ -1041,7 +1146,16 @@ def _run_reference_series(
         record.pop(key, None)
     try:
         _run_failure_reference(
-            root, image, manifest, prepared, record, peer, build, bound, origins=origins
+            root,
+            image,
+            manifest,
+            prepared,
+            record,
+            peer,
+            build,
+            bound,
+            origins=origins,
+            ipvlan_addresses=ipvlan_addresses,
         )
     except BaseException as error:
         entry = record.setdefault("referenceExecution", {})
@@ -1075,6 +1189,7 @@ def _maybe_reference(
     core_binary_sha256,
     *,
     origins=(),
+    ipvlan_addresses=(),
 ):
     from .mac_full_acceptance import assess_window
     from .mac_full_collect import bind_window, collect
@@ -1098,7 +1213,16 @@ def _maybe_reference(
             record["referenceStatus"] = "NOT_RUN_" + reason
             return
         _run_reference_series(
-            root, image, manifest, prepared, record, peer, build, bound, origins=origins
+            root,
+            image,
+            manifest,
+            prepared,
+            record,
+            peer,
+            build,
+            bound,
+            origins=origins,
+            ipvlan_addresses=ipvlan_addresses,
         )
     except (
         OSError,

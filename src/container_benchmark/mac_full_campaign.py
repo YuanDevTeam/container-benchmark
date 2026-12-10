@@ -13,7 +13,11 @@ from copy import deepcopy
 from pathlib import Path
 
 from .inputs import save
-from .mac_full_acceptance import assess_window
+from .mac_full_acceptance import (
+    WINDOWS_THROUGHPUT_ONLY_CANDIDATES,
+    WINDOWS_THROUGHPUT_ONLY_POLICY,
+    assess_window,
+)
 from .mac_full_checkpoint import (
     read_checkpoint,
     reject_migrated_checkpoint,
@@ -290,6 +294,118 @@ class Campaign:
             "reviewedReportSHA256s": deepcopy(self.reviewed_reports),
         }
 
+    def _closed_regression_basis(self, target):
+        state = self.ledger.state
+        if not target or not self.active_candidate or not state["pendingRegression"]:
+            return None
+        prior = state["candidates"][-1]
+        pending = set(state["pendingRegression"])
+        passed = state["currentPasses"].get(target, {})
+        build = state["currentBuildIdentity"]
+        if (
+            self.ledger.plan.get("scheduleVersion") != "windows-v3"
+            or target != prior.get("targetWindowID")
+            or prior["candidateBuildIdentity"] != build
+            or passed.get("buildIdentity") != build
+            or passed.get("runKind") != "retest"
+            or passed.get("accepted") is not True
+            or not pending <= set(prior["requiredRegression"])
+            or not any(
+                self.candidates.policy(self.ledger.windows[key])["strictStageEnded"]
+                for key in {target, *pending}
+            )
+        ):
+            return None
+        failed = {}
+        for row in state["runs"]:
+            if (
+                row["windowID"] in pending
+                and row.get("buildIdentity") == build
+                and row["runKind"] in ("shared-regression", "retest")
+                and row.get("accepted") is False
+                and _mapping(row.get("assessment")).get("measurementComplete") is True
+            ):
+                failed[row["windowID"]] = row["reportSHA256"]
+        if failed.keys() != pending:
+            return None
+        return {
+            "parentCandidateID": self.active_candidate["candidateID"],
+            "parentBuildIdentity": build,
+            "targetPassReport": passed["reportSHA256"],
+            "failedRegressionReports": failed,
+        }
+
+    def focused_regression(self, target):
+        """Find the first carried regression whose only failed gate is performance."""
+        state = self.ledger.state
+        if (
+            not self.active_candidate
+            or self.ledger.plan.get("scheduleVersion") != "windows-v3"
+        ):
+            return None
+        prior = state["candidates"][-1]
+        pending = set(state["pendingRegression"])
+        first = next(
+            (
+                w["windowID"]
+                for w in self.ledger.plan["windows"]
+                if w["windowID"] in pending
+            ),
+            None,
+        )
+        build = state["currentBuildIdentity"]
+        if (
+            not target
+            or target != first
+            or prior["candidateBuildIdentity"] != build
+            or not pending <= set(prior["requiredRegression"])
+        ):
+            return None
+        parent_target = prior.get("targetWindowID")
+        if parent_target == target:
+            parent_target = prior.get("regressionRepairBasis", {}).get(
+                "parentTargetWindowID"
+            )
+        passed = state["currentPasses"].get(parent_target, {})
+        failed = next(
+            (
+                r
+                for r in reversed(state["runs"])
+                if r["windowID"] == target and r.get("buildIdentity") == build
+            ),
+            {},
+        )
+        measured = _mapping(failed.get("assessment"))
+        gates = _mapping(measured.get("gates"))
+        if (
+            passed.get("accepted") is not True
+            or passed.get("runKind") != "retest"
+            or (
+                parent_target == prior.get("targetWindowID")
+                and passed.get("buildIdentity") != build
+            )
+            or failed.get("runKind") not in ("retest", "shared-regression")
+            or failed.get("accepted") is not False
+            or measured.get("measurementComplete") is not True
+            or _mapping(gates.get("performance")).get("status") != "FAIL"
+            or not all(
+                g.get("status") in ("PASS", "NOT_APPLICABLE")
+                for k, g in gates.items()
+                if k != "performance"
+            )
+            or _mapping(measured.get("reference")).get("usable") is not True
+        ):
+            return None
+        return {
+            "parentCandidateID": self.active_candidate["candidateID"],
+            "parentBuildIdentity": build,
+            "parentTargetWindowID": parent_target,
+            "targetPassReport": passed["reportSHA256"],
+            "targetPassBuildIdentity": passed["buildIdentity"],
+            "repairWindowID": target,
+            "failedRegressionReports": {target: failed["reportSHA256"]},
+        }
+
     def begin_candidate(
         self,
         *,
@@ -302,6 +418,8 @@ class Campaign:
         shared=True,
         affected_window_ids=None,
         protected_regressions=None,
+        target_window_id=None,
+        repair_of=None,
     ):
         """Explicitly transition Core artifacts while preserving fixture scope.
 
@@ -312,13 +430,96 @@ class Campaign:
             raise ValueError("production change needs its exact SHA256")
         if self.pending_cleanup:
             raise ValueError("recover the exact unclosed resources before a candidate")
-        for identifier in self.ledger.state["optimizationTasks"]:
-            policy = self.candidates.policy(self.ledger.windows[identifier])
-            if policy["strictStageEnded"] is True:
-                raise ValueError(
-                    "strict candidate stage is closed; "
-                    "retest the retained build under its eligible policy"
+        state = self.ledger.state
+        repair = None
+        if repair_of is not None:
+            repair = self.focused_regression(target_window_id)
+            if (
+                not repair
+                or repair["parentCandidateID"] != repair_of
+                or affected_window_ids is None
+                or target_window_id not in affected_window_ids
+                or (
+                    repair["parentTargetWindowID"] in affected_window_ids
+                    and not state.get("retainPassedWindows")
                 )
+            ):
+                raise ValueError(
+                    "focused repair needs the first failed regression "
+                    "and an unaffected passing parent target"
+                )
+        if self.ledger.plan.get("scheduleVersion") == "windows-v3":
+            first = next(
+                (
+                    key
+                    for key in self.ledger.windows
+                    if key in state["optimizationTasks"]
+                ),
+                None,
+            )
+            if target_window_id is None and first:
+                if self.candidates.policy(self.ledger.windows[first])[
+                    "strictStageEnded"
+                ]:
+                    target_window_id = first
+            elif target_window_id is not None and target_window_id != first:
+                previous = state["candidates"][-1] if self.active_candidate else {}
+                if (
+                    previous.get("targetWindowID") != target_window_id
+                    and repair is None
+                ):
+                    raise ValueError(
+                        "candidate must target the first unresolved Windows window"
+                    )
+        if repair_of is None:
+            repair = self._closed_regression_basis(target_window_id)
+        failed_relative = None
+        tasks = (
+            [target_window_id]
+            if target_window_id
+            else self.ledger.state["optimizationTasks"]
+        )
+        for identifier in tasks:
+            policy = self.candidates.policy(self.ledger.windows[identifier])
+            if policy["strictStageEnded"] is True and repair is None:
+                last = next(
+                    (
+                        row
+                        for row in reversed(self.ledger.state["runs"])
+                        if row["windowID"] == identifier
+                        and row.get("buildIdentity")
+                        == self.ledger.state["currentBuildIdentity"]
+                        and row["runKind"] in ("retest", "shared-regression")
+                    ),
+                    {},
+                )
+                measured = _mapping(last.get("assessment"))
+                reference = _mapping(measured.get("reference"))
+                if (
+                    target_window_id == identifier
+                    and self.ledger.plan.get("scheduleVersion") == "windows-v3"
+                    and not policy["limitReached"]
+                    and last.get("accepted") is False
+                    and measured.get("measurementComplete") is True
+                    and _mapping(
+                        _mapping(measured.get("performance")).get("relative")
+                    ).get("status")
+                    == "FAIL"
+                    and reference.get("usable") is True
+                    and (
+                        policy["optimizationCandidateCount"]
+                        < WINDOWS_THROUGHPUT_ONLY_CANDIDATES
+                        or reference.get("relativePolicy")
+                        == WINDOWS_THROUGHPUT_ONLY_POLICY
+                    )
+                    and is_sha256(last.get("reportSHA256"))
+                ):
+                    failed_relative = last["reportSHA256"]
+                else:
+                    raise ValueError(
+                        "strict candidate stage is closed; "
+                        "retest the retained build under its eligible policy"
+                    )
         if source_freeze.get("benchmark") != self.source_freeze.get("benchmark"):
             raise ValueError(
                 "benchmark changes require a new campaign and final revalidation"
@@ -339,20 +540,150 @@ class Campaign:
             shared=shared,
             affected_window_ids=affected_window_ids,
             protected_regressions=protected_regressions,
+            target_window_id=target_window_id,
         )
         self.active_candidate = {
             "candidateID": candidate_id,
             "changeSHA256": change_sha256,
             "parentBuildIdentity": parent,
             "candidateBuildIdentity": build_identity,
-            "runKind": "production-optimization",
+            "runKind": "regression-repair" if repair else "production-optimization",
         }
+        if target_window_id is not None:
+            self.active_candidate["targetWindowID"] = target_window_id
+        if repair:
+            self.ledger.state["candidates"][-1]["regressionRepairBasis"] = repair
+        if failed_relative:
+            self.active_candidate["failedRelativeReportSHA256"] = failed_relative
         self.source_freeze = deepcopy(source_freeze)
         self.configuration = deepcopy(run_configuration)
         self.p0 = {}
         return transition
 
-    def complete_candidate(self, review):
+    def _empty_regression_completion_scope(self, transition, platform_unsupported):
+        state = self.ledger.state
+        round_number = state["executionRound"]
+        applicable = self.ledger._applicable_round_windows(platform_unsupported)
+        windows_bounded = self.ledger.plan.get("scheduleVersion") == "windows-v3" and (
+            "affectedWindowIDs" in transition
+            or transition.get("sharedPathChange") is False
+        )
+        if (
+            (
+                not windows_bounded
+                and (
+                    transition.get("sharedPathChange") is not True
+                    or transition.get("historicalPassedWindowIDs") != []
+                )
+            )
+            or transition.get("initiatingExecutionRound") != round_number
+            or state["optimizationTasks"] != []
+            or not state["checkpoints"]
+            or state["checkpoints"][-1]["executionRound"] != round_number
+            or state["checkpoints"][-1].get("platformUnsupported", [])
+            != list(platform_unsupported)
+            or not applicable
+            or not set(applicable) <= state["primaryMeasurements"].keys()
+        ):
+            raise ValueError(
+                "empty regression completion needs a closed applicable round"
+            )
+        targets = sorted(applicable)
+        if windows_bounded:
+            # Candidate closure audits the affected retests. The final gate
+            # still checks every applicable window against the final build.
+            affected = transition.get("affectedWindowIDs")
+            if (
+                not isinstance(affected, list)
+                or any(not isinstance(key, str) for key in affected)
+                or affected != sorted(set(affected))
+                or not set(affected) <= self.ledger.windows.keys()
+            ):
+                raise ValueError("targeted completion needs its declared exact scope")
+            targets = sorted(set(applicable).intersection(affected))
+            passes = state["currentPasses"]
+            if (
+                not targets
+                or not set(applicable) <= passes.keys()
+                or any(passes[key]["runKind"] != "retest" for key in targets)
+            ):
+                raise ValueError("targeted completion needs closed exact retests")
+        return targets, self._completion_build_identity()
+
+    def _completion_build_identity(self):
+        source = self.source_freeze
+        binary = self.configuration.get("binarySHA256")
+        if (
+            not _mapping(source.get("core"))
+            or not _mapping(source.get("benchmark"))
+            or not is_sha256(binary)
+        ):
+            raise ValueError("candidate completion needs the exact frozen build")
+        return {
+            "coreSourceSHA256": digest(source["core"]),
+            "coreBinarySHA256": binary,
+            "benchmarkSHA256": digest(source["benchmark"]),
+        }
+
+    @staticmethod
+    def _matches_complete_build(assessment, identity):
+        measured = _mapping(assessment)
+        return measured.get("measurementComplete") is True and all(
+            _mapping(measured.get("identity")).get(key) == value
+            for key, value in identity.items()
+        )
+
+    def _has_measured_candidate_attribution(self, active, targets, identity):
+        from .mac_full_plan import scope_digest
+
+        for identifier in targets:
+            manifest = self.ledger.windows[identifier]
+            scope = scope_digest(manifest)
+            if active["runKind"] == "regression-repair":
+                proofs = [active["closedTarget"]] if active.get("closedTarget") else []
+            else:
+                proofs = [
+                    attempt["closedWindow"]
+                    for attempt in self.candidates.policy(manifest)["attempts"]
+                    if all(attempt.get(key) == value for key, value in active.items())
+                ]
+            for proof in proofs:
+                run_id = proof["runID"]
+                report_hash = proof["reportSHA256"]
+                rows = [
+                    row for row in self.ledger.state["runs"] if row["runID"] == run_id
+                ]
+                reports = [row for row in self.reports if row["runID"] == run_id]
+                if len(rows) != 1 or len(reports) != 1:
+                    continue
+                row, report = rows[0], reports[0]
+                assessment = _mapping(row.get("assessment"))
+                if (
+                    row.get("windowID") == report.get("windowID") == identifier
+                    and row.get("buildIdentity") == active["candidateBuildIdentity"]
+                    and row.get("runKind")
+                    in ("primary", "retest", "shared-regression", "final-qualification")
+                    and is_sha256(report_hash)
+                    and row.get("reportSHA256")
+                    == report.get("reportSHA256")
+                    == report_hash
+                    and assessment.get("scopeSHA256") == proof["scopeSHA256"] == scope
+                    and self._matches_complete_build(assessment, identity)
+                    and report.get("preflightOnly") is False
+                    and report.get("executionStatus") == "MEASURED"
+                    and report.get("status") == assessment.get("status")
+                    and all(
+                        _mapping(_mapping(assessment.get("gates")).get(key)).get(
+                            "status"
+                        )
+                        == "PASS"
+                        for key in ("input", "identity", "lifecycle", "cleanup")
+                    )
+                ):
+                    return True
+        return False
+
+    def complete_candidate(self, review, *, platform_unsupported=()):
         """End this candidate's attribution without granting qualifications."""
         from .mac_full_plan import scope_digest
 
@@ -374,7 +705,10 @@ class Campaign:
         if (
             not isinstance(transition, dict)
             or active.get("candidateBuildIdentity") != build
-            or active.get("runKind") != "production-optimization"
+            or active.get("runKind")
+            not in ("production-optimization", "regression-repair")
+            or (active["runKind"] == "regression-repair")
+            != ("regressionRepairBasis" in transition)
             or transition.get("candidateBuildIdentity") != build
             or transition.get("parentCandidate") != active.get("candidateID")
             or transition.get("parentBuildIdentity")
@@ -384,13 +718,44 @@ class Campaign:
         targets = transition.get("requiredRegression")
         if (
             not isinstance(targets, list)
-            or not targets
             or any(not isinstance(key, str) for key in targets)
             or targets != sorted(set(targets))
             or not set(targets) <= set(self.ledger.windows)
         ):
-            raise ValueError(
-                "completion needs the candidate's exact nonempty task scope"
+            raise ValueError("completion needs the candidate's exact task scope")
+        identity = None
+        focus = transition.get("targetWindowID")
+        if focus is not None:
+            state = self.ledger.state
+            if (
+                self.ledger.plan.get("scheduleVersion") != "windows-v3"
+                or focus not in transition.get("affectedWindowIDs", [])
+                or (
+                    focus
+                    not in self.ledger._applicable_round_windows(platform_unsupported)
+                    and not (
+                        focus in targets
+                        and (
+                            state.get("retainPassedWindows")
+                            or transition.get("regressionRepairBasis", {}).get(
+                                "repairWindowID"
+                            )
+                            == focus
+                        )
+                    )
+                )
+                or transition["initiatingExecutionRound"] != state["executionRound"]
+                or _mapping(state["currentPasses"].get(focus)).get("runKind")
+                != "retest"
+            ):
+                raise ValueError(
+                    "candidate completion needs its measured target retest"
+                )
+            targets = sorted({*targets, focus})
+            identity = self._completion_build_identity()
+        elif not targets:
+            targets, identity = self._empty_regression_completion_scope(
+                transition, platform_unsupported
             )
         completed = []
         for identifier in targets:
@@ -414,7 +779,10 @@ class Campaign:
                 not in ("primary", "retest", "shared-regression", "final-qualification")
                 or len(canonical) != 1
                 or canonical[0] != row
-                or not self.ledger._accepted(_mapping(row.get("assessment")))
+                or not self.ledger._accepted(
+                    _mapping(row.get("assessment")),
+                    self.ledger.windows[identifier]["packetPath"],
+                )
                 or _mapping(row.get("assessment")).get("scopeSHA256")
                 != scope_digest(self.ledger.windows[identifier])
                 or not is_sha256(row.get("reportSHA256"))
@@ -424,6 +792,10 @@ class Campaign:
                 or reports[0].get("preflightOnly") is not False
                 or reports[0].get("executionStatus") != "MEASURED"
                 or reports[0].get("status") != row["assessment"]["status"]
+                or (
+                    identity is not None
+                    and not self._matches_complete_build(row["assessment"], identity)
+                )
             ):
                 raise ValueError(
                     "every candidate task needs its current-build closed PASS"
@@ -436,6 +808,10 @@ class Campaign:
                     "assessmentSHA256": digest(row["assessment"]),
                 }
             )
+        if identity is not None and not self._has_measured_candidate_attribution(
+            active, [focus] if focus is not None else targets, identity
+        ):
+            raise ValueError("candidate completion needs real candidate attribution")
         expected = {
             "schemaVersion": 1,
             "kind": "mac-full-candidate-completion-v1",
@@ -528,8 +904,15 @@ class Campaign:
     ):
         if self.active_candidate is None:
             return
+        # Older Windows controllers kept the focus only on the transition.
+        target = self.ledger.state["candidates"][-1].get("targetWindowID")
+        if target is not None and target != manifest["windowID"]:
+            return
+        repairing = self.active_candidate["runKind"] == "regression-repair"
+        if repairing and self.active_candidate.get("closedTarget"):
+            return
         policy = self.candidates.policy(manifest)
-        if any(
+        if not repairing and any(
             row["candidateBuildIdentity"]
             == self.active_candidate["candidateBuildIdentity"]
             for row in policy["attempts"]
@@ -550,6 +933,8 @@ class Campaign:
         )
         if closed:
             candidate = deepcopy(self.active_candidate)
+            if target is not None:
+                candidate["targetWindowID"] = target
             from .mac_full_plan import scope_digest
 
             candidate["closedWindow"] = {
@@ -561,7 +946,10 @@ class Campaign:
                 "measurementClosed": True,
                 "ownersClosed": True,
             }
-            self.candidates.add(manifest, candidate)
+            if repairing:
+                self.active_candidate["closedTarget"] = candidate["closedWindow"]
+            else:
+                self.candidates.add(manifest, candidate)
 
     def _persist(self, writer, *, status=None):
         snapshot = self.snapshot(status=status)
@@ -917,7 +1305,9 @@ def _read_json(path, *, limit=32 * 1024 * 1024):
     return value
 
 
-def apply_checkpoint_action(campaign, action, proof, *, report=None):
+def apply_checkpoint_action(
+    campaign, action, proof, *, report=None, platform_unsupported=()
+):
     """Apply an audited owner decision without allocating test resources.
 
     Protected legacy contracts do not share a generic automatic evaluator.
@@ -944,7 +1334,9 @@ def apply_checkpoint_action(campaign, action, proof, *, report=None):
             "a persisted report and explicit execution-owner review required"
         )
     if action == "complete-candidate":
-        return campaign.complete_candidate(report)
+        return campaign.complete_candidate(
+            report, platform_unsupported=platform_unsupported
+        )
     if action == "close-cleanup":
         if (
             proof.get("exactOriginalOwnersVerified") is not True
@@ -1006,18 +1398,29 @@ def main(argv=None):
     parser.add_argument("--output")
     parser.add_argument("--checkpoint")
     parser.add_argument("--profiles", nargs="+")
+    parser.add_argument("--packet-path")
+    parser.add_argument("--platform-unsupported", nargs="*", default=())
     args = parser.parse_args(argv)
+    from .mac_full_plan import ANDROID_PACKET_PATH, PACKET_PATH, WINDOWS_PACKET_PATH
     from .pressure_catalog import catalogue
 
-    profiles = catalogue()
-    selected = (
-        list(profiles.values())
-        if not args.profiles
-        else [profiles[name] for name in args.profiles]
-    )
-    if not any(profile.name == "direct" for profile in selected):
-        selected.insert(0, profiles["direct"])
-    plan = build_plan(selected)
+    packet_path = args.packet_path or PACKET_PATH
+    if packet_path not in (PACKET_PATH, WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH):
+        parser.error(f"unsupported packet path {packet_path!r}")
+    if packet_path == WINDOWS_PACKET_PATH and not args.profiles:
+        from .windows_uwp_plan import build_windows_plan
+
+        plan = build_windows_plan()
+    else:
+        profiles = catalogue()
+        selected = (
+            list(profiles.values())
+            if not args.profiles
+            else [profiles[name] for name in args.profiles]
+        )
+        if not any(profile.name == "direct" for profile in selected):
+            selected.insert(0, profiles["direct"])
+        plan = build_plan(selected, packet_path=packet_path)
     if args.list:
         print(
             json.dumps(
@@ -1052,7 +1455,11 @@ def main(argv=None):
         proof = _read_json(args.action_record) if args.action_record else {}
         report = _read_json(proof["reportPath"]) if "reportPath" in proof else None
         result = apply_checkpoint_action(
-            campaign, args.checkpoint_action, proof, report=report
+            campaign,
+            args.checkpoint_action,
+            proof,
+            report=report,
+            platform_unsupported=tuple(args.platform_unsupported),
         )
         if report is not None:
             report_hash = digest(report)

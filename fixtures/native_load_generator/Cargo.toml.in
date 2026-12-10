@@ -1,5 +1,5 @@
 [package]
-name = "macos-native-client"
+name = "vole-load-generator"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -21,6 +21,9 @@ sha2 = "=0.11.1"
 tokio = { version = "=1.54.1", features = ["full"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "=0.7.20", features = ["rt"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Media", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Performance", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["test-util"] }

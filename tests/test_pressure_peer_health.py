@@ -44,6 +44,7 @@ class ServerVMIdentityTests(unittest.TestCase):
                 return_value=SimpleNamespace(
                     release="7.3.0-11-generic", machine="aarch64", nodename="benchmark"
                 ),
+                create=True,
             ),
             patch.object(health, "bounded_text", return_value=self.binding["bootID"]),
             patch.object(health, "file_identity", return_value={"sha256": "a" * 64}),
@@ -617,6 +618,25 @@ class PeerHealthTests(unittest.TestCase):
         ):
             health.bound_ports(11, "tcp")
 
+    def test_shadowtls_publishes_native_udp_only_when_selected(self):
+        from container_benchmark.interop import mihomo_interop
+        from container_benchmark.pressure_catalog import catalogue
+
+        for suffix, native_udp in (
+            ("shadowtls-v3", True),
+            ("shadowtls-v3-uot-v2", False),
+        ):
+            profile = catalogue()["2022-blake3-aes-128-gcm-" + suffix]
+            port = profile.case["port"]
+            node = mihomo_interop.node(profile.case, "192.0.2.10", "a" * 64)
+            with self.subTest(profile=profile.name):
+                self.assertEqual(
+                    pressure_peers.PeerLab.public_ports(
+                        profile, node, [{"ready_ports": [24501, port]}], [port]
+                    ),
+                    {"tcp": [port], "udp": [port] if native_udp else []},
+                )
+
     def test_public_peer_ports_include_realm_but_exclude_local_observers(self):
         from container_benchmark.port_budget import validate_profile_ports
         from container_benchmark.pressure_catalog import catalogue
@@ -657,7 +677,7 @@ class PeerHealthTests(unittest.TestCase):
                 def __init__(self, argv, log, record, *, limit):
                     self.log, self.record = log, record
                     self.process = Mock()
-                    if argv[1] == "logs":
+                    if "logs" in argv:
                         self.process.wait.side_effect = subprocess.TimeoutExpired(
                             argv, 10
                         )
@@ -682,7 +702,16 @@ class PeerHealthTests(unittest.TestCase):
                         ["container", "inspect", guest.name]
                     ),
                     (
-                        ["wslc", "logs", "--tail", "80", guest.name]
+                        [
+                            "docker",
+                            "--context",
+                            "desktop-linux",
+                            "container",
+                            "logs",
+                            "--tail",
+                            "80",
+                            guest.name,
+                        ]
                         if pressure_peers.container_backend.is_windows()
                         else ["container", "logs", "--boot", "-n", "80", guest.name]
                     ),

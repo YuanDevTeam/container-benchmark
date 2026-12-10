@@ -54,6 +54,8 @@ type manifest struct {
 	ReadyFile          string      `json:"ready_file,omitempty"`
 	PrepareRouteHoldMS int         `json:"prepare_route_hold_ms,omitempty"`
 	WeakNetwork        bool        `json:"weak_network,omitempty"`
+
+	MaxStartLeadSeconds int `json:"max_start_lead_seconds,omitempty"`
 }
 
 type udpFlowConfig struct {
@@ -338,9 +340,13 @@ func (l *ledger) start(request startRequest) (*windowState, error) {
 		if request.StartDelayMS != 0 {
 			return nil, errors.New("select one start clock")
 		}
+		maximum := l.config.MaxStartLeadSeconds
+		if maximum == 0 {
+			maximum = 10
+		}
 		delay := time.Unix(0, request.StartUnixNS).Sub(now)
-		if delay < 0 || delay > 10*time.Second {
-			return nil, errors.New("start wall mapping must be within the next ten seconds")
+		if delay < 0 || delay > time.Duration(maximum)*time.Second {
+			return nil, fmt.Errorf("start wall mapping must be within the next %d seconds", maximum)
 		}
 		start = now.Add(delay)
 	} else {

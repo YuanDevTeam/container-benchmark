@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
 	"sync"
 	"sync/atomic"
@@ -69,12 +70,12 @@ func (c *h2Packets) Close() {
 func (p *peer) serveH2IP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodConnect || r.ProtoMajor != 2 || r.TLS == nil ||
 		r.TLS.NegotiatedProtocol != "h2" || r.Host != p.config.ListenAuthority() ||
-		r.Header.Get("cf-connect-proto") != "cf-connect-ip" {
+		r.Header.Get("cf-connect-proto") != "cf-connect-ip" || !p.recordOuter(r) {
 		p.rejectIP(w, "connect-request")
 		return
 	}
 	p.mu.Lock()
-	if p.ipBusy || p.closed {
+	if p.ipBusy || p.closed || p.draining {
 		p.mu.Unlock()
 		p.rejectIP(w, "connect-state")
 		return
@@ -96,7 +97,7 @@ func (p *peer) serveH2IP(w http.ResponseWriter, r *http.Request) {
 	conn := &h2Packets{body: r.Body, writer: w, parser: http3.NewCapsuleParser(r.Body)}
 	item := &flow{target: tun, cancel: conn.Close}
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || p.draining {
 		p.mu.Unlock()
 		conn.Close()
 		return
@@ -150,21 +151,28 @@ func serveH2(p *peer, tlsConfig *tls.Config) error {
 	p.snapshot()
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
+	drain := make(chan os.Signal, 1)
+	signal.Notify(drain, syscall.SIGUSR1)
+	defer signal.Stop(drain)
 	finished := make(chan error, 1)
 	go func() { finished <- server.ServeTLS(listener, "", "") }()
-	select {
-	case <-finished:
-		p.stop()
-		_ = server.Close()
-		p.handlers.Wait()
-		p.snapshot()
-		return errors.New("serve")
-	case <-ctx.Done():
+	for {
+		select {
+		case <-drain:
+			p.drainOwnedSession()
+		case <-finished:
+			p.stop()
+			_ = server.Close()
+			p.handlers.Wait()
+			p.snapshot()
+			return errors.New("serve")
+		case <-ctx.Done():
+			p.stop()
+			_ = server.Close()
+			<-finished
+			p.handlers.Wait()
+			p.snapshot()
+			return nil
+		}
 	}
-	p.stop()
-	_ = server.Close()
-	<-finished
-	p.handlers.Wait()
-	p.snapshot()
-	return nil
 }

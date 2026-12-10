@@ -28,6 +28,36 @@ func TestPressureL4MapsOnlyOwnedNamesAndKeepsControlOutsideTheProxy(t *testing.T
 	}
 }
 
+func TestWindowsPressureL4DoesNotRelayManagementOrUnexpectedPorts(t *testing.T) {
+	cfg := config{
+		Listen: "172.24.63.250:24820", Origin: "172.24.63.248:24500",
+		ExpectedOuterIPv4: "172.24.48.1",
+		PressureTargets: map[string]string{
+			"172.24.63.248": "172.24.63.248", "172.24.63.249": "172.24.63.249",
+		},
+		PressureTCPPorts: []uint16{28201, 28202, 28203},
+	}
+	targets, err := cfg.targetIPs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &peer{config: cfg, ipTargets: targets}
+	for _, authority := range []string{"172.24.63.248:28201", "172.24.63.249:28203"} {
+		if target, allowed := p.proxyTarget(authority); !allowed || target != authority {
+			t.Errorf("expected owned endpoint %s", authority)
+		}
+	}
+	for _, authority := range []string{"172.24.63.248:28200", "172.24.63.249:24004", "172.24.63.246:28201"} {
+		if _, allowed := p.proxyTarget(authority); allowed {
+			t.Errorf("accepted unexpected endpoint %s", authority)
+		}
+	}
+	cfg.PressureTCPPorts = []uint16{28201, 28201, 28203}
+	if _, err := cfg.targetIPs(); err == nil {
+		t.Error("duplicate pressure port accepted")
+	}
+}
+
 func TestPressureUsesPrivateDNSAndPreservesPublicTunnelAuthority(t *testing.T) {
 	cfg := config{
 		Listen: "0.0.0.0:24550", Origin: "192.168.8.172:24500",
@@ -44,6 +74,35 @@ func TestPressureUsesPrivateDNSAndPreservesPublicTunnelAuthority(t *testing.T) {
 	}
 	if pressure, exists := targets[netip.MustParseAddr("10.210.0.5")]; !exists || pressure {
 		t.Fatal("private peer DNS did not receive a DNS-only permission")
+	}
+}
+
+func TestWindowsPressureL4AllowsOnlyItsOwnedNodeDNSListener(t *testing.T) {
+	cfg := config{
+		Listen: "172.24.63.250:24823", Origin: "172.24.63.248:24500",
+		PeerIP: "172.24.63.250", ExpectedOuterIPv4: "172.24.48.1",
+		DNSOrigin: "172.24.63.250:24553",
+		PressureTargets: map[string]string{
+			"172.24.63.248": "172.24.63.248", "172.24.63.249": "172.24.63.249",
+		},
+		PressureTCPPorts: []uint16{28201, 28202, 28203},
+	}
+	targets, err := cfg.targetIPs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &peer{config: cfg, ipTargets: targets}
+	if target, ok := p.proxyTarget(cfg.DNSOrigin); !ok || target != cfg.DNSOrigin {
+		t.Fatal("missing owned TCP DNS listener")
+	}
+	for _, unwanted := range []string{"172.24.63.250:24004", "172.24.63.248:24004"} {
+		if _, ok := p.proxyTarget(unwanted); ok {
+			t.Fatalf("proxied the independent pressure DNS port: %s", unwanted)
+		}
+	}
+	cfg.DNSOrigin = "172.24.63.250:24004"
+	if _, err := cfg.targetIPs(); err == nil {
+		t.Fatal("accepted an alternate DNS port")
 	}
 }
 
@@ -85,5 +144,27 @@ func TestPressureIPUsesBothOwnedOriginsAndDynamicPorts(t *testing.T) {
 	}
 	if p.allowedPacket(packet(netip.MustParseAddr("203.0.113.4"), true), true) {
 		t.Fatal("pressure packet escaped the owned origin allowlist")
+	}
+}
+
+func TestReferenceOuterIPv4Validation(t *testing.T) {
+	cfg := config{
+		Listen: "172.24.63.250:24820", Origin: "172.24.63.248:24500",
+		ExpectedOuterIPv4: "172.24.48.1", ReferenceOuterIPv4: "172.24.63.246",
+		PressureTargets: map[string]string{
+			"172.24.63.248": "172.24.63.248", "172.24.63.249": "172.24.63.249",
+		},
+		PressureTCPPorts: []uint16{28201, 28202, 28203},
+	}
+	if _, err := cfg.targetIPs(); err != nil {
+		t.Fatalf("expected valid reference outer IPv4: %v", err)
+	}
+	cfg.ReferenceOuterIPv4 = cfg.ExpectedOuterIPv4
+	if _, err := cfg.targetIPs(); err == nil {
+		t.Fatal("duplicate reference outer IPv4 accepted")
+	}
+	cfg.ReferenceOuterIPv4 = "198.51.100.1"
+	if _, err := cfg.targetIPs(); err == nil {
+		t.Fatal("non-private reference outer IPv4 accepted")
 	}
 }

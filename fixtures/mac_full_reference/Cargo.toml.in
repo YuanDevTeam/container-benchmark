@@ -1,5 +1,5 @@
 [package]
-name = "mac-full-reference"
+name = "vole-load-generator"
 version = "0.1.0"
 edition = "2024"
 publish = false

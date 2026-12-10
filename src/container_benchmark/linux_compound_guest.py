@@ -19,6 +19,7 @@ from .mac_driver import _save_private
 from .mac_full_linux_reference import (
     CLIENT_ADDRESS,
     CONTROLLER,
+    LOAD_GENERATOR_ARTIFACT,
     MAX_JSON_BYTES,
     _controller_connections,
     _finish_group,
@@ -42,7 +43,7 @@ INPUTS = {
     "manifestSHA256": "guest-manifest.json",
     "coreInputSHA256": "core-input.json",
     "voleSHA256": "artifacts/vole",
-    "driverSHA256": "artifacts/mac-full-reference",
+    "driverSHA256": LOAD_GENERATOR_ARTIFACT,
     "caCertSHA256": "ca/ca-cert.pem",
     "caKeySHA256": "ca/ca-key.pem",
     "geoSiteSHA256": "geodata/geosite.dat",

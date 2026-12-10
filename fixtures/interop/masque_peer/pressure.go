@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +16,16 @@ func (c config) targetIPs() (map[netip.Addr]bool, error) {
 	if len(c.PressureTargets) > 8 {
 		return nil, errors.New("pressure-targets")
 	}
+	if c.PreparedIPv4Network != (c.EgressInterface != "") || c.PreparedIPv4Network &&
+		(!c.ConnectIP || len(c.PressureTargets) == 0 || c.ExpectedOuterIPv4 == "" ||
+			!regexp.MustCompile(`^vole[0-9a-f]{10}$`).MatchString(c.EgressInterface)) {
+		return nil, errors.New("pressure-ip-network")
+	}
+	if c.PressureIPDNSAnswers != nil || (c.PreparedIPv4Network && c.DNSOrigin != "") {
+		if !c.validPressureIPDNS() {
+			return nil, errors.New("pressure-ip-dns")
+		}
+	}
 	targets := make(map[netip.Addr]bool)
 	host, _, err := net.SplitHostPort(c.Origin)
 	if err != nil {
@@ -23,6 +34,35 @@ func (c config) targetIPs() (map[netip.Addr]bool, error) {
 	origin, err := netip.ParseAddr(host)
 	if err != nil {
 		return nil, errors.New("origin")
+	}
+	if c.PressureTCPPorts != nil {
+		if c.ConnectIP || len(c.PressureTargets) == 0 || len(c.PressureTCPPorts) != 3 {
+			return nil, errors.New("pressure-tcp-ports")
+		}
+		ports := make(map[uint16]bool, 3)
+		for _, port := range c.PressureTCPPorts {
+			if port < 1024 || ports[port] {
+				return nil, errors.New("pressure-tcp-ports")
+			}
+			ports[port] = true
+		}
+	}
+	if c.ExpectedOuterIPv4 != "" {
+		outer, outerErr := netip.ParseAddr(c.ExpectedOuterIPv4)
+		listener, listenErr := netip.ParseAddrPort(c.Listen)
+		if outerErr != nil || listenErr != nil || !outer.Is4() || !outer.IsPrivate() ||
+			!listener.Addr().Is4() || !listener.Addr().IsPrivate() || listener.Port() == 0 ||
+			(c.ConnectIP && (!c.PreparedIPv4Network || (c.Network != "h3" && c.Network != "h2"))) ||
+			(!c.ConnectIP && ((c.Network != "" && c.Network != "h3") || c.PressureTCPPorts == nil)) {
+			return nil, errors.New("pressure-outer-ipv4")
+		}
+	}
+	if c.ReferenceOuterIPv4 != "" {
+		ref, refErr := netip.ParseAddr(c.ReferenceOuterIPv4)
+		if c.ExpectedOuterIPv4 == "" || refErr != nil || !ref.Is4() || !ref.IsPrivate() ||
+			c.ReferenceOuterIPv4 == c.ExpectedOuterIPv4 {
+			return nil, errors.New("pressure-outer-ipv4")
+		}
 	}
 	if len(c.PressureTargets) == 0 {
 		targets[origin] = false
@@ -52,6 +92,12 @@ func (c config) targetIPs() (map[netip.Addr]bool, error) {
 			(len(c.PressureTargets) > 0 && host != c.sourceIP()) {
 			return nil, errors.New("dns-origin")
 		}
+		if c.ExpectedOuterIPv4 != "" && c.PressureTCPPorts != nil {
+			listener := netip.MustParseAddrPort(c.Listen)
+			if ip != listener.Addr() || portNumber != 24553 || listener.Port() != 24823 {
+				return nil, errors.New("pressure-dns-origin")
+			}
+		}
 		if _, exists := targets[ip]; !exists {
 			targets[ip] = false
 		}
@@ -77,6 +123,9 @@ func (p *peer) allowedPort(ip netip.Addr, port uint16) bool {
 		return port == 24500 || p.config.DNSOrigin == net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
 	}
 	if pressure {
+		if p.config.PressureTCPPorts != nil {
+			return slices.Contains(p.config.PressureTCPPorts, port)
+		}
 		return port >= 1024 && port != 24003 // Never proxy workload control.
 	}
 	return p.config.DNSOrigin == net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))

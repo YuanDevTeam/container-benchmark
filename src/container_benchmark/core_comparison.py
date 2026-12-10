@@ -41,7 +41,7 @@ def linux_client_execution():
     return execution_scope(
         client_os="linux",
         client_arch=architecture(),
-        backend="wslc" if is_windows() else "apple-container",
+        backend="docker-desktop" if is_windows() else "apple-container",
         tun_kind="linux-real-tun",
     )
 

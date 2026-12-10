@@ -19,6 +19,7 @@ MAX_FD_SCAN = 1024
 MAX_FD_RECORDS = 128
 MAX_FILTER_PORTS = 512
 IDENTITY_SOURCE = "owned-guest-procfs-v1"
+MASQUE_DNS_SCRIPT = "/benchmark/fixtures/interop/masque_dns.py"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 IMAGE_BINDING_FIELDS = (
     "preparedImageFingerprint",
@@ -67,7 +68,10 @@ def _source_manifest(files):
         path = entry["path"]
         if (
             not isinstance(path, str)
-            or not path.startswith("/benchmark/src/container_benchmark/")
+            or (
+                not path.startswith("/benchmark/src/container_benchmark/")
+                and path != MASQUE_DNS_SCRIPT
+            )
             or ".." in Path(path).parts
             or not path.endswith(".py")
             or path in seen
@@ -206,6 +210,9 @@ def prelaunch_identity(root):
                     raise ValueError(
                         "Python peer module is not a frozen launcher source"
                     )
+                launchers.append({"path": path, "sha256": source_paths[path]})
+            elif len(argv) >= 3 and argv[1] == "-B" and argv[2] in source_paths:
+                path = argv[2]
                 launchers.append({"path": path, "sha256": source_paths[path]})
             elif "-c" not in argv:
                 raise ValueError("unsupported unfrozen Python peer launcher")

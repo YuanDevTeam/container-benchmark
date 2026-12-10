@@ -174,13 +174,30 @@ class LinuxGuest:
         kernel=None,
         kernel_manifest=None,
         publish_ports=(),
+        ipvlan_addresses=(),
     ):
         self.root = Path(root)
         self.image = image
         self.cache = cache
         self.role = role
+        self.runtime_tun = role not in {
+            "builder",
+            "packages",
+        } and not role.endswith("-builder")
+        # Docker can set non-runtime UTS hostnames without adding SYS_ADMIN.
+        self.declared_hostname = (
+            GUEST_HOSTNAME
+            if container_backend.is_windows() and not self.runtime_tun
+            else None
+        )
         self.publish_ports = published_ports(publish_ports)
-        if network not in (NETWORK, "default"):
+        self.ipvlan_addresses = tuple(ipvlan_addresses)
+        self._ipvlan = None
+        if self.ipvlan_addresses:
+            if not container_backend.is_windows():
+                raise ValueError("Docker IPvlan attachment requires Windows")
+            network = "none"
+        elif network not in (NETWORK, "default"):
             raise ValueError("unsupported owned Linux guest network")
         self.network = network
         self.kernel = kernel_file_identity(kernel) if kernel is not None else None
@@ -259,6 +276,21 @@ class LinuxGuest:
         if self.kernel is not None:
             verify_kernel_override(self.kernel_environment, self.kernel["path"])
         self.kernel = kernel_file_identity(self.kernel_environment["paths"]["image"])
+        runtime_tun = self.runtime_tun
+        if container_backend.is_windows():
+            guest_capabilities = (
+                (
+                    "--cap-add",
+                    "NET_ADMIN",
+                    "--cap-add",
+                    "SYS_ADMIN",
+                    *container_backend.DOCKER_TUN_DEVICE,
+                )
+                if runtime_tun
+                else ()
+            )
+        else:
+            guest_capabilities = ("--cap-add", "ALL")
         try:
             if self.kernel is not None:
                 self._check_kernel()
@@ -282,12 +314,17 @@ class LinuxGuest:
                 "--detach",
                 "--name",
                 self.name,
+                *(
+                    ("--hostname", self.declared_hostname)
+                    if self.declared_hostname
+                    else ()
+                ),
                 "--label",
                 f"purpose={PURPOSE}",
                 "--label",
                 f"benchmark-run={self.lab.run_id}",
                 "--network",
-                f"{self.network},mtu=1500",
+                "none" if self.network == "none" else f"{self.network},mtu=1500",
                 *[
                     argument
                     for specification in self.publish_ports
@@ -297,8 +334,7 @@ class LinuxGuest:
                 *self.resource_arguments,
                 "--arch",
                 architecture(),
-                "--cap-add",
-                "ALL",
+                *guest_capabilities,
                 "--env",
                 "PATH=" + GUEST_PATH,
                 "--env",
@@ -352,7 +388,13 @@ class LinuxGuest:
             )
             self.record.update(
                 started=True,
-                network_mode="nat-build-only" if self.network == "default" else "nat",
+                network_mode=(
+                    "docker-ipvlan"
+                    if self.ipvlan_addresses
+                    else "nat-build-only"
+                    if self.network == "default"
+                    else "nat"
+                ),
             )
             state = json.loads(command("inspect", self.name))[0]
             self.record["published_ports_observed"] = state["configuration"].get(
@@ -393,24 +435,41 @@ class LinuxGuest:
             )
             if self.role != "image-builder":
                 verify_prepared_guest(self)
-            network = state["status"]["networks"][0]
-            if platform.system() == "Windows":
-                observed_mtu = command(
-                    "exec", self.name, "/bin/cat", "/sys/class/net/eth0/mtu"
-                ).strip()
-                if not observed_mtu.isdecimal():
-                    raise RuntimeError("owned guest network MTU was not observed")
-                mtu = int(observed_mtu)
+            if self.ipvlan_addresses:
+                from . import windows_uwp_docker_net as docker_net
+
+                container_id = docker_net._run(
+                    [
+                        *docker_net.DOCKER,
+                        "container",
+                        "inspect",
+                        "--format",
+                        "{{.Id}}",
+                        self.name,
+                    ]
+                )
+                self._ipvlan = docker_net.attach(container_id, self.ipvlan_addresses)
+                self.record["ipvlan"] = dict(self._ipvlan)
+                mtu = self._ipvlan["mtu"]
+                self.ipv4 = self.ipvlan_addresses[0]
+                self.ipv6 = ""
             else:
-                mtu = network["mtu"]
+                network = state["status"]["networks"][0]
+                if platform.system() == "Windows":
+                    observed_mtu = command(
+                        "exec", self.name, "/bin/cat", "/sys/class/net/eth0/mtu"
+                    ).strip()
+                    if not observed_mtu.isdecimal():
+                        raise RuntimeError("owned guest network MTU was not observed")
+                    mtu = int(observed_mtu)
+                else:
+                    mtu = network["mtu"]
+                self.ipv4 = network["ipv4Address"].split("/")[0]
+                self.ipv6 = network.get("ipv6Address", "").split("/")[0]
             if mtu != 1500:
                 raise RuntimeError("Linux benchmark guest MTU differs from 1500")
             self.record["mtu"] = mtu
-            self.ipv4 = network["ipv4Address"].split("/")[0]
-            self.ipv6 = network.get("ipv6Address", "").split("/")[0]
-            if self.role not in {"builder", "packages"} and not self.role.endswith(
-                "-builder"
-            ):
+            if runtime_tun:
                 namespace = container_backend.prepare_tun_namespace(
                     self.name, execute=command
                 )
@@ -436,12 +495,32 @@ class LinuxGuest:
                 boot_record["error"] = {"kind": kind}
                 primary.add_note("Owned guest boot log capture failed: " + kind)
             try:
-                self.peer.stop()
+                self._cleanup_guest()
             except BaseException as failure:
                 kind = type(failure).__name__
                 self.record["startup_cleanup_error"] = {"kind": kind}
                 primary.add_note("Owned guest startup cleanup failed: " + kind)
             raise
+
+    def _cleanup_guest(self):
+        attachment = self._ipvlan
+        self._ipvlan = None
+        detach_error = None
+        if attachment is not None:
+            from . import windows_uwp_docker_net as docker_net
+
+            try:
+                docker_net.detach(attachment)
+            except BaseException as error:
+                detach_error = error
+        self.peer.stop()
+        if attachment is not None:
+            from . import windows_uwp_docker_net as docker_net
+
+            docker_net.assert_detached(attachment)
+            self.record["ipvlanDetached"] = detach_error is None
+        if detach_error is not None:
+            raise detach_error
 
     def _check_kernel(self):
         if kernel_file_identity(self.kernel["path"]) != self.kernel:
@@ -478,7 +557,7 @@ class LinuxGuest:
         )
 
     def __exit__(self, *_):
-        self.peer.stop()
+        self._cleanup_guest()
 
 
 def builder_inputs(root):
@@ -498,15 +577,13 @@ def builder_inputs(root):
 def _configure_hostname(guest):
     # Mieru derives implicit wire defaults from the runtime hostname.
     log = guest.log_dir / "hostname.log"
+    check = "import json,socket; print(json.dumps({'hostname': socket.gethostname()}))"
+    arguments = []
+    if guest.declared_hostname is None:
+        check = "import socket,sys; socket.sethostname(sys.argv[1].encode()); " + check
+        arguments.append(GUEST_HOSTNAME)
     guest.execute(
-        [
-            "python3",
-            "-B",
-            "-c",
-            "import json,socket,sys; socket.sethostname(sys.argv[1].encode()); "
-            "print(json.dumps({'hostname': socket.gethostname()}))",
-            GUEST_HOSTNAME,
-        ],
+        ["python3", "-B", "-c", check, *arguments],
         log,
         timeout=10,
     )

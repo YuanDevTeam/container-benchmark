@@ -28,6 +28,7 @@ from .mac_driver import _save_private, verify_inputs
 from .mac_full_acceptance import assess_window
 from .mac_full_collect import bind_window, collect, public_record
 from .mac_full_linux_reference import (
+    LOAD_GENERATOR_ARTIFACT,
     _json,
     _native_reference_paths,
     build_reference,
@@ -90,7 +91,7 @@ def _stage_client(window, manifest, core_binary, driver_binary):
     paths = {
         "coreInputSHA256": (window / "inputs/core-config.json", "core-input.json"),
         "voleSHA256": (core_binary, "artifacts/vole"),
-        "driverSHA256": (driver_binary, "artifacts/mac-full-reference"),
+        "driverSHA256": (driver_binary, LOAD_GENERATOR_ARTIFACT),
         "caCertSHA256": (window / "inputs/tls/mitm-ca.pem", "ca/ca-cert.pem"),
         "caKeySHA256": (window / "inputs/tls/mitm-ca.key", "ca/ca-key.pem"),
         "geoSiteSHA256": (window / "inputs/geodata/geosite.dat", "geodata/geosite.dat"),

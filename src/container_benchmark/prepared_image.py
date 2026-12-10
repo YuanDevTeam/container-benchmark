@@ -319,8 +319,12 @@ def _resolve_packages(base, requested):
 def apt_candidates(output):
     """APT's C-locale simulation identifies the exact transitive install set."""
     native = architecture()
-    # APT lists temporarily broken dependencies after the candidate identity.
-    dependency_status = rf"(?: \[(?:[a-z0-9][a-z0-9+.-]*:{re.escape(native)} )+\])?"
+    # APT reports individual Breaks relations before the temporarily broken set.
+    native_package = rf"[a-z0-9][a-z0-9+.-]*:{re.escape(native)}"
+    dependency_status = (
+        rf"(?: \[{native_package} on {native_package}\])*"
+        rf"(?: \[(?:{native_package} )+\])?"
+    )
     result = []
     for line in output.splitlines():
         if not line.startswith("Inst "):
@@ -466,7 +470,7 @@ def _inspect(reference):
         raise ValueError("prepared image inspection requires one exact image")
     row = rows[0]
     if os.name == "nt":
-        # WSLC exposes a local config ID for an imported, unpushed image.
+        # Docker's local image ID depends on the image store in use.
         digest = row["configuration"]["descriptor"]["digest"]
     else:
         # Apple can wrap the imported manifest in a manager-created index. The
@@ -491,7 +495,7 @@ def _inspect(reference):
 
 
 def _oci_config_digest(archive):
-    """WSLC names a local image by config digest, Apple by manifest digest."""
+    """Return the config digest used by Docker's classic image store."""
     with tarfile.open(archive) as source:
         index = json.load(source.extractfile("index.json"))
         digest = index["manifests"][0]["digest"]
@@ -684,13 +688,13 @@ def ensure_prepared_image(root=None, *, extra_packages=()):
             with ownership.image_acquisition(reference):
                 command("image", "load", "--input", record["archivePath"], timeout=1200)
                 observed = _inspect(reference)
-        expected_digest = record[
-            "ociConfigDigest" if os.name == "nt" else "ociManifestDigest"
-        ]
-        if observed != expected_digest:
+        identities = {record["ociManifestDigest"]: "oci-manifest"}
+        if os.name == "nt":
+            identities[record["ociConfigDigest"]] = "local-config"
+        if observed not in identities:
             raise ValueError("loaded prepared image differs from its OCI identity")
         record["digest"] = observed
-        record["identityKind"] = "local-config" if os.name == "nt" else "oci-manifest"
+        record["identityKind"] = identities[observed]
         temporary = record_path.with_name(".record-" + uuid.uuid4().hex)
         save(temporary, record)
         temporary.replace(record_path)

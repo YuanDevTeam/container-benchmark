@@ -106,6 +106,13 @@ def _run(*argv, allow_absent=False):
         raise IsolationError(
             f"{os.path.basename(argv[0])} observation failed"
         ) from None
+    if (
+        allow_absent
+        and not result.stdout.strip()
+        and result.stderr.strip().lower()
+        == "route: writing to routing socket: not in table"
+    ):
+        return None
     if result.returncode != 0:
         if allow_absent and "not in table" in result.stderr.lower():
             return None

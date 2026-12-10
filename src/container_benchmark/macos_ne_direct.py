@@ -100,10 +100,10 @@ def _build_record(record_path, core, *, generator):
         commit = compiled.get("commit", "")
         files = (
             (
-                "fixtures/macos_native_client",
+                "fixtures/native_load_generator",
                 "fixtures/mac_http",
                 "fixtures/mac_full_reference/src/udp_io.rs",
-                "src/container_benchmark/macos_native_client_build.py",
+                "src/container_benchmark/native_load_generator_build.py",
                 "src/container_benchmark/mac_full_linux_reference.py",
                 "src/container_benchmark/mac_http_h2_source.py",
             )

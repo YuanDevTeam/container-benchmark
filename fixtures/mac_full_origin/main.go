@@ -36,6 +36,9 @@ func validateManifest(config manifest) error {
 	if config.PrepareRouteHoldMS != 0 && config.PrepareRouteHoldMS != 250 {
 		return errors.New("prepare_route_hold_ms must be zero or 250")
 	}
+	if config.MaxStartLeadSeconds != 0 && (config.MaxStartLeadSeconds < 10 || config.MaxStartLeadSeconds > 35) {
+		return errors.New("max_start_lead_seconds must be zero or between 10 and 35")
+	}
 	if config.UDPDestinations != 1 && config.UDPDestinations != 64 {
 		return errors.New("UDP business destinations must remain one or sixty-four")
 	}

@@ -16,14 +16,16 @@ import uuid
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 
-from .bench_tls import stage_tls
+from .bench_tls import _read_private, stage_tls
 from .geodata import contains_ip, selection_statistics, witnesses
 from .inputs import save, sha256, source_identity
 from .mac_driver import _private_text, _root, _save_private
 from .mac_full_plan import (
+    ANDROID_PACKET_PATH,
     HTTP_FAMILIES,
     LINUX_PACKET_PATH,
     PACKET_PATH,
+    WINDOWS_PACKET_PATH,
     digest,
     manifest_for_profile,
 )
@@ -44,6 +46,8 @@ DEFAULT_PORTS = {
     "udpBase": 28300,
     "dns": 24004,
 }
+WINDOWS_UDP_SOURCE_BASE = 37000
+NODE_DNS_NAMES = ("hit.masque-witness.invalid", "miss.masque-witness.invalid")
 CONTROLLER_PORT = 29090
 GUEST_ROOT = "/run/benchmark/inputs"
 SCOPE = "macOS packet tunnel Network Extension with owned Linux VM endpoints"
@@ -179,6 +183,72 @@ def _ports(value, candidate_ports=()):
     return result
 
 
+def _branch_ports(value, candidate_ports, controller_port):
+    """Reserve disjoint listeners for two origins published on one IPv4."""
+    if not isinstance(value, dict) or set(value) != set(BRANCHES):
+        raise ValueError("independent origin ports require exactly hit and miss")
+    required = set(DEFAULT_PORTS) - {"dns"}
+    if any(not isinstance(row, dict) or required - set(row) for row in value.values()):
+        raise ValueError("each branch needs explicit control, HTTP, TLS and UDP ports")
+    ports = {branch: _ports(value[branch], candidate_ports) for branch in BRANCHES}
+    reserved = {controller_port, DEFAULT_PORTS["dns"]}
+    for row in ports.values():
+        if row["dns"] != DEFAULT_PORTS["dns"]:
+            raise ValueError("the shared CN DNS listener must retain its declared port")
+        listeners = {row[key] for key in required - {"udpBase"}} | set(
+            range(row["udpBase"], row["udpBase"] + 64)
+        )
+        if listeners & reserved:
+            raise ValueError(
+                "independent origin listeners collide with another owned port"
+            )
+        reserved.update(listeners)
+    return ports
+
+
+def _port_match(network, ipv4, ports, *, geosite=False):
+    clauses = [
+        f"(NETWORK,{network})",
+        f"(IP-CIDR,{ipv4}/32,no-resolve)",
+        f"(DST-PORT,{ports})",
+    ]
+    reported = [f"(Network,{network})", f"(IPCIDR,{ipv4}/32)", f"(DstPort,{ports})"]
+    if geosite:
+        clauses.append("(GEOSITE,cn)")
+        reported.append("(GeoSite,cn)")
+    return "AND,(" + ",".join(clauses) + ")", {
+        "rule": "AND",
+        "rulePayload": "(" + ",".join(reported) + ")",
+    }
+
+
+def _port_routing(ipv4, branch_ports, workload):
+    rules = []
+    witnesses = {"http": {}, "udp": {}}
+    udp_destinations = workload["udpDestinationsPerAssociation"]
+    for branch, group in zip(BRANCHES, ("CN", "OTHER"), strict=True):
+        ports = branch_ports[branch]
+        tcp_ports = "/".join(str(ports[key]) for key in ("plain", "tlsH1", "tlsH2"))
+        rule, witnesses["http"][branch] = _port_match(
+            "tcp", ipv4, tcp_ports, geosite=branch == "hit"
+        )
+        rules.append(f"{rule},{group}")
+        if branch == "hit":
+            # Refuse CN TCP endpoints if GeoSite did not match this session.
+            reject, _ = _port_match("tcp", ipv4, tcp_ports)
+            rules.append(f"{reject},REJECT")
+        if udp_destinations:
+            start = ports["udpBase"]
+            udp_ports = (
+                f"{start}-{start + udp_destinations - 1}"
+                if udp_destinations > 1
+                else str(start)
+            )
+            rule, witnesses["udp"][branch] = _port_match("udp", ipv4, udp_ports)
+            rules.append(f"{rule},{group}")
+    return [*rules, "GEOIP,cn,REJECT", "MATCH,REJECT"], witnesses
+
+
 def full_flows(public_manifest):
     """Expand the exact family/cell plan without creating per-flow scripts."""
     result = []
@@ -302,12 +372,17 @@ def prepare(
     dns_socket_priority=None,
     controller_port=CONTROLLER_PORT,
     ports=None,
+    origin_ports_by_branch=None,
     guest_root=GUEST_ROOT,
     preflight_only=False,
     group_id=1,
+    execution_round=None,
     native_hop_ack_witness=False,
+    windows_masque_node_dns=False,
+    android_masque_node_dns=False,
     packet_path=PACKET_PATH,
     linux_dns_source_ipv4=None,
+    windows_dns_source_ipv4=None,
     weak_network=False,
 ):
     """Freeze one fresh full window; resource execution belongs to its caller."""
@@ -320,13 +395,14 @@ def prepare(
         native_hop_ack_witness
         and (
             preflight_only
-            or packet_path != PACKET_PATH
+            or packet_path
+            not in (PACKET_PATH, WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH)
             or profile.backend != "hysteria2"
             or profile.name not in NATIVE_HOP_ACK_PROFILES
         )
     ):
         raise ValueError(
-            "native-hop ACK witness requires a formal macOS HY2 hop window"
+            "native-hop ACK witness requires a formal native HY2 hop window"
         )
     if type(controller_port) is not int or not 1024 <= controller_port <= 65535:
         raise ValueError("controller requires a private nonprivileged loopback port")
@@ -334,6 +410,7 @@ def prepare(
         profile,
         mode,
         group_id=group_id,
+        execution_round=execution_round,
         packet_path=packet_path,
         weak_network=weak_network,
     )
@@ -341,8 +418,24 @@ def prepare(
     origins = _branch_addresses(origin_ipv4)
     expected_sources = _branch_addresses(expected_origin_source_ipv4)
     linux = packet_path == LINUX_PACKET_PATH
+    windows = packet_path == WINDOWS_PACKET_PATH
+    if windows_masque_node_dns and (
+        not windows or profile.backend != "masque" or not profile.case.get("node_dns")
+    ):
+        raise ValueError(
+            "node DNS witness requires a scoped Windows MASQUE DNS profile"
+        )
+    if android_masque_node_dns and (
+        packet_path != ANDROID_PACKET_PATH
+        or preflight_only
+        or profile.backend != "masque"
+        or not profile.case.get("node_dns")
+    ):
+        raise ValueError("Android node DNS witness requires a formal MASQUE DNS window")
     if linux != (linux_dns_source_ipv4 is not None):
         raise ValueError("Linux DNS requires the exact owned client source IPv4")
+    if windows != (windows_dns_source_ipv4 is not None):
+        raise ValueError("Windows DNS requires the exact owned WSL-facing source IPv4")
     if not isinstance(dns_upstream, (tuple, list)) or len(dns_upstream) != 2:
         raise ValueError("DNS requires an explicit owned transport endpoint")
     dns_host, dns_port = dns_upstream
@@ -398,10 +491,47 @@ def prepare(
             raise ValueError(
                 "actual proxy candidates differ from the pre-resource preflight"
             )
-    selected_ports = _ports(ports, (*profile_ports, *node_ports))
-    if linux and (dns_host, dns_port) != (origins["hit"], selected_ports["dns"]):
-        raise ValueError("Linux pressure DNS must use its owned CN origin")
-    root = _root(root, new=True)
+    candidate_ports = (*profile_ports, *node_ports)
+    split_ports = origin_ports_by_branch is not None
+    if split_ports:
+        if (
+            ports is not None
+            or linux
+            or windows
+            or weak_network
+            or (native_hop_ack_witness and packet_path != ANDROID_PACKET_PATH)
+            or origins["hit"] != origins["miss"]
+        ):
+            raise ValueError(
+                "independent origin ports require one owned IPv4 and no other port plan"
+            )
+        branch_ports = _branch_ports(
+            origin_ports_by_branch, candidate_ports, controller_port
+        )
+        selected_ports = branch_ports["hit"]
+        rules, port_witnesses = _port_routing(
+            origins["hit"], branch_ports, public["workload"]
+        )
+    else:
+        selected_ports = _ports(ports, candidate_ports)
+        branch_ports = dict.fromkeys(BRANCHES, selected_ports)
+    if split_ports and (dns_host, dns_port) != (origins["hit"], selected_ports["dns"]):
+        raise ValueError(
+            "independent origin ports require the shared IPv4 CN DNS listener"
+        )
+    if (linux or windows) and (dns_host, dns_port) != (
+        origins["hit"],
+        selected_ports["dns"],
+    ):
+        raise ValueError("native pressure DNS must use its owned CN origin")
+    if windows:
+        from .windows_private import private_windows_path
+
+        root = private_windows_path(Path(root))
+        if root.exists():
+            raise ValueError("Windows UWP inputs require a fresh directory")
+    else:
+        root = _root(root, new=True)
     source_record = source_identity(Path(source))
     benchmark_record = source_identity(BENCHMARK_ROOT)
     if not preflight_only and (
@@ -428,7 +558,7 @@ def prepare(
     window_token = secrets.token_hex(32)
     controller_token = secrets.token_hex(32)
     tokens = {branch: secrets.token_hex(32) for branch in BRANCHES}
-    if origins["hit"] == origins["miss"]:
+    if origins["hit"] == origins["miss"] and not split_ports:
         tokens["miss"] = tokens["hit"]
     root.mkdir(parents=True, mode=0o700)
     root.chmod(0o700)
@@ -441,9 +571,15 @@ def prepare(
             raise ValueError("frozen full GeoData changed while being copied")
     tls = dict(stage_tls(root, tuple(names.values())))
     tls.update(enabled=True, mitm=True, alpn="h12")
+
+    def read_tls(name):
+        path = root / "tls" / name
+        return _read_private(path).decode("ascii") if windows else _private_text(path)
+
     targets = []
     for family, key in zip(HTTP_FAMILIES, ("plain", "tlsH1", "tlsH2"), strict=True):
         for branch in BRANCHES:
+            port = branch_ports[branch][key]
             targets.append(
                 {
                     "name": family + "-" + branch,
@@ -451,9 +587,9 @@ def prepare(
                     "transport": family,
                     "cnBranch": branch,
                     "host": names[branch],
-                    "port": selected_ports[key],
+                    "port": port,
                     "ipv4": origins[branch],
-                    "address": f"{origins[branch]}:{selected_ports[key]}",
+                    "address": f"{origins[branch]}:{port}",
                     "originLeafSHA256": tls["originLeafSHA256"],
                     "expectedSourceIPv4": expected_sources[branch],
                     "expectedSourceSHA256": hashlib.sha256(
@@ -463,22 +599,27 @@ def prepare(
                     "finalBodySHA256": hashlib.sha256(b"c" * 65536).hexdigest(),
                 }
             )
-    origin_ports = {
-        "control": selected_ports["control"],
-        "http1": selected_ports["plain"],
-        "tls_h1": selected_ports["tlsH1"],
-        "tls_h2": selected_ports["tlsH2"],
+    origin_listeners = {
+        branch: {
+            "control": ports["control"],
+            "http1": ports["plain"],
+            "tls_h1": ports["tlsH1"],
+            "tls_h2": ports["tlsH2"],
+        }
+        for branch, ports in branch_ports.items()
     }
+    origin_ports = origin_listeners["hit"]
     origin_records, origin_configs = [], []
     for branch in BRANCHES:
+        ports = branch_ports[branch]
         origin_config = {
             "schema_version": 1,
             "run_id": run_id,
             "control_token": tokens[branch],
             "bind_ip": origins[branch],
             "allowed_branch": branch,
-            "ports": origin_ports,
-            "udp_base_port": selected_ports["udpBase"],
+            "ports": origin_listeners[branch],
+            "udp_base_port": ports["udpBase"],
             "udp_destinations": profile.udp_destinations,
             "tls_cert_file": guest_root + "/tls/origin-leaf.pem",
             "tls_key_file": guest_root + "/tls/origin-leaf.key",
@@ -504,9 +645,10 @@ def prepare(
             {
                 "cnBranch": branch,
                 "ipv4": origins[branch],
-                "controlAddress": f"{origins[branch]}:{selected_ports['control']}",
+                "controlAddress": f"{origins[branch]}:{ports['control']}",
                 "controlToken": tokens[branch],
                 "expectedSourceIPv4": expected_sources[branch],
+                **({"udpBasePort": ports["udpBase"]} if split_ports else {}),
             }
         )
     dns_config = {
@@ -517,11 +659,13 @@ def prepare(
     }
     if dns_socket_priority is not None:
         dns_config["socket_priority"] = dns_socket_priority
-    if linux:
+    if linux or windows:
         dns_config["pressure_receipt"] = {
             "run_id": run_id,
             "nonce": dns_nonce,
-            "source_ipv4": _private_ipv4(linux_dns_source_ipv4),
+            "source_ipv4": _private_ipv4(
+                windows_dns_source_ipv4 if windows else linux_dns_source_ipv4
+            ),
             "result_path": "/run/benchmark/dns-origin-result.json",
         }
     _save_private(root / "dns-origin.json", dns_config)
@@ -537,19 +681,25 @@ def prepare(
         "dnsExpectedIPv4": "192.0.2.254",
     }
     carrier = {
-        "kind": "linux-owned-dns-origin-v1" if linux else "mac-owned-dns-udp-relay-v1",
+        "kind": "wsl-owned-dns-origin-v1"
+        if windows
+        else "linux-owned-dns-origin-v1"
+        if linux
+        else "mac-owned-dns-udp-relay-v1",
         "frontAddress": [dns_host, dns_port],
         "backendAddress": [origins["hit"], selected_ports["dns"]],
         **(
             {"sourceIPv4": dns_config["pressure_receipt"]["source_ipv4"]}
-            if linux
+            if linux or windows
             else {}
         ),
         "fixtureSHA256": sha256(
-            FIXTURE_ROOT / "workload" / ("dns_origin.py" if linux else "dns_relay.py")
+            FIXTURE_ROOT
+            / "workload"
+            / ("dns_origin.py" if linux or windows else "dns_relay.py")
         ),
         "scope": "direct DNS to the isolated CN origin owner"
-        if linux
+        if linux or windows
         else "owned relay to explicitly configured isolated DNS owner",
     }
     manifest = {
@@ -571,7 +721,7 @@ def prepare(
             if packet_path == LINUX_PACKET_PATH
             else {}
         ),
-        "serverBackend": "native-linux-vm",
+        "serverBackend": "docker-desktop" if windows else "native-linux-vm",
         "offeredMbps": public["workload"]["rateMbps"],
         "flows": 64,
         "bodyBytes": 65536,
@@ -596,12 +746,21 @@ def prepare(
         "originControlAddress": origin_records[0]["controlAddress"],
         "originControlToken": tokens["hit"],
         "originPorts": origin_ports,
+        **(
+            {
+                "originPortsByBranch": origin_listeners,
+                "portRoutingWitnesses": port_witnesses,
+            }
+            if split_ports
+            else {}
+        ),
         "originDataPathTemplate": "/v1/data/{window_id}/{flow}/{sequence}",
         "expectedOriginSourceIPv4": expected_sources["hit"],
         "expectedOriginSourceIPv4ByBranch": expected_sources,
         "businessHostnames": names,
         "businessOriginIPv4": origins,
         "udpBasePort": selected_ports["udpBase"],
+        **({"udpSourceBasePort": WINDOWS_UDP_SOURCE_BASE} if windows else {}),
         "udpDestinations": profile.udp_destinations,
         "compound": compound,
         "dnsCarrier": carrier,
@@ -645,28 +804,39 @@ def prepare(
         "hosts": {names[branch]: origins[branch] for branch in BRANCHES},
         "sniffer": {
             "enable": True,
+            **({"force-dns-mapping": True} if split_ports else {}),
             "parse-pure-ip": True,
             "override-destination": False,
             "sniff": {
                 "HTTP": {
-                    "ports": [selected_ports["plain"]],
+                    "ports": list(
+                        dict.fromkeys(row["plain"] for row in branch_ports.values())
+                    ),
                     "override-destination": False,
                 },
                 "TLS": {
-                    "ports": [selected_ports["tlsH1"], selected_ports["tlsH2"]],
+                    "ports": list(
+                        dict.fromkeys(
+                            row[key]
+                            for row in branch_ports.values()
+                            for key in ("tlsH1", "tlsH2")
+                        )
+                    ),
                     "override-destination": False,
                 },
             },
         },
         "tun": {
             "enable": True,
-            "mtu": 1500,
+            "mtu": 1400 if windows else 1500,
             "auto-route": False,
             "auto-detect-interface": False,
             "dns-hijack": ["198.18.0.1:53"],
         },
-        "tls": {"custom-certifactes": [_private_text(root / "tls/origin-ca.pem")]},
-        "rules": [
+        "tls": {"custom-certifactes": [read_tls("origin-ca.pem")]},
+        "rules": rules
+        if split_ports
+        else [
             "GEOSITE,cn,CN",
             f"DOMAIN,{names['hit']},REJECT",
             "GEOIP,cn,REJECT",
@@ -680,6 +850,30 @@ def prepare(
     if proxy_node is not None:
         config["proxies"] = [deepcopy(proxy_node)]
         manifest["proxyNodeName"] = node_name
+    if windows_masque_node_dns or android_masque_node_dns:
+        config["profile"] = {"store-fake-ip": False}
+        config["dns"].update(
+            {
+                "enhanced-mode": "fake-ip",
+                "fake-ip-range": "198.19.254.1/29",
+                "fake-ip-range6": "",
+                "fake-ip-filter-mode": "whitelist",
+                "fake-ip-filter": list(NODE_DNS_NAMES),
+            }
+        )
+        config["rules"][0:0] = [
+            f"DOMAIN,{name},{group}"
+            for name, group in zip(NODE_DNS_NAMES, ("CN", "OTHER"), strict=True)
+        ]
+        manifest["masqueNodeDnsWitness"] = list(NODE_DNS_NAMES)
+        if android_masque_node_dns:
+            manifest["androidMasqueNodeDnsPorts"] = [
+                branch_ports[branch]["plain"] for branch in ("hit", "miss")
+            ]
+            # The VPN routes only the allocatable addresses in this fixture's /29.
+            manifest["androidMasqueNodeDnsAliases"] = [
+                f"198.19.254.{octet}" for octet in (4, 5, 6)
+            ]
     plugin = json.dumps(http_policy(mode, targets, flows))
     _save_private(
         root / "core-config.json",
@@ -691,8 +885,8 @@ def prepare(
                 "mitmEnabled": True,
                 "rewriteEnabled": True,
                 "ca": {
-                    "certificate": _private_text(root / "tls/mitm-ca.pem"),
-                    "privateKey": _private_text(root / "tls/mitm-ca.key"),
+                    "certificate": read_tls("mitm-ca.pem"),
+                    "privateKey": read_tls("mitm-ca.key"),
                 },
             },
         },
@@ -709,7 +903,9 @@ def prepare(
     prepared = {
         "schemaVersion": 1,
         "runID": run_id,
-        "scope": "Linux Vole CLI with real TUN and owned Linux VM endpoints"
+        "scope": "Windows UWP VPN with owned native WSL endpoints"
+        if windows
+        else "Linux Vole CLI with real TUN and owned Linux VM endpoints"
         if packet_path == LINUX_PACKET_PATH
         else SCOPE,
         "workloadVersion": public["workloadVersion"],
@@ -723,8 +919,9 @@ def prepare(
         "diagnostic": preflight_only,
         "preflightOnly": preflight_only,
         "path": packet_path,
-        "serverBackend": "native-linux-vm",
+        "serverBackend": "docker-desktop" if windows else "native-linux-vm",
         "ports": selected_ports,
+        **({"portsByBranch": branch_ports} if split_ports else {}),
         "acceptanceManifest": public,
         "acceptanceManifestSHA256": frozen["acceptance-manifest.json"],
         "windowIdentity": {
@@ -738,7 +935,7 @@ def prepare(
         "dnsOriginConfigFile": str(root / "dns-origin.json"),
         "dnsOriginGuestConfigFile": guest_root + "/dns-origin.json",
         "origin": {
-            "backend": "container",
+            "backend": "docker-desktop" if windows else "container",
             "publishAddress": origins["hit"],
             "hostPort": selected_ports["plain"],
         },
@@ -780,12 +977,17 @@ def prepare(
                 else {}
             ),
         },
+        **({"udpSourceBasePort": WINDOWS_UDP_SOURCE_BASE} if windows else {}),
         "buildIdentityStatus": "PENDING_EXPLICIT_BINARY_AND_BUILD_RECORD",
         "runtimeRequirements": {
             "businessHostDNSQueriesThroughTun": "REQUIRED_BEFORE_UDP",
-            "uniqueBranchReverseHints": "REQUIRES_RUNTIME_PROOF"
-            if origins["hit"] != origins["miss"]
-            else "UNAVAILABLE_SHARED_ORIGIN_IPV4",
+            "uniqueBranchReverseHints": (
+                "PORT_ROUTING_AND_SNIFFED_HTTP_HOST_REQUIRED"
+                if split_ports
+                else "REQUIRES_RUNTIME_PROOF"
+                if origins["hit"] != origins["miss"]
+                else "UNAVAILABLE_SHARED_ORIGIN_IPV4"
+            ),
             "controllerCNAndOtherRoutes": "REQUIRES_RUNTIME_PROOF",
             "activeOriginReceiptsAndStopJoin": "REQUIRES_RUNTIME_PROOF",
             "pacingOwnerLifecycle": "REQUIRES_NATIVE_OWNER_RECEIPTS",

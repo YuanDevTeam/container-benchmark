@@ -98,6 +98,7 @@ mod memory_tests {
                     client_ipv4: Ipv4Addr::new(198, 18, 0, 2),
                     origin: Ipv4Addr::new(10, 0, 0, if hit { 2 } else { 3 }),
                     base_port: 24000,
+                    source_base_port: crate::full_udp::LEGACY_SOURCE_BASE,
                     destinations: 64,
                 }
             })

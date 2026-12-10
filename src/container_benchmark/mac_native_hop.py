@@ -481,7 +481,17 @@ def _generation_port(generations, source, send, ack):
     return key, candidates.pop()
 
 
-def _ack_ports(record, manifest, scope, generations, uploads, observed_ports):
+def _ack_ports(
+    record,
+    manifest,
+    scope,
+    generations,
+    uploads,
+    observed_ports,
+    *,
+    clock=_CLOCK,
+    source_port_base=54000,
+):
     client = _map(_map(record.get("driver")).get("client"))
     witness = _map(client.get("nativeHopAckWitness"))
     samples = witness.get("samples")
@@ -491,7 +501,7 @@ def _ack_ports(record, manifest, scope, generations, uploads, observed_ports):
         and client.get("windowID") == scope["windowID"]
         and _same_scope(witness, scope)
         and witness.get("schemaVersion") == 1
-        and witness.get("clock") == _CLOCK
+        and witness.get("clock") == clock
         and witness.get("observerJoined") is True
         and witness.get("scope") == "miss-up"
         and witness.get("sendTimestampBasis") == "before-successful-native-send"
@@ -517,7 +527,7 @@ def _ack_ports(record, manifest, scope, generations, uploads, observed_ports):
             and _count(sequence, maximum=(1 << 32) - 1)
             and sequence < uploads[flow]
             and (flow, sequence) not in seen
-            and source == f"{fixture}:{54000 + flow}"
+            and source == f"{fixture}:{source_port_base + flow}"
             and _count(send)
             and send > 0
             and sample.get("sendInActive") is True,

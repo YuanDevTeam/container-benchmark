@@ -58,7 +58,7 @@ class PreparedImages(unittest.TestCase):
                 "builderJoined": True,
                 "builderEnvironment": {"joined": True},
                 "ociManifestDigest": DIGEST,
-                "ociConfigDigest": DIGEST,
+                "ociConfigDigest": "sha256:" + "b" * 64,
             }
 
         def load(_image, _operation, _flag, archive, **_options):
@@ -77,6 +77,8 @@ class PreparedImages(unittest.TestCase):
         ):
             reference, first = images.ensure_prepared_image()
             self.assertFalse(first["cache"]["hit"])
+            self.assertEqual(first["digest"], DIGEST)
+            self.assertEqual(first["identityKind"], "oci-manifest")
             cache["checked_on"] = "2026-11-06"
             second, reused = images.ensure_prepared_image()
             self.assertEqual(reference, second)
@@ -110,6 +112,29 @@ class PreparedImages(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             images.apt_candidates(candidate + " [libc-bin:amd64 ]")
+
+    def test_apt_candidate_preserves_identity_across_breaks_relations(self):
+        candidate = (
+            "Inst libblkid1 [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 "
+            "Ubuntu:26.04/resolute-updates [amd64]) "
+            "[util-linux:amd64 on libblkid1:amd64] "
+            "[mount:amd64 on libblkid1:amd64] [util-linux:amd64 mount:amd64 ]"
+        )
+        with patch.object(images, "architecture", return_value="amd64"):
+            self.assertEqual(
+                images.apt_candidates(candidate),
+                [
+                    {
+                        "name": "libblkid1",
+                        "version": "2.41.3-3ubuntu2.4",
+                        "architecture": "amd64",
+                    }
+                ],
+            )
+            with self.assertRaises(ValueError):
+                images.apt_candidates(
+                    candidate.replace("mount:amd64 on", "mount:arm64 on")
+                )
 
     def test_oci_digest_chain_and_runtime_directory_safety(self):
         layer, archive = self.root / "rootfs.tar", self.root / "image.oci.tar"

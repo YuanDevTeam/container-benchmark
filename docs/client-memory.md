@@ -1,14 +1,14 @@
 # 客户端内存政策与观测接口
 
-内存政策按被测客户端实际运行的OS选择，不能按编排宿主选择。Windows宿主经`wslc`运行的Linux ELF仍是Linux客户端；Apple `container`也运行Linux。新平台接口只预留，不表示已实现或通过Android／Windows客户端测试。
+内存政策按被测客户端实际运行的 OS 选择。在 Windows Docker Desktop 或 Apple `container` 中执行的 Linux ELF 使用 Linux 政策。运行于 Windows 的签名 UWP VPN 使用 Windows 政策。
 
 | 客户端 | 政策 | owner与正式指标 |
 | --- | --- | --- |
 | macOS 真机 NE | `budget`，≤45MiB（47,185,920字节，含等值） | 整个测试 NE 进程的 Mach `physical_footprint` 内核 lifetime 峰 |
 | iOS／tvOS真机 | 相同预算 | whole NE的footprint，不使用前台App或RSS替代 |
 | Linux | `informational`，无数值门槛 | 实际Core PID的RSS/HWM，保留来源、范围与缺失状态 |
-| Android（接口预留） | `informational` | Emulator guest的进程RSS/HWM、阶段PSS等，非宿主模拟器进程内存 |
-| Windows（接口预留） | `informational` | 真实Windows进程的working set/private commit等，非Linux容器或VM总内存 |
+| Android | `informational` | 真机记录独立 `:vpn` 进程的 PSS、RSS 采样峰值。模拟器使用来宾进程数据 |
+| Windows UWP 压测 | `informational` | 按实际进程 ID 和启动时间记录 Provider 与 Session Host 的 Working Set 和 Peak Working Set |
 
 Apple的Mach字段`phys_footprint`在报告中沿用`physical_footprint`名称；metric别名不改变实际账本。Mac最终自读在Core stop／destroy及观察器join之后，其后的回包序列化与进程退出尾段不冒称已覆盖。来源、PID与最终读取资格保持必要，缺footprint不能拿RSS或旧诊断采样补位。
 
@@ -25,7 +25,7 @@ Apple的Mach字段`phys_footprint`在报告中沿用`physical_footprint`名称�
 
 观测事实与政策分别保存。当前值、采样最大值、内核lifetime高水位保持独立，使用bytes并注明来源API、owner、实际观测覆盖和缺失原因；sampled max不能改名成kernel peak。多个进程的峰值之和不是同一时刻的客户端总峰值，RSS也可能重复计算共享页。
 
-Android／Windows 的内存 provider 在本分支只返回未实现／不支持状态。
+Android 和 Windows 的通用内存 provider 均预留接口。Android 真机夹具按被测 PID 执行 `dumpsys meminfo --local -s <pid>`，分别记录 VPN 与前台进程的 `TOTAL PSS`、`TOTAL RSS` 采样峰值和采样次数。Windows UWP 编排入口逐窗核对 Host 进程身份并读取快照。 [Android 真机全量矩阵](../README.md#android-真机全量矩阵2026-12-08) · [Windows UWP 全量矩阵](../README.md#windows-uwp-全量矩阵2026-12-10) · [Windows UWP 入口](windows-docker.md#uwp-综合压测)
 
 ## 报告与恢复
 

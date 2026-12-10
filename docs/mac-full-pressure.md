@@ -5,7 +5,7 @@ Linux 和 macOS 共用负载、插件 YAML、原站和业务验收。两端均�
 ## 运行入口
 
 - **Linux** 用 `python -m container_benchmark.linux_compound --list` 离线列出目录。用 `--build all --source vole=PATH --root PATH --image REF` 生成 Core、发生器和原站构建记录。正式运行同样提供源码和镜像，另用新工作目录及 `--core-build`、`--driver-build`、`--origin-build`、`--assets` 和 `--revision`。
-- **macOS** 用 `macos_ne_host_build` 和 `macos_native_client_build` 构建签名测试宿主和 Release 发生器。向 `macos_ne_direct` 提供 `--source PATH`、`--root PATH`、`--host PATH`、`--ne-build PATH`、`--generator-build PATH`、`--origin PATH`、`--assets PATH`、`--revision REV` 和 `--apple-container-image REF`。镜像为冻结的 ARM64 Apple Container 预制镜像，原站与对端均为匹配架构的 Linux 程序。原站可通过 Linux 入口的 `--build origin` 构建。
+- **macOS** 用 `macos_ne_host_build` 构建签名测试宿主，用 `native_load_generator_build` 构建 Release 负载发生器 `vole-load-generator`。向 `macos_ne_direct` 提供 `--source PATH`、`--root PATH`、`--host PATH`、`--ne-build PATH`、`--generator-build PATH`、`--origin PATH`、`--assets PATH`、`--revision REV` 和 `--apple-container-image REF`。镜像为冻结的 ARM64 Apple Container 预制镜像，原站与对端均为匹配架构的 Linux 程序。原站可通过 Linux 入口的 `--build origin` 构建。
 
 两端默认测 DIRECT 的 `js` 和 `mixed` 两窗。用 `--mode` 选择单窗，用 `--profile` 选择代理组合并配套提供 `--peer-artifacts`。macOS 的 `--preflight-only` 只执行有限预检。Linux 独立核验 Core 与发生器的可执行文件、PID 和 TUN 流量，记录峰值 RSS，正式结论写入 `conclusions/<运行目录名>/`。
 

@@ -46,8 +46,11 @@ SHARED_TOPLEVEL = (
     "generator_policy_observation.rs",
 )
 FIXTURE = FIXTURE_ROOT / "mac_full_reference"
+LOAD_GENERATOR_NAME = "vole-load-generator"
+LOAD_GENERATOR_ARTIFACT = f"artifacts/{LOAD_GENERATOR_NAME}"
 CLIENT_ADDRESS = "198.18.0.2"
 CONTROLLER = "127.0.0.1:29090"
+DOCKER_CONTROL_CARRIER = "docker-netns-fd"
 MAX_JSON_BYTES = 8 * 1024 * 1024
 NATIVE_RUNTIME_ROOT = Path("/run")
 ROUTING_WAIT_NS = 60_000_000_000
@@ -134,7 +137,7 @@ def _validate_reference_lock(original_path, resolved_path):
         }
 
     if identities(resolved_path) - identities(original_path) != {
-        ("mac-full-reference", "0.1.0", None, None)
+        (LOAD_GENERATOR_NAME, "0.1.0", None, None)
     }:
         raise ValueError(
             "reference resolution changed approved Core/Mac dependency identities"
@@ -170,7 +173,7 @@ def _validate_reference_h2_graph(metadata, selection):
                         "depKinds": dependency["dep_kinds"],
                     }
                 )
-    if not any(edge["fromName"] == "mac-full-reference" for edge in edges):
+    if not any(edge["fromName"] == LOAD_GENERATOR_NAME for edge in edges):
         raise ValueError("shared reference client does not use the selected h2 package")
     return {
         "packageID": package["id"],
@@ -307,8 +310,8 @@ def build_reference(
         raise RuntimeError("common workload sources changed during the reference build")
     if h2_source(source) != selected_h2:
         raise RuntimeError("selected h2 changed during reference compilation")
-    binary = root / "mac-full-reference"
-    shutil.copy2(crate / "target/release/mac-full-reference", binary)
+    binary = root / LOAD_GENERATOR_NAME
+    shutil.copy2(crate / "target" / "release" / LOAD_GENERATOR_NAME, binary)
     _check_binary(binary)
     record = {
         "schemaVersion": 1,
@@ -380,8 +383,22 @@ def bind_mac_build(reference_build, mac_build_record):
     return result
 
 
+def new_reference_ids():
+    return uuid.uuid4().hex, "r" + uuid.uuid4().hex
+
+
+def reference_dns_nonce(run_id, window_id):
+    return hashlib.sha256((run_id + window_id).encode()).hexdigest()[:16]
+
+
 def prepare_reference(
-    root, manifest, *, inputs_root, expected_origin_source_ipv4, proxy_node=None
+    root,
+    manifest,
+    *,
+    inputs_root,
+    expected_origin_source_ipv4,
+    proxy_node=None,
+    reference_ids=None,
 ):
     """Create a distinct raw reference manifest without weakening the Mac one.
 
@@ -396,6 +413,19 @@ def prepare_reference(
         raise ValueError("reference requires a frozen new-scope js/mixed Mac manifest")
     if manifest.get("referenceClient") is not None:
         raise ValueError("a reference manifest cannot be used as its own original")
+    run_id, window_id = new_reference_ids() if reference_ids is None else reference_ids
+    if (
+        not isinstance(run_id, str)
+        or uuid.UUID(hex=run_id).hex != run_id
+        or run_id == manifest["runID"]
+        or not isinstance(window_id, str)
+        or not window_id.startswith("r")
+        or uuid.UUID(hex=window_id[1:]).hex != window_id[1:]
+        or window_id == manifest["windowID"]
+    ):
+        raise ValueError(
+            "the Linux reference requires its own run and window identities"
+        )
     if (
         len(manifest.get("targets", [])) != 6
         or len(manifest.get("fullFlows", [])) != 64
@@ -474,8 +504,8 @@ def prepare_reference(
             "referenceMeasurementPolicy": RAW_DELIVERY_POLICY,
             "referenceForProcessingMode": original_mode,
             "referenceForDriverWindowID": original_window,
-            "windowID": "r" + uuid.uuid4().hex,
-            "runID": uuid.uuid4().hex,
+            "windowID": window_id,
+            "runID": run_id,
             "token": os.urandom(32).hex(),
             "path": "linux-real-tun",
             "fixtureClientIPv4": CLIENT_ADDRESS,
@@ -488,9 +518,7 @@ def prepare_reference(
             "declaredOriginServerRunIDs": declared_server_runs,
         }
     )
-    value["compound"]["dnsNonce"] = hashlib.sha256(
-        (value["runID"] + value["windowID"]).encode()
-    ).hexdigest()[:16]
+    value["compound"]["dnsNonce"] = reference_dns_nonce(run_id, window_id)
     for origin in value["origins"]:
         branch = origin["cnBranch"]
         origin["expectedSourceIPv4"] = sources[branch]
@@ -639,14 +667,15 @@ def prepare_mihomo(root):
     return result
 
 
-def _native_reference_paths(manifest):
+def _native_reference_paths(manifest, *, runtime_root=None):
     identity = {key: manifest.get(key) for key in ("runID", "windowID")}
     if any(
         not isinstance(value, str) or not value or len(value) > 256
         for value in identity.values()
     ):
         raise ValueError("native preparation requires bounded run/window identities")
-    parent = NATIVE_RUNTIME_ROOT / ("mac-full-reference-" + digest(identity)[:32])
+    root = NATIVE_RUNTIME_ROOT if runtime_root is None else runtime_root
+    parent = root / ("mac-full-reference-" + digest(identity)[:32])
     return parent, parent / "driver.json", parent / "prepared.json"
 
 
@@ -784,7 +813,9 @@ def _reference_guest_manifest(original, *, guest_mount):
     ):
         raise ValueError("reference guest paths require the owned bind mount")
     manifest = deepcopy(original)
-    _parent, output, barrier = _native_reference_paths(manifest)
+    _parent, output, barrier = _native_reference_paths(
+        manifest, runtime_root=PurePosixPath(NATIVE_RUNTIME_ROOT.as_posix())
+    )
     manifest.update(
         caFile=guest_mount + "/origin-ca.pem",
         caCertFile=guest_mount + "/origin-ca.pem",
@@ -832,7 +863,7 @@ def run_reference(client_guest, root, prepared, reference_build, *, mihomo=None)
         )
     artifacts = root / "artifacts"
     artifacts.mkdir(mode=0o700, exist_ok=True)
-    driver_binary = artifacts / "mac-full-reference"
+    driver_binary = artifacts / LOAD_GENERATOR_NAME
     shutil.copy2(reference_build["binaryPath"], driver_binary)
     if sha256(driver_binary) != reference_build["binarySHA256"]:
         raise ValueError("reference client binary digest differs")
@@ -969,12 +1000,16 @@ def _routing_connection(manifest, connection):
     if not (1 <= source <= 65535 and 1 <= destination <= 65535):
         return None
     targets = _rows(manifest.get("targets"))
+    port_rules = manifest.get("portRoutingWitnesses") or {}
+    host = metadata.get("host")
+    if port_rules:
+        host = metadata.get("sniffHost") or host
     target = (
         next(
             (
                 row
                 for row in targets
-                if row.get("host") == metadata.get("host")
+                if row.get("host") == host
                 and row.get("ipv4") == metadata.get("destinationIP")
                 and row.get("port") == destination
             ),
@@ -987,6 +1022,10 @@ def _routing_connection(manifest, connection):
         key = target["family"] + "-" + target["cnBranch"]
         branch = target["cnBranch"]
     elif metadata.get("network") == "udp":
+        bases = {
+            row["cnBranch"]: row.get("udpBasePort", manifest["udpBasePort"])
+            for row in _rows(manifest.get("origins"))
+        }
         flow = next(
             (
                 row
@@ -995,12 +1034,12 @@ def _routing_connection(manifest, connection):
                 and _count(row.get("flow"))
                 and source == 54000 + row["flow"]
                 and _count(row.get("associationDestinations"), positive=True)
-                and manifest["udpBasePort"]
-                <= destination
-                < manifest["udpBasePort"] + row["associationDestinations"]
+                and 0
+                <= destination - bases.get(row.get("cnBranch"), manifest["udpBasePort"])
+                < row["associationDestinations"]
                 and any(
                     target.get("cnBranch") == row.get("cnBranch")
-                    and target.get("host") == metadata.get("host")
+                    and (port_rules or target.get("host") == host)
                     and target.get("ipv4") == metadata.get("destinationIP")
                     for target in targets
                 )
@@ -1024,6 +1063,13 @@ def _routing_connection(manifest, connection):
         else str(rule).lower() in ("ipcidr", "ip-cidr")
         and payload == metadata["destinationIP"] + "/32"
     )
+    if port_rules:
+        # Stock Mihomo renders AND predicates with an infix separator. Match
+        # the entire expression to the frozen per-branch rule.
+        expected = port_rules["http" if target is not None else "udp"][branch]
+        rule_valid = rule.lower() == expected["rule"].lower() and (
+            payload.replace(") && (", "),(").lower() == expected["rulePayload"].lower()
+        )
     return {
         "target": key,
         "cnBranch": branch,
@@ -1032,6 +1078,7 @@ def _routing_connection(manifest, connection):
             for key in (
                 "network",
                 "host",
+                "sniffHost",
                 "sourceIP",
                 "sourcePort",
                 "destinationIP",
@@ -2151,7 +2198,7 @@ def _workload_checks(wrapper):
     return checks
 
 
-def _guest_run(root):
+def _guest_run(root, *, tun_factory=None, origin_network_fd=None):
     from .interop.processes import OwnedProcess
     from .native_process import NativeProcess
     from .tun_workload import RealTunWorkload
@@ -2166,7 +2213,7 @@ def _guest_run(root):
         ("guest-manifest.json", request["manifestSHA256"]),
         ("reference-core.json", request["coreConfigSHA256"]),
         ("artifacts/mihomo", request["mihomoSHA256"]),
-        ("artifacts/mac-full-reference", request["driverSHA256"]),
+        (LOAD_GENERATOR_ARTIFACT, request["driverSHA256"]),
     ):
         if sha256(root / name) != expected:
             raise ValueError(
@@ -2174,6 +2221,10 @@ def _guest_run(root):
             )
     manifest = _json(root / "guest-manifest.json")
     _require_raw_policy(manifest)
+    native_control = origin_network_fd is not None
+    native_manifest = manifest.get("referenceControlCarrier") == DOCKER_CONTROL_CARRIER
+    if native_control != (tun_factory is not None) or native_control != native_manifest:
+        raise ValueError("native reference TUN and management owner differ")
     report = {
         "schemaVersion": 1,
         "status": "ERROR",
@@ -2207,7 +2258,7 @@ def _guest_run(root):
     try:
         native_owner = _prepare_native_directory(manifest)
         report["nativePreparation"] = native_owner
-        tun = RealTunWorkload()
+        tun = RealTunWorkload(tun_factory=tun_factory)
         with tun:
             # Origin management has its own exact-address/port bypass. No data
             # port, DNS packet or business UDP destination enters this table.
@@ -2224,23 +2275,26 @@ def _guest_run(root):
             for address, port in management:
                 if port in business:
                     raise ValueError("reference management bypass overlaps business")
-                tun.tun._client(
-                    "rule",
-                    "add",
-                    "priority",
-                    "99",
-                    "to",
-                    address + "/32",
-                    "ipproto",
-                    "tcp",
-                    "dport",
-                    str(port),
-                    "lookup",
-                    "100",
-                )
+                if not native_control:
+                    tun.tun._client(
+                        "rule",
+                        "add",
+                        "priority",
+                        "99",
+                        "to",
+                        address + "/32",
+                        "ipproto",
+                        "tcp",
+                        "dport",
+                        str(port),
+                        "lookup",
+                        "100",
+                    )
             report["managementBypass"] = [
                 {"ipv4": address, "tcpPort": port} for address, port in management
             ]
+            if native_control:
+                report["managementCarrier"] = DOCKER_CONTROL_CARRIER
             report["namespaceRules"] = json.loads(
                 subprocess.check_output(
                     ["ip", "-n", tun.tun.name, "-j", "rule", "show"],
@@ -2280,19 +2334,29 @@ def _guest_run(root):
                 report["controllerSchedule"]["readinessFinishedUnixNS"] = time.time_ns()
                 client_record = {}
                 report["client"] = client_record
+                client_options = {}
+                if native_control:
+                    client_options = {
+                        "env": os.environ
+                        | {
+                            "BENCHMARK_ORIGIN_NETWORK_FD": str(origin_network_fd),
+                        },
+                        "pass_fds": (origin_network_fd,),
+                    }
                 client = OwnedProcess(
                     [
                         "ip",
                         "netns",
                         "exec",
                         tun.tun.name,
-                        str(root / "artifacts/mac-full-reference"),
+                        str(root / LOAD_GENERATOR_ARTIFACT),
                         str(root / "guest-manifest.json"),
                         manifest["outputFile"],
                     ],
                     root / "reference-client.log",
                     client_record,
                     limit=2 * 1024 * 1024,
+                    **client_options,
                 )
                 report["controllerSchedule"]["clientLaunchMonotonicNS"] = (
                     time.monotonic_ns()

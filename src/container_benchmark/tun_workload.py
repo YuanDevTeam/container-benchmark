@@ -17,7 +17,8 @@ from .paths import FIXTURE_ROOT
 class RealTunWorkload:
     """Reuse the pressure fixture; business sockets belong to its client netns."""
 
-    def __init__(self):
+    def __init__(self, *, tun_factory=None):
+        self.tun_factory = tun_factory
         self.tun = None
         self.before = None
         self.final = {"kind": "linux-real-tun", "cleanup": False}
@@ -28,7 +29,10 @@ class RealTunWorkload:
         )
         fixture = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(fixture)
-        self.tun = fixture.RealTun().__enter__()
+        owner = (
+            fixture.RealTun() if self.tun_factory is None else self.tun_factory(fixture)
+        )
+        self.tun = owner.__enter__()
         try:
             self.tun.configure_queue_lengths(4096)
             self.before = self._snapshot()

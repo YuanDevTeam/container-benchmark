@@ -1,5 +1,5 @@
-//! Real Darwin kernel sockets for the shared full workload.
-#![cfg(target_os = "macos")]
+//! Scoped native kernel sockets for the shared full workload.
+#![cfg(any(target_os = "macos", windows))]
 #![recursion_limit = "512"]
 
 #[path = "../../shared/compound_dns.rs"]
@@ -16,11 +16,12 @@ mod full_pacer;
 mod full_udp;
 #[path = "../../shared/generator_policy_observation.rs"]
 mod generator_policy_observation;
+#[cfg_attr(windows, path = "windows_scope.rs")]
 mod socket_scope;
 #[path = "../../adapter/udp_io.rs"]
 mod udp_io;
 
-use full_client::{MacSocketPlan, mac_socket_plan};
+use full_client::{NativeSocketPlan, native_socket_plan};
 use full_control::ClockBoundaryEndpoints;
 use generator_policy_observation::{FreshOwnedThreadRole, Role, ThreadPolicy};
 use serde_json::{Value, json};
@@ -30,9 +31,7 @@ use std::{
     fs::{File, OpenOptions},
     future::Future,
     io::{self, Read, Write},
-    mem::MaybeUninit,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
@@ -40,7 +39,6 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    signal::unix::{SignalKind, signal},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -52,6 +50,10 @@ type Dialer =
 
 const DNS: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), 53);
 const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const PACKET_PATH: &str = "macos-ne-utun";
+#[cfg(windows)]
+const PACKET_PATH: &str = "windows-uwp";
 
 struct Arguments {
     manifest: PathBuf,
@@ -92,7 +94,7 @@ impl Arguments {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: macos-native-client MANIFEST OUTPUT UTUN_IF PHYSICAL_IF ORIGIN_IP ORIGIN_IP 198.18.0.1 -- CONTROL_IP CONTROL_IP [--clock-boundaries|--origin-controls 127.0.0.1:HIT_PORT 127.0.0.1:MISS_PORT]",
+                "usage: native-client MANIFEST OUTPUT TUNNEL_IF PHYSICAL_IF ORIGIN_IP ORIGIN_IP 198.18.0.1 -- CONTROL_IP CONTROL_IP [--clock-boundaries|--origin-controls 127.0.0.1:HIT_PORT 127.0.0.1:MISS_PORT]",
             ));
         }
         let manifest = PathBuf::from(&values[0]);
@@ -100,6 +102,11 @@ impl Arguments {
         if !manifest.is_absolute() || !output.is_absolute() {
             return Err(io::Error::other(
                 "manifest and output paths must be absolute",
+            ));
+        }
+        if values[2] == values[3] {
+            return Err(io::Error::other(
+                "tunnel and physical interfaces must be distinct",
             ));
         }
         let (clock_boundaries, origin_controls) = if values.len() == 13 {
@@ -134,23 +141,23 @@ impl Arguments {
 
     fn validate_control_window(&self, manifest: &Value) -> io::Result<()> {
         if self.clock_boundaries.is_some()
-            && (manifest["path"] != "macos-ne-utun" || manifest["preflightOnly"] != false)
+            && (manifest["path"] != PACKET_PATH || manifest["preflightOnly"] != false)
         {
             return Err(io::Error::other(
-                "clock boundaries require a formal macOS Network Extension window",
+                "clock boundaries require a formal native tunnel window",
             ));
         }
         if self.origin_controls.is_some()
-            && (manifest["path"] != "macos-ne-utun" || !manifest["preflightOnly"].is_boolean())
+            && (manifest["path"] != PACKET_PATH || !manifest["preflightOnly"].is_boolean())
         {
             return Err(io::Error::other(
-                "forwarded origin controls require a macOS Network Extension window",
+                "forwarded origin controls require a native tunnel window",
             ));
         }
         Ok(())
     }
 
-    fn validate_destinations(&self, plan: &MacSocketPlan) -> io::Result<()> {
+    fn validate_destinations(&self, plan: &NativeSocketPlan) -> io::Result<()> {
         let capture = plan
             .origins
             .iter()
@@ -207,17 +214,12 @@ fn origin_control_forwards(
 }
 
 fn read_manifest(path: &Path) -> io::Result<Value> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+    let file = open_manifest(path)?;
     let meta = file.metadata()?;
-    // SAFETY: geteuid has no arguments or preconditions.
     if !meta.is_file()
         || meta.len() == 0
         || meta.len() > MAX_MANIFEST
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != unsafe { libc::geteuid() }
+        || !manifest_metadata_qualified(&meta)
     {
         return Err(io::Error::other(
             "manifest must be a bounded private owned file",
@@ -247,6 +249,40 @@ fn read_manifest(path: &Path) -> io::Result<Value> {
     Ok(value)
 }
 
+#[cfg(target_os = "macos")]
+fn open_manifest(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn open_manifest(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(target_os = "macos")]
+fn manifest_metadata_qualified(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no arguments or preconditions.
+    meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(windows)]
+fn manifest_metadata_qualified(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    // The harness owns this directory and its ACL; never follow a final reparse point.
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
 #[derive(Default)]
 struct Connections {
     tcp: BTreeMap<usize, Value>,
@@ -267,8 +303,9 @@ fn receipt_joined(receipt: &Value) -> bool {
     receipt["joined"] == true && receipt["allSocketOwnersReleased"] == true
 }
 
+#[cfg(target_os = "macos")]
 fn cpu_usage() -> Option<(i64, i64)> {
-    let mut usage = MaybeUninit::<libc::rusage>::uninit();
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: usage is writable for one rusage and is initialized on success.
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
         return None;
@@ -278,9 +315,68 @@ fn cpu_usage() -> Option<(i64, i64)> {
     Some((micros(usage.ru_utime), micros(usage.ru_stime)))
 }
 
+#[cfg(windows)]
+fn cpu_usage() -> Option<(i64, i64)> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: the pseudo handle is valid and each FILETIME slot is distinct and writable.
+    if unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let micros = |time: FILETIME| {
+        i64::try_from((u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)) / 10)
+            .ok()
+    };
+    Some((micros(user)?, micros(kernel)?))
+}
+
+#[cfg(target_os = "macos")]
+fn watch_signals(stop: CancellationToken) -> io::Result<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(tokio::spawn(async move {
+        tokio::select! {
+            _ = stop.cancelled() => (),
+            _ = interrupt.recv() => stop.cancel(),
+            _ = terminate.recv() => stop.cancel(),
+        }
+    }))
+}
+
+#[cfg(windows)]
+fn watch_signals(stop: CancellationToken) -> io::Result<tokio::task::JoinHandle<()>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    let mut terminate = tokio::signal::windows::ctrl_break()?;
+    Ok(tokio::spawn(async move {
+        tokio::select! {
+            _ = stop.cancelled() => (),
+            _ = interrupt.recv() => stop.cancel(),
+            _ = terminate.recv() => stop.cancel(),
+        }
+    }))
+}
+
 async fn run(
     manifest: &Value,
-    plan: MacSocketPlan,
+    plan: NativeSocketPlan,
     tunnel: Arc<Interface>,
     physical: Arc<Interface>,
     stop: CancellationToken,
@@ -410,7 +506,7 @@ async fn run(
     let witnesses = connections
         .lock()
         .map_err(|_| io::Error::other("native connection evidence failed"))?;
-    Ok(json!({"schemaVersion":1,"packetPath":"macos-ne-utun",
+    Ok(json!({"schemaVersion":1,"packetPath":PACKET_PATH,
         "runID":manifest["runID"],"windowID":manifest["windowID"],"fixtureClientIPv4":source.to_string(),
         "tunnelInterface":tunnel.name(),"physicalInterface":physical.name(),
         "tunnelInterfaceIndex":tunnel.index(),"physicalInterfaceIndex":physical.index(),
@@ -426,15 +522,118 @@ fn write_result(file: &mut File, value: &Value) -> io::Result<()> {
     file.sync_all()
 }
 
+#[cfg(windows)]
+fn masque_node_dns_witness(values: &[String]) -> io::Result<()> {
+    use full_client::dns::{answer, question};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let [manifest, interface] = values else {
+        return Err(io::Error::other(
+            "expected a frozen manifest and VPN ifIndex",
+        ));
+    };
+    let manifest = read_manifest(Path::new(manifest))?;
+    let names = ["hit.masque-witness.invalid", "miss.masque-witness.invalid"];
+    if manifest["path"] != PACKET_PATH
+        || manifest["masqueNodeDnsWitness"] != json!(names)
+        || !matches!(
+            manifest["profileID"].as_str(),
+            Some("masque-h3-l4proxy-dns" | "masque-h3-ip-dns" | "masque-h2-ip-dns")
+        )
+    {
+        return Err(io::Error::other(
+            "manifest does not authorize the MASQUE DNS witness",
+        ));
+    }
+    let source = Ipv4Addr::new(198, 18, 0, 2);
+    let tunnel = Interface::open(interface, Some(source))?;
+    let mut rows = Vec::new();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                let udp = tunnel.bind_udp(SocketAddr::from((source, 53001)))?;
+                udp.connect(DNS).await?;
+                let mut reply = [0; 512];
+                for (index, name) in names.iter().enumerate() {
+                    let alias = Ipv4Addr::new(198, 19, 254, 4 + index as u8);
+                    let id = 62400 + index as u16;
+                    let query = question(id, name)?;
+                    if udp.send(&query).await? != query.len() {
+                        return Err(io::Error::other("incomplete MASQUE alias DNS request"));
+                    }
+                    let length = udp.recv(&mut reply).await?;
+                    answer(&reply[..length], id, alias)?;
+                    let mut tcp = tunnel.connect(Some(source), SocketAddr::from((alias, 28201))).await?;
+                    // The origin rejects this path before entering the pressure ledger.
+                    let get = format!(
+                        "GET /_vole_masque_node_dns HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n"
+                    );
+                    tcp.write_all(get.as_bytes()).await?;
+                    let mut response = String::new();
+                    tcp.take(2048).read_to_string(&mut response).await?;
+                    let (headers, body) = response
+                        .split_once("\r\n\r\n")
+                        .ok_or_else(|| io::Error::other("incomplete MASQUE witness origin reply"))?;
+                    let origin_reply: Value = serde_json::from_str(body.trim())?;
+                    if !headers.starts_with("HTTP/1.1 400 ")
+                        || origin_reply != json!({"schema_version": 1, "error": "invalid data path"})
+                    {
+                        return Err(io::Error::other("MASQUE witness did not reach its owned origin"));
+                    }
+                    rows.push(json!({"name": name, "alias": alias.to_string(), "originReplyVerified": true}));
+                }
+                Ok::<(), io::Error>(())
+            })
+            .await
+            .map_err(|_| io::Error::other("MASQUE node DNS witness timed out"))?
+        })?;
+    println!(
+        "{}",
+        json!({
+            "kind": "windows-native-masque-node-dns-v1",
+            "runID": manifest["runID"],
+            "windowID": manifest["windowID"],
+            "tunnelInterface": tunnel.index(),
+        "sourceIPv4": source.to_string(),
+            "rows": rows,
+        })
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Arguments::parse(&std::env::args().skip(1).collect::<Vec<_>>())?;
+    let supplied = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(windows)]
+    if supplied
+        .first()
+        .is_some_and(|arg| arg == "--masque-node-dns-witness")
+    {
+        return Ok(masque_node_dns_witness(&supplied[1..])?);
+    }
+    let args = Arguments::parse(&supplied)?;
     let manifest = read_manifest(&args.manifest)?;
+    #[cfg(windows)]
+    if manifest["outputFile"].as_str().map(Path::new) != Some(args.output.as_path()) {
+        return Err(io::Error::other("manifest output differs from the owned result path").into());
+    }
     args.validate_control_window(&manifest)?;
-    let plan = mac_socket_plan(&manifest)?;
+    let plan = native_socket_plan(&manifest)?;
     let dns_runtime = compound_dns::DnsRuntime::from_manifest(&manifest)?;
     args.validate_destinations(&plan)?;
     let tunnel = Arc::new(Interface::open(&args.tunnel, Some(plan.client))?);
     let physical = Arc::new(Interface::open(&args.physical, None)?);
+    if tunnel.index() == physical.index() {
+        return Err(
+            io::Error::other("tunnel and physical sockets selected the same interface").into(),
+        );
+    }
+    #[cfg(windows)]
+    let finite_timer = (manifest["preflightOnly"] == true)
+        .then(socket_scope::FiniteTimerPeriod::request)
+        .transpose()?;
     generator_policy_observation::record(Role::ParentStart);
     let cpu_start = cpu_usage();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -448,17 +647,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     let mut value = runtime.block_on(async {
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let mut terminate = signal(SignalKind::terminate())?;
         let stop = CancellationToken::new();
-        let waiter = stop.clone();
-        let watcher = tokio::spawn(async move {
-            tokio::select! {
-                _ = waiter.cancelled() => (),
-                _ = interrupt.recv() => waiter.cancel(),
-                _ = terminate.recv() => waiter.cancel(),
-            }
-        });
+        let watcher = watch_signals(stop.clone())?;
         let result = run(
             &manifest,
             plan,
@@ -473,7 +663,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let signal_joined = watcher.await.is_ok();
         let mut value = result.unwrap_or_else(|error| {
             json!({
-                "schemaVersion":1,"packetPath":"macos-ne-utun",
+                "schemaVersion":1,"packetPath":PACKET_PATH,
                 "runID":manifest["runID"],"windowID":manifest["windowID"],
                 "client":null,"error":error.to_string(),"executionOK":false
             })
@@ -487,6 +677,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     value["generatorPolicy"] = generator_policy_observation::snapshot(ThreadPolicy::Inherit);
     value["generatorDNSRuntime"] = json!(dns_runtime.name());
     drop(runtime);
+    #[cfg(windows)]
+    if let Some(period) = finite_timer {
+        drop(period);
+        value["finiteTimerPeriodMS"] = json!(1);
+    }
     if let Some(((user_before, system_before), (user_after, system_after))) =
         cpu_start.zip(cpu_usage())
     {
@@ -495,16 +690,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "systemCPUMicros": system_after - system_before,
         });
     }
-    let mut output = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&args.output)?;
+    let mut options = OpenOptions::new();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.create_new(true).write(true).open(&args.output)?;
     write_result(&mut output, &value)?;
     if value["executionOK"] == true {
         Ok(())
     } else {
-        Err("native Mac workload or owned I/O failed".into())
+        Err("native workload or owned I/O failed".into())
     }
 }
 
@@ -513,7 +710,7 @@ mod tests {
     use super::*;
 
     fn base_arguments() -> [String; 10] {
-        [
+        let mut args = [
             "/owned/manifest.json",
             "/owned/client.json",
             "utun9",
@@ -525,13 +722,20 @@ mod tests {
             "192.168.10.31",
             "192.168.10.30",
         ]
-        .map(str::to_owned)
+        .map(str::to_owned);
+        if cfg!(windows) {
+            args[0] = r"C:\owned\manifest.json".into();
+            args[1] = r"C:\owned\client.json".into();
+            args[2] = "8".into();
+            args[3] = "12".into();
+        }
+        args
     }
 
     #[test]
     fn capture_and_control_match_actual_manifest_destinations() {
         let mut arguments = base_arguments();
-        let plan = MacSocketPlan {
+        let plan = NativeSocketPlan {
             client: "198.18.0.2".parse().unwrap(),
             origins: ["192.168.10.30", "192.168.10.31"]
                 .map(|ip| ip.parse().unwrap())
@@ -540,6 +744,7 @@ mod tests {
                 .map(|ep| ep.parse().unwrap())
                 .into(),
             tcp: Vec::new(),
+            weak_h1_flows: BTreeSet::new(),
             udp: BTreeMap::new(),
         };
         assert!(
@@ -582,11 +787,11 @@ mod tests {
             Some("127.0.0.1:28002".parse().unwrap())
         );
         assert!(
-            args.validate_control_window(&json!({"path":"macos-ne-utun","preflightOnly":false}))
+            args.validate_control_window(&json!({"path":PACKET_PATH,"preflightOnly":false}))
                 .is_ok()
         );
         assert!(
-            args.validate_control_window(&json!({"path":"macos-ne-utun","preflightOnly":true}))
+            args.validate_control_window(&json!({"path":PACKET_PATH,"preflightOnly":true}))
                 .is_err()
         );
         assert!(
@@ -616,7 +821,7 @@ mod tests {
         for preflight in [true, false] {
             assert!(
                 args.validate_control_window(
-                    &json!({"path":"macos-ne-utun","preflightOnly":preflight})
+                    &json!({"path":PACKET_PATH,"preflightOnly":preflight})
                 )
                 .is_ok()
             );

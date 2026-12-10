@@ -46,6 +46,12 @@ type config struct {
 	PMTUMTU                int               `json:"pmtu_mtu,omitempty"`
 	PMTUWitness            string            `json:"pmtu_witness,omitempty"`
 	PressureTargets        map[string]string `json:"pressure_targets,omitempty"`
+	PressureTCPPorts       []uint16          `json:"pressure_tcp_ports,omitempty"`
+	ExpectedOuterIPv4      string            `json:"expected_outer_ipv4,omitempty"`
+	ReferenceOuterIPv4     string            `json:"reference_outer_ipv4,omitempty"`
+	PreparedIPv4Network    bool              `json:"prepared_ipv4_network,omitempty"`
+	EgressInterface        string            `json:"egress_interface,omitempty"`
+	PressureIPDNSAnswers   map[string]string `json:"pressure_ip_dns_answers,omitempty"`
 }
 
 func (c config) sourceIP() string {
@@ -55,11 +61,12 @@ func (c config) sourceIP() string {
 	return c.PeerIP
 }
 
-// No addresses, certificate contents, key material, headers or business bytes.
+// Counters and addresses from owned fixtures.
 type witness struct {
 	FailurePhase          string `json:"failure_phase,omitempty"`
 	TLSClientMatches      uint64 `json:"tls_client_matches"`
 	ConnectAccepted       uint64 `json:"connect_accepted"`
+	PressureDNSConnects   uint64 `json:"pressure_dns_connects,omitempty"`
 	ConnectRejected       uint64 `json:"connect_rejected"`
 	SettingsReceived      uint64 `json:"settings_received"`
 	ClientModern          uint64 `json:"client_modern_datagram"`
@@ -89,6 +96,19 @@ type witness struct {
 	QUICOther             uint64 `json:"quic_closed_other"`
 	OwnedDrainRequests    uint64 `json:"owned_session_drain_requests"`
 	OwnedDrainCompleted   uint64 `json:"owned_session_drain_completed"`
+
+	OuterSockets []outerSocket `json:"outer_sockets,omitempty"`
+
+	NodeDNS                  *ipDNSWitness `json:"node_dns,omitempty"`
+	PressureIPDNSRequests    uint64        `json:"pressure_ip_dns_requests,omitempty"`
+	PressureIPDNSReplies     uint64        `json:"pressure_ip_dns_replies,omitempty"`
+	PressureIPDNSObservation uint64        `json:"pressure_ip_dns_observation,omitempty"`
+}
+
+type outerSocket struct {
+	Local  string `json:"local"`
+	Remote string `json:"remote"`
+	ALPN   string `json:"alpn"`
 }
 
 type flow struct {
@@ -109,6 +129,7 @@ type peer struct {
 	ipBusy    bool
 	pmtu      pmtuProbe
 	ipTargets map[netip.Addr]bool
+	ipDNS     netip.AddrPort
 }
 
 func (p *peer) snapshot() {
@@ -231,7 +252,7 @@ func (p *peer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	destination, allowed := p.proxyTarget(r.Host)
-	if r.Method != http.MethodConnect || r.Proto != "HTTP/3.0" || !allowed {
+	if r.Method != http.MethodConnect || r.Proto != "HTTP/3.0" || !allowed || !p.recordOuter(r) {
 		p.mu.Lock()
 		p.stats.ConnectRejected++
 		p.mu.Unlock()
@@ -243,7 +264,13 @@ func (p *peer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(r.Context(), "tcp", destination)
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	pressureDNS := destination == p.config.DNSOrigin &&
+		p.config.ExpectedOuterIPv4 != "" && p.config.PressureTCPPorts != nil
+	if pressureDNS {
+		dialer.LocalAddr = &net.TCPAddr{IP: net.ParseIP(p.config.sourceIP())}
+	}
+	target, err := dialer.DialContext(r.Context(), "tcp", destination)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		return
@@ -261,6 +288,9 @@ func (p *peer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.active[item] = struct{}{}
 	p.stats.ConnectAccepted++
+	if pressureDNS {
+		p.stats.PressureDNSConnects++
+	}
 	p.mu.Unlock()
 	p.snapshot()
 	defer func() {
@@ -293,9 +323,58 @@ func (p *peer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = target.Close()
 	sent := <-forwarded
 	p.mu.Lock()
-	p.stats.BytesToOrigin += uint64(sent)
-	p.stats.BytesFromOrigin += uint64(received)
+	if !pressureDNS {
+		p.stats.BytesToOrigin += uint64(sent)
+		p.stats.BytesFromOrigin += uint64(received)
+	}
 	p.mu.Unlock()
+}
+
+func (p *peer) recordOuter(r *http.Request) bool {
+	if p.config.ExpectedOuterIPv4 == "" {
+		return true
+	}
+	if r.TLS == nil {
+		return false
+	}
+	var local, remote string
+	if p.config.Network == "h2" {
+		address, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+		if !ok || r.TLS.NegotiatedProtocol != "h2" {
+			return false
+		}
+		local, remote = address.String(), r.RemoteAddr
+	} else {
+		conn, ok := r.Context().Value(quicConnectionKey{}).(*quic.Conn)
+		if !ok || r.TLS.NegotiatedProtocol != "h3" {
+			return false
+		}
+		local, remote = conn.LocalAddr().String(), conn.RemoteAddr().String()
+	}
+	address, err := netip.ParseAddrPort(remote)
+	outerIP := ""
+	if err == nil {
+		outerIP = address.Addr().Unmap().String()
+	}
+	allowedOuter := outerIP == p.config.ExpectedOuterIPv4 ||
+		(p.config.ReferenceOuterIPv4 != "" && outerIP == p.config.ReferenceOuterIPv4)
+	if err != nil || address.Port() == 0 || !allowedOuter ||
+		local != p.config.Listen {
+		return false
+	}
+	value := outerSocket{Local: local, Remote: netip.AddrPortFrom(address.Addr().Unmap(), address.Port()).String(), ALPN: r.TLS.NegotiatedProtocol}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, found := range p.stats.OuterSockets {
+		if found == value {
+			return true
+		}
+	}
+	if len(p.stats.OuterSockets) == 32 {
+		return false
+	}
+	p.stats.OuterSockets = append(p.stats.OuterSockets, value)
+	return true
 }
 
 func (p *peer) recordSettings(w http.ResponseWriter, r *http.Request) bool {
@@ -356,6 +435,13 @@ func serve(path string) error {
 		return errors.New("client-key")
 	}
 	p := &peer{config: cfg, active: make(map[*flow]struct{}), ipTargets: ipTargets}
+	if cfg.PressureIPDNSAnswers != nil {
+		closeDNS, err := p.startIPDNS()
+		if err != nil {
+			return errors.New("pressure-dns-listen")
+		}
+		defer closeDNS()
+	}
 	tlsConfig := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{certificate},

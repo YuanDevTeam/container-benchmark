@@ -53,11 +53,13 @@ func (t *ipTunnel) Close() error {
 		if err := networkCommand(nil, "nft", "destroy", "table", t.family, t.table); err != nil {
 			result = errors.New("network-cleanup")
 		}
-		if os.WriteFile(t.forwardPath, t.forward, 0600) != nil {
-			result = errors.New("network-cleanup")
-		}
-		if restored, err := os.ReadFile(t.forwardPath); err != nil || !bytes.Equal(restored, t.forward) {
-			result = errors.New("network-cleanup")
+		if t.forwardPath != "" {
+			if os.WriteFile(t.forwardPath, t.forward, 0600) != nil {
+				result = errors.New("network-cleanup")
+			}
+			if restored, err := os.ReadFile(t.forwardPath); err != nil || !bytes.Equal(restored, t.forward) {
+				result = errors.New("network-cleanup")
+			}
 		}
 		t.peer.mu.Lock()
 		t.peer.stats.NetworkCleanups++
@@ -85,9 +87,17 @@ func (p *peer) openTunnel() (*ipTunnel, error) {
 	if client.Is6() {
 		family, forwardPath, routeFamily = "ip6", "/proc/sys/net/ipv6/conf/all/forwarding", "-6"
 	}
+	if p.config.PreparedIPv4Network && !client.Is4() {
+		return nil, errors.New("network-config")
+	}
 	forward, err := os.ReadFile(forwardPath)
-	if err != nil {
+	if err != nil || p.config.PreparedIPv4Network && !bytes.Equal(forward, []byte("1\n")) {
 		return nil, errors.New("network-forward")
+	}
+	link := "eth0"
+	if p.config.PreparedIPv4Network {
+		link = p.config.EgressInterface
+		forwardPath = "" // The isolated Docker owner keeps its forwarding value.
 	}
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -111,12 +121,14 @@ func (p *peer) openTunnel() (*ipTunnel, error) {
 	// Only authenticated packets for this run's exact owned targets are NATed.
 	addresses := make([]string, 0, len(p.ipTargets))
 	for _, address := range p.targetAddresses() {
-		addresses = append(addresses, address.String())
+		if address != p.ipDNS.Addr() {
+			addresses = append(addresses, address.String())
+		}
 	}
 	rules := "create table " + family + " " + table + "\n" +
 		"add chain " + family + " " + table + " postrouting { type nat hook postrouting priority srcnat; policy accept; }\n" +
 		"add rule " + family + " " + table + " postrouting " + family + " saddr " + client.String() + " " + family + " daddr { " + strings.Join(addresses, ", ") + " }" +
-		" oifname \"eth0\" snat to " + peerIP.String() + "\n"
+		" oifname " + strconv.Quote(link) + " snat to " + peerIP.String() + "\n"
 	setup := func() error {
 		// No kernel addresses or router solicitation belong to this client tunnel.
 		if networkCommand(nil, "ip", "link", "set", name, "multicast", "off") != nil {
@@ -130,7 +142,7 @@ func (p *peer) openTunnel() (*ipTunnel, error) {
 				return errors.New("network-ipv6")
 			}
 		}
-		if os.WriteFile(ipv6, disabled, 0600) != nil {
+		if !p.config.PreparedIPv4Network && os.WriteFile(ipv6, disabled, 0600) != nil {
 			return errors.New("network-ipv6")
 		}
 		if actual, err := os.ReadFile(ipv6); err != nil || !bytes.Equal(actual, disabled) {
@@ -149,7 +161,7 @@ func (p *peer) openTunnel() (*ipTunnel, error) {
 		if networkCommand([]byte(rules), "nft", "-f", "-") != nil {
 			return errors.New("network-nat")
 		}
-		if os.WriteFile(forwardPath, []byte("1\n"), 0600) != nil {
+		if forwardPath != "" && os.WriteFile(forwardPath, []byte("1\n"), 0600) != nil {
 			return errors.New("network-forward-write")
 		}
 		return nil
@@ -157,7 +169,9 @@ func (p *peer) openTunnel() (*ipTunnel, error) {
 	if err := setup(); err != nil {
 		_ = file.Close() // Nonpersistent TUN removal also removes its source route.
 		_ = networkCommand(nil, "nft", "destroy", "table", family, table)
-		_ = os.WriteFile(forwardPath, forward, 0600)
+		if forwardPath != "" {
+			_ = os.WriteFile(forwardPath, forward, 0600)
+		}
 		return nil, err
 	}
 	p.mu.Lock()
@@ -178,7 +192,7 @@ func (p *peer) serveIP(w http.ResponseWriter, r *http.Request) {
 	// Preserve actual wire validation before adapting the private protocol name.
 	_, port, err := net.SplitHostPort(p.config.Listen)
 	if err != nil || r.Method != http.MethodConnect || r.Proto != "cf-connect-ip" ||
-		r.Host != net.JoinHostPort(p.config.PeerIP, port) || r.URL.Path != "/" {
+		r.Host != net.JoinHostPort(p.config.PeerIP, port) || r.URL.Path != "/" || !p.recordOuter(r) {
 		p.rejectIP(w, "connect-request")
 		return
 	}
@@ -248,7 +262,11 @@ func (p *peer) serveIP(w http.ResponseWriter, r *http.Request) {
 	client := netip.MustParseAddr(p.config.ClientIP)
 	routes := make([]connectip.IPRoute, 0, len(p.ipTargets))
 	for _, address := range p.targetAddresses() {
-		routes = append(routes, connectip.IPRoute{StartIP: address, EndIP: address, IPProtocol: 0})
+		route := connectip.IPRoute{StartIP: address, EndIP: address}
+		if address == p.ipDNS.Addr() {
+			route.IPProtocol = 17
+		}
+		routes = append(routes, route)
 	}
 	if conn.AssignAddresses([]netip.Prefix{netip.PrefixFrom(client, client.BitLen())}) != nil ||
 		conn.AdvertiseRoute(routes) != nil {
@@ -391,6 +409,10 @@ func (p *peer) allowedPacket(packet []byte, incoming bool) bool {
 			}
 			port := binary.BigEndian.Uint16(packet[offset : offset+2])
 			valid = local == client && p.allowedPort(remote, port)
+			if remote == p.ipDNS.Addr() {
+				valid = valid && protocol == 17 && port == p.ipDNS.Port() &&
+					binary.BigEndian.Uint16(packet[6:8])&0x3fff == 0
+			}
 		}
 	}
 	if !valid {
@@ -408,6 +430,14 @@ func (p *peer) countPacket(packet []byte, incoming bool) {
 	if packet[0]>>4 == 6 {
 		protocol = packet[6]
 	}
+	var dns bool
+	if p.ipDNS.IsValid() && packet[0]>>4 == 4 {
+		remote := packet[12:16]
+		if incoming {
+			remote = packet[16:20]
+		}
+		dns = netip.AddrFrom4([4]byte(remote)) == p.ipDNS.Addr()
+	}
 	if incoming {
 		// Count authenticated packets after the strict owned source/route checks.
 		// H3 public APIs use Context ID 0; H2 DATAGRAM capsules carry raw IP.
@@ -415,6 +445,10 @@ func (p *peer) countPacket(packet []byte, incoming bool) {
 			p.stats.CapsuleReceived++
 		} else {
 			p.stats.ContextReceived++
+		}
+		if dns {
+			p.stats.PressureIPDNSRequests++
+			return
 		}
 		p.stats.BytesToOrigin += uint64(len(packet))
 		if protocol == 6 {
@@ -428,6 +462,10 @@ func (p *peer) countPacket(packet []byte, incoming bool) {
 			p.stats.CapsuleSent++
 		} else {
 			p.stats.ContextSent++
+		}
+		if dns {
+			p.stats.PressureIPDNSReplies++
+			return
 		}
 		p.stats.BytesFromOrigin += uint64(len(packet))
 		if protocol == 6 {

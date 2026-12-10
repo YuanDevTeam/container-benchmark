@@ -2,7 +2,7 @@
 //! Every byte numerator comes from a receiving owner; prepared/diagnostic work
 //! and protocol ACKs are separate. Native evidence remains available on failure.
 #[path = "full_client/dns.rs"]
-mod dns;
+pub(crate) mod dns;
 #[path = "full_client/http.rs"]
 mod http;
 #[path = "full_client/report.rs"]
@@ -36,12 +36,16 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const BODY_BYTES: usize = 65536;
+const FINITE_LATENCY_WARNING: Duration = Duration::from_millis(750);
+const WINDOWS_FINITE_CELL_TIMEOUT: Duration = Duration::from_secs(2);
+const FINITE_HTTP_CELLS: u32 = 12;
 pub(crate) const RAW_REFERENCE_POLICY: &str = "mihomo-raw-delivery-v1";
 pub(crate) const WORKLOAD_VERSION: &str = "mac-compound-http-https-udp-1000-mitm-js-ne-v1";
 pub(crate) const WEAK_WORKLOAD_VERSION: &str = "apple-ne-weak-mitm-js-v1";
 const WEAK_ACTIVE_SECONDS: u64 = 110;
 const MAC_TUN_PATH: &str = "macos-ne-utun";
 const LINUX_TUN_PATH: &str = "linux-real-tun";
+const WINDOWS_TUN_PATH: &str = "windows-uwp";
 
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_vole_manifest(value: &Value) -> bool {
@@ -78,7 +82,7 @@ pub(super) fn fixture_client_ipv4(manifest: &Value) -> io::Result<Ipv4Addr> {
     let [first, second, _, _] = address.octets();
     let allowed = match manifest["path"].as_str() {
         Some(MAC_TUN_PATH) => first == 198 && matches!(second, 18 | 19),
-        Some(LINUX_TUN_PATH) => address == Ipv4Addr::new(198, 18, 0, 2),
+        Some(LINUX_TUN_PATH | WINDOWS_TUN_PATH) => address == Ipv4Addr::new(198, 18, 0, 2),
         _ => false,
     };
     if !allowed {
@@ -158,6 +162,7 @@ struct Config {
     origins: Vec<Origin>,
     udp: bool,
     udp_base: u16,
+    udp_source_base: u16,
     preflight: bool,
     reference: bool,
     raw_reference: bool,
@@ -219,7 +224,7 @@ impl Config {
         let native_hop_ack_witness = match value.get("nativeHopAckWitness") {
             None => false,
             Some(Value::Bool(true))
-                if cfg!(target_os = "macos")
+                if cfg!(any(target_os = "macos", windows))
                     && !preflight
                     && !reference
                     && matches!(
@@ -231,7 +236,7 @@ impl Config {
             }
             _ => {
                 return Err(error(
-                    "native-hop ACK witness requires a formal macOS HY2 hop window",
+                    "native-hop ACK witness requires a formal native HY2 hop window",
                 ));
             }
         };
@@ -239,7 +244,12 @@ impl Config {
         let path_valid = if reference || linux_vole_manifest(value) {
             value["path"] == LINUX_TUN_PATH
         } else {
-            value.get("executionDriver").is_none() && value["path"] == MAC_TUN_PATH
+            let native_path = if cfg!(windows) {
+                WINDOWS_TUN_PATH
+            } else {
+                MAC_TUN_PATH
+            };
+            value.get("executionDriver").is_none() && value["path"] == native_path
         };
         if (!matches!(mode.as_str(), "js" | "mixed") && !reference)
             || value["generatorTimerScheduling"] != "qos"
@@ -429,6 +439,20 @@ impl Config {
         if udp_base < 1024 || udp_base > 65535 - 63 {
             return Err(error("UDP destination range invalid"));
         }
+        let udp_source_base = if value["path"] == WINDOWS_TUN_PATH {
+            full_udp::WINDOWS_SOURCE_BASE
+        } else {
+            full_udp::LEGACY_SOURCE_BASE
+        };
+        match value.get("udpSourceBasePort") {
+            None if value["path"] != WINDOWS_TUN_PATH => (),
+            Some(port) if port.as_u64() == Some(u64::from(udp_source_base)) => (),
+            _ => {
+                return Err(error(
+                    "UDP source range differs from frozen platform lane ports",
+                ));
+            }
+        }
         let mitm_ca_sha256 = text(
             value,
             if reference {
@@ -455,6 +479,7 @@ impl Config {
             origins,
             udp,
             udp_base,
+            udp_source_base,
             preflight,
             reference,
             raw_reference,
@@ -464,6 +489,10 @@ impl Config {
             backend: Backend::from_manifest(value)?,
             policy: ThreadPolicy::from_manifest(value)?,
         })
+    }
+
+    fn windows_finite_cells(&self) -> bool {
+        cfg!(windows) && self.preflight && !self.reference && !self.weak
     }
 
     fn active_seconds(&self) -> u64 {
@@ -500,6 +529,7 @@ impl Config {
                 branch: row.branch.clone(),
                 direction: row.direction.clone(),
                 client_ipv4: self.client_ipv4,
+                source_base_port: self.udp_source_base,
                 origin: self
                     .origins
                     .iter()
@@ -513,8 +543,8 @@ impl Config {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) struct MacSocketPlan {
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) struct NativeSocketPlan {
     pub(crate) client: Ipv4Addr,
     pub(crate) origins: BTreeSet<Ipv4Addr>,
     pub(crate) controls: BTreeSet<std::net::SocketAddr>,
@@ -523,14 +553,19 @@ pub(crate) struct MacSocketPlan {
     pub(crate) udp: crate::udp_io::BoundDestinations,
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn mac_socket_plan(manifest: &Value) -> io::Result<MacSocketPlan> {
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn native_socket_plan(manifest: &Value) -> io::Result<NativeSocketPlan> {
     use std::net::SocketAddr;
 
     let config = Config::parse(manifest)?;
+    let server_backend = if cfg!(windows) {
+        "docker-desktop"
+    } else {
+        "native-linux-vm"
+    };
     if config.reference
         || manifest["schemaVersion"] != 1
-        || manifest["serverBackend"] != "native-linux-vm"
+        || manifest["serverBackend"] != server_backend
         || manifest["fixtureClientIPv4"] != "198.18.0.2"
         || manifest["generatorThreadPolicy"] != "inherit"
         || manifest["generatorTimerBackend"] != "ordinary"
@@ -538,10 +573,10 @@ pub(crate) fn mac_socket_plan(manifest: &Value) -> io::Result<MacSocketPlan> {
         || manifest["diagnostic"] != manifest["preflightOnly"]
     {
         return Err(error(
-            "native Mac workload requires the exact isolated fixture manifest",
+            "native workload requires the exact isolated fixture manifest",
         ));
     }
-    Ok(MacSocketPlan {
+    Ok(NativeSocketPlan {
         client: config.client_ipv4,
         origins: config.origins.iter().map(|origin| origin.ipv4).collect(),
         controls: config
@@ -573,7 +608,7 @@ pub(crate) fn mac_socket_plan(manifest: &Value) -> io::Result<MacSocketPlan> {
             .into_iter()
             .map(|flow| {
                 (
-                    SocketAddr::from((flow.client_ipv4, 54000 + flow.flow as u16)),
+                    flow.source(),
                     (0..flow.destinations)
                         .map(|offset| SocketAddr::from((flow.origin, flow.base_port + offset)))
                         .collect(),
@@ -581,6 +616,32 @@ pub(crate) fn mac_socket_plan(manifest: &Value) -> io::Result<MacSocketPlan> {
             })
             .collect(),
     })
+}
+
+async fn wait_finite_http(
+    admission: &Admission,
+    deadline: Instant,
+    stop: &CancellationToken,
+    per_cell: bool,
+) -> (Instant, Option<&'static str>) {
+    let mut error = None;
+    while !admission.ready.load(Ordering::Acquire) {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => { error = Some("finite HTTP owner cancelled"); break; }
+            _ = sleep_until(deadline) => { error = Some("finite HTTP deadline expired"); break; }
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
+    }
+    let finished = Instant::now();
+    if per_cell && error.is_none() {
+        if finished >= deadline {
+            error = Some("finite HTTP deadline expired");
+        } else if admission.terminal.load(Ordering::Acquire) {
+            error = Some("finite HTTP owner terminated");
+        }
+    }
+    (finished, error)
 }
 
 async fn http_flow(
@@ -665,6 +726,12 @@ async fn http_flow(
         } else {
             None
         };
+        let request_end = if config.windows_finite_cells() {
+            (start + Duration::from_nanos(slot.scheduled_ns) + WINDOWS_FINITE_CELL_TIMEOUT)
+                .min(drain_end)
+        } else {
+            drain_end
+        };
         let observation = connection
             .exchange_with_read_pace(
                 &config,
@@ -673,7 +740,7 @@ async fn http_flow(
                 slot.sequence,
                 false,
                 Some(active_end),
-                drain_end,
+                request_end,
                 &stop,
                 slow,
             )
@@ -949,9 +1016,9 @@ pub async fn run(
     mut dns: Option<UdpIo>,
     mut business: Option<UdpIo>,
     control_dialer: Option<ControlDialer>,
-    #[cfg(target_os = "macos")] clock_boundaries: Option<ClockBoundaryEndpoints>,
+    #[cfg(any(target_os = "macos", windows))] clock_boundaries: Option<ClockBoundaryEndpoints>,
 ) -> io::Result<Value> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let clock_boundaries: Option<ClockBoundaryEndpoints> = None;
     let config = Arc::new(Config::parse(manifest)?);
     if !config.reference && control_dialer.is_none() {
@@ -1067,7 +1134,7 @@ pub async fn run(
             .expected_source_ipv4;
         let registration=udp_flows.iter().filter(|row|row.branch==control.branch).map(|row|json!({
             "flow":row.flow,"branch":row.branch,"direction":row.direction,"destinations":row.destinations,
-            "client_endpoint":format!("{}:{}",config.client_ipv4,54000+row.flow)})).collect();
+            "client_endpoint":row.source().to_string()})).collect();
         match control
             .start(
                 &config.window,
@@ -1241,13 +1308,20 @@ pub async fn run(
         }
     };
     let mut receivers: Vec<_> = receivers.into_iter().map(Some).collect();
-    let observed_end = if config.preflight {
-        start + Duration::from_millis(750)
+    let windows_finite = config.windows_finite_cells();
+    let observed_end = if windows_finite {
+        // One bound per serial HTTP cell, then one bound for the UDP proof.
+        start + WINDOWS_FINITE_CELL_TIMEOUT * (FINITE_HTTP_CELLS + 1)
+    } else if config.preflight {
+        start + FINITE_LATENCY_WARNING
     } else {
         drain_end
     };
     let mut udp_receiver = None;
     let mut udp_senders = None;
+    let (udp_deadline_tx, udp_deadline_rx) = (windows_finite && config.udp)
+        .then(tokio::sync::oneshot::channel)
+        .unzip();
     if config.udp {
         let io = business.take().unwrap();
         let sender = io.sender();
@@ -1260,6 +1334,7 @@ pub async fn run(
             observed_end,
             owned_stop.clone(),
             native_hop_ack_witness.clone(),
+            udp_deadline_rx,
         ));
         let sender_stop = owned_stop.child_token();
         let mut sender_jobs = Vec::with_capacity(8);
@@ -1333,6 +1408,8 @@ pub async fn run(
         let mut cells = BTreeSet::new();
         let mut released_http = 0;
         let mut errors = Vec::new();
+        let mut timings = Vec::new();
+        let mut http_elapsed = Duration::ZERO;
         'finite: for flow in &config.flows {
             let selected = if flow.family == "udp" {
                 flow.direction == "up"
@@ -1345,6 +1422,12 @@ pub async fn run(
             };
             if selected {
                 let http = flow.family != "udp";
+                let released_at = Instant::now();
+                let deadline = if windows_finite && http {
+                    (released_at + WINDOWS_FINITE_CELL_TIMEOUT).min(observed_end)
+                } else {
+                    observed_end
+                };
                 if http && !admissions[flow.flow].ready.swap(false, Ordering::AcqRel) {
                     errors.push("finite HTTP owner was already busy");
                     break;
@@ -1352,7 +1435,11 @@ pub async fn run(
                 if diagnostic_senders[flow.flow]
                     .try_send(Slot {
                         sequence: 0,
-                        scheduled_ns: 0,
+                        scheduled_ns: if windows_finite && http {
+                            released_at.saturating_duration_since(start).as_nanos() as u64
+                        } else {
+                            0
+                        },
                     })
                     .is_err()
                 {
@@ -1364,19 +1451,24 @@ pub async fn run(
                     // This is a finite functional check, not a pressure burst.
                     // Prove one cell before admitting the next into the shared
                     // body workspace. Timed windows still use the exact pacer.
-                    while !admissions[flow.flow].ready.load(Ordering::Acquire) {
-                        tokio::select! {
-                            biased;
-                            _ = owned_stop.cancelled() => {
-                                errors.push("finite HTTP owner cancelled");
-                                break 'finite;
-                            },
-                            _ = sleep_until(observed_end) => {
-                                errors.push("finite HTTP deadline expired");
-                                break 'finite;
-                            },
-                            _ = tokio::time::sleep(Duration::from_millis(1)) => {},
-                        }
+                    let (finished, wait_error) = wait_finite_http(
+                        &admissions[flow.flow],
+                        deadline,
+                        &owned_stop,
+                        windows_finite,
+                    )
+                    .await;
+                    if windows_finite {
+                        http_elapsed = finished.saturating_duration_since(start);
+                        timings.push(json!({"flow":flow.flow,"family":flow.family,"cnBranch":flow.branch,
+                            "direction":flow.direction,"startedOffsetNS":released_at.saturating_duration_since(start).as_nanos() as u64,
+                            "finishedOffsetNS":http_elapsed.as_nanos() as u64,
+                            "elapsedNS":finished.saturating_duration_since(released_at).as_nanos() as u64,
+                            "waitError":wait_error}));
+                    }
+                    if let Some(reason) = wait_error {
+                        errors.push(reason);
+                        break 'finite;
                     }
                 }
             }
@@ -1384,7 +1476,16 @@ pub async fn run(
         preparation["diagnosticAdmission"] = json!({"serialHTTPCells":true,
             "releasedHTTPCells":released_http,"errors":errors,
             "formalPacerUsed":false,"sustainedRateQualified":false});
+        if windows_finite {
+            preparation["diagnosticAdmission"]["timing"] = json!({
+                "policy":"windows-finite-cell-timing-v2","cellTimeoutMS":WINDOWS_FINITE_CELL_TIMEOUT.as_millis() as u64,
+                "warningThresholdMS":FINITE_LATENCY_WARNING.as_millis() as u64,"cells":timings,
+                "totalElapsedNS":http_elapsed.as_nanos() as u64,"latencyWarning":http_elapsed > FINITE_LATENCY_WARNING});
+        }
         drop(diagnostic_senders);
+        if let Some(tx) = udp_deadline_tx {
+            let _ = tx.send(Instant::now() + WINDOWS_FINITE_CELL_TIMEOUT);
+        }
     }
     let mut http_rows = Vec::new();
     while let Some(result) = http_tasks.join_next().await {
@@ -1693,7 +1794,8 @@ mod tests {
             }
         }
         json!({"windowID":"offline-test","token":"c".repeat(64),"mode":"js","offeredMbps":1000,
-            "workloadVersion":WORKLOAD_VERSION,"path":MAC_TUN_PATH,"fixtureClientIPv4":"198.18.0.2",
+            "workloadVersion":WORKLOAD_VERSION,"path":if cfg!(windows) { WINDOWS_TUN_PATH } else { MAC_TUN_PATH },"fixtureClientIPv4":"198.18.0.2",
+            "udpSourceBasePort":if cfg!(windows) { full_udp::WINDOWS_SOURCE_BASE } else { full_udp::LEGACY_SOURCE_BASE },
             "bodyBytes":65536,"seconds":60,"drainSeconds":10,"udpBasePort":25000,
             "caFile":"unused-during-parse.pem","mitmCASHA256":"d".repeat(64),
             "generatorTimerBackend":"ordinary","generatorTimerScheduling":"qos","generatorThreadPolicy":"inherit",
@@ -1725,6 +1827,62 @@ mod tests {
         );
         changed["origins"][0]["controlAddress"] = json!("203.0.113.23:28200");
         assert!(Config::parse(&changed).is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn slow_serial_cells_keep_their_own_deadlines() {
+        let stop = CancellationToken::new();
+        let start = Instant::now();
+        let admission = Arc::new(Admission {
+            ready: false.into(),
+            terminal: false.into(),
+        });
+        for _ in 0..FINITE_HTTP_CELLS {
+            admission.ready.store(false, Ordering::Release);
+            let producer = admission.clone();
+            let owner = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                producer.ready.store(true, Ordering::Release);
+            });
+            let (_, error) = wait_finite_http(
+                &admission,
+                Instant::now() + WINDOWS_FINITE_CELL_TIMEOUT,
+                &stop,
+                true,
+            )
+            .await;
+            assert_eq!(error, None);
+            owner.await.unwrap();
+        }
+        assert!(Instant::now() - start > FINITE_LATENCY_WARNING);
+        admission.ready.store(false, Ordering::Release);
+        let deadline = Instant::now() + WINDOWS_FINITE_CELL_TIMEOUT;
+        let (finished, error) = wait_finite_http(&admission, deadline, &stop, true).await;
+        assert!(finished >= deadline);
+        assert_eq!(error, Some("finite HTTP deadline expired"));
+        stop.cancel();
+        let (_, error) = wait_finite_http(
+            &admission,
+            Instant::now() + WINDOWS_FINITE_CELL_TIMEOUT,
+            &stop,
+            true,
+        )
+        .await;
+        assert_eq!(error, Some("finite HTTP owner cancelled"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_udp_sources_require_the_frozen_unreserved_lane_base() {
+        let mut inputs = manifest(true);
+        let lanes = Config::parse(&inputs).unwrap().udp_flows();
+        assert_eq!(lanes[0].source(), "198.18.0.2:37048".parse().unwrap());
+        assert_eq!(lanes[15].source(), "198.18.0.2:37063".parse().unwrap());
+        inputs["udpSourceBasePort"] = json!(full_udp::LEGACY_SOURCE_BASE);
+        assert!(Config::parse(&inputs).is_err());
+        inputs.as_object_mut().unwrap().remove("udpSourceBasePort");
+        assert!(Config::parse(&inputs).is_err());
     }
     #[test]
     fn udp_source_expectation_is_an_explicit_numeric_ipv4() {

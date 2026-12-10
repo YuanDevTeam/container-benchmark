@@ -13,11 +13,14 @@ from fractions import Fraction
 
 from .mac_full_plan import (
     ACTIVE_SECONDS,
+    ANDROID_PACKET_PATH,
     BUILD_IDENTITY_FIELDS,
     HTTP_FAMILIES,
     LINUX_PACKET_PATH,
+    MAX_PRODUCTION_CANDIDATES,
     MEMORY_LIMIT_BYTES,
     UDP_PAYLOAD_BYTES,
+    WINDOWS_PACKET_PATH,
     WORKLOAD_VERSION,
     digest,
     is_sha256,
@@ -33,6 +36,10 @@ LINUX_REFERENCE_TYPE = "linux-real-tun-protocol-path-v1"
 RAW_DELIVERY_POLICY = "mihomo-raw-delivery-v1"
 ACTUAL_IO_QUALIFICATION = "mihomo-actual-io-v1"
 RELATIVE_REFERENCE_TOLERANCE = 0.40
+WINDOWS_THROUGHPUT_ONLY_CANDIDATES = 10
+WINDOWS_THROUGHPUT_ONLY_POLICY = (
+    f"windows-{WINDOWS_THROUGHPUT_ONLY_CANDIDATES}-throughput-only-v1"
+)
 REFERENCE_PLATFORM_FIELDS = (
     "hostIdentity",
     "architecture",
@@ -540,7 +547,7 @@ def _performance(metrics, manifest, minimum, maximum_loss):
     checks = {
         "effectiveThroughput": goodput >= minimum if goodput is not None else None
     }
-    if manifest["workload"]["udpApplicable"]:
+    if manifest["workload"]["udpApplicable"] and maximum_loss is not None:
         checks["weightedUDPLoss"] = loss <= maximum_loss if loss is not None else None
     return _axis(checks) | {
         "minimumEffectiveMbps": minimum,
@@ -548,11 +555,20 @@ def _performance(metrics, manifest, minimum, maximum_loss):
     }
 
 
+def automatic_relative_min_candidates(manifest):
+    if manifest["packetPath"] in (WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH):
+        return WINDOWS_THROUGHPUT_ONLY_CANDIDATES
+    return MAX_PRODUCTION_CANDIDATES
+
+
 def _eligible_stage(manifest, stage):
     if not isinstance(stage, dict) or stage.get("kind") is not None:
         return False
     attempts = stage.get("attempts")
-    if not isinstance(attempts, list) or not 2 <= len(attempts) <= 20:
+    if (
+        not isinstance(attempts, list)
+        or not 2 <= len(attempts) <= MAX_PRODUCTION_CANDIDATES
+    ):
         return False
     scope = scope_digest(manifest)
     if not (
@@ -566,7 +582,7 @@ def _eligible_stage(manifest, stage):
     ):
         return False
     closure = stage.get("closure")
-    if len(attempts) < 20 and not (
+    if len(attempts) < automatic_relative_min_candidates(manifest) and not (
         isinstance(closure, dict)
         and closure.get("explicit") is True
         and isinstance(closure.get("reason"), str)
@@ -625,7 +641,12 @@ def _eligible_stage(manifest, stage):
 
 
 def assess_window(
-    manifest: dict, evidence: dict, *, reference=None, stage=None
+    manifest: dict,
+    evidence: dict,
+    *,
+    reference=None,
+    stage=None,
+    stage_environment=None,
 ) -> dict:
     """Assess one physical processing-mode window from closed counter evidence."""
     validate_manifest(manifest)
@@ -688,17 +709,32 @@ def assess_window(
     identity = evidence.get("identity", {})
     production_build = _flag(identity, "productionBuild")
     linux = manifest["packetPath"] == LINUX_PACKET_PATH
+    windows = manifest["packetPath"] == WINDOWS_PACKET_PATH
+    android = manifest["packetPath"] == ANDROID_PACKET_PATH
     input_qualified = gates["input"]["status"] == "PASS" and production_build is True
     gates["memory"] = (
-        assess_memory("linux", evidence.get("memory"), qualified=input_qualified)
-        if linux
+        assess_memory(
+            "android" if android else "windows" if windows else "linux",
+            evidence.get("memory"),
+            qualified=input_qualified,
+        )
+        if linux or windows or android
         else _memory(evidence, input_qualified=input_qualified)
     )
     frozen = manifest.get("identity", {})
     context = manifest.get("comparisonContext")
     checks = {
         "available": True if identity.get("available") is True else None,
-        "platform": identity.get("platform") == ("Linux" if linux else "Darwin")
+        "platform": identity.get("platform")
+        == (
+            "Android"
+            if android
+            else "Windows"
+            if windows
+            else "Linux"
+            if linux
+            else "Darwin"
+        )
         if "platform" in identity
         else None,
         "packetPath": identity.get("packetPath") == manifest["packetPath"]
@@ -719,6 +755,21 @@ def assess_window(
     if linux:
         checks["freshLinuxProcess"] = _flag(identity, "freshLinuxProcess")
         checks["nativeExecutionVerified"] = _flag(identity, "nativeExecutionVerified")
+    elif android:
+        for key in (
+            "freshVPNProcess",
+            "vpnSessionContinuous",
+            "nativeExecutionVerified",
+        ):
+            checks[key] = _flag(identity, key)
+    elif windows:
+        for key in (
+            "freshProvider",
+            "freshSessionHost",
+            "vpnSessionContinuous",
+            "nativeExecutionVerified",
+        ):
+            checks[key] = _flag(identity, key)
     else:
         checks["freshExtension"] = _flag(identity, "freshExtension")
     for field in BUILD_IDENTITY_FIELDS:
@@ -732,7 +783,7 @@ def assess_window(
         evidence.get("lifecycle"),
         (
             "normalStop",
-            "coreExited" if linux else "coreDestroyed",
+            "coreExited" if linux or windows or android else "coreDestroyed",
             "allOwnersJoined",
             "noForcedKill",
             "noAbnormalExit",
@@ -750,7 +801,30 @@ def assess_window(
     ref = assess_protocol_reference(manifest, reference)
     strict = {"status": "REF_UNAVAILABLE"}
     relative = {"status": "STAGE_NOT_ELIGIBLE"}
-    eligible = _eligible_stage(manifest, stage)
+    stage_manifest = manifest
+    if stage_environment is not None:
+        if not windows or not is_sha256(stage_environment):
+            raise ValueError("A Windows stage environment requires an exact identity")
+        stage_manifest = manifest | {
+            "comparisonContext": manifest["comparisonContext"]
+            | {"environmentIdentity": stage_environment}
+        }
+    eligible = _eligible_stage(stage_manifest, stage)
+    if (
+        (windows or android)
+        and eligible
+        and len(stage["attempts"]) >= WINDOWS_THROUGHPUT_ONLY_CANDIDATES
+    ):
+        ref["relativePolicy"] = (
+            "android-10-throughput-only-v1"
+            if android
+            else WINDOWS_THROUGHPUT_ONLY_POLICY
+        )
+        ref["relativeToleranceFraction"] = 0.50
+        ref["relativeMinimumMbps"] = (
+            min(800, 0.50 * ref["rawGoodputMbps"]) if ref["usable"] else None
+        )
+        ref["relativeMaximumUDPLoss"] = None
     if ref["usable"]:
         strict = _performance(
             metrics, manifest, ref["strictMinimumMbps"], ref["strictMaximumUDPLoss"]

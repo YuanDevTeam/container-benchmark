@@ -49,14 +49,15 @@ pub(crate) struct Flow {
     pub(crate) branch: String,
     pub(crate) direction: String,
     pub(crate) client_ipv4: Ipv4Addr,
+    pub(crate) source_base_port: u16,
     pub(crate) origin: Ipv4Addr,
     pub(crate) base_port: u16,
     pub(crate) destinations: u16,
 }
 
 impl Flow {
-    fn source(&self) -> SocketAddr {
-        SocketAddr::from((self.client_ipv4, 54000 + self.flow as u16))
+    pub(crate) fn source(&self) -> SocketAddr {
+        SocketAddr::from((self.client_ipv4, self.source_base_port + self.flow as u16))
     }
     fn destination(&self, sequence: u32) -> SocketAddr {
         SocketAddr::from((
@@ -65,6 +66,9 @@ impl Flow {
         ))
     }
 }
+
+pub(crate) const LEGACY_SOURCE_BASE: u16 = 54_000;
+pub(crate) const WINDOWS_SOURCE_BASE: u16 = 37_000;
 
 // A 60-second window has fewer than 98,304 packets per upload flow. Sample
 // every 128th packet, staggering the four proxied upload flows.
@@ -130,7 +134,7 @@ impl NativeHopWitness {
 
     pub(crate) fn receipt(&self, observer_joined: bool) -> Value {
         // Active membership comes from the existing local sender/receiver
-        // boundaries. The timestamps and Core path events share the Mac clock.
+        // boundaries. The timestamps and Core path events share the native clock.
         let samples = self
             .flows
             .iter()
@@ -153,7 +157,12 @@ impl NativeHopWitness {
                     })
             })
             .collect::<Vec<_>>();
-        json!({"schemaVersion": 1, "clock": "CLOCK_MONOTONIC",
+        let clock = if cfg!(windows) {
+            "QPC"
+        } else {
+            "CLOCK_MONOTONIC"
+        };
+        json!({"schemaVersion": 1, "clock": clock,
             "scope": "miss-up", "observerJoined": observer_joined,
             "sendTimestampBasis": "before-successful-native-send",
             "ackTimestampBasis": "after-validation-of-first-origin-business-ack",
@@ -430,9 +439,10 @@ pub(crate) fn start_receiver(
     flows: Vec<Flow>,
     start: Instant,
     active_end: Instant,
-    drain_end: Instant,
+    mut drain_end: Instant,
     stop: CancellationToken,
     witness: Option<Arc<NativeHopWitness>>,
+    mut finite_deadline: Option<tokio::sync::oneshot::Receiver<Instant>>,
 ) -> JoinHandle<Value> {
     tokio::spawn(async move {
         let mut seen: Vec<_> = if wire.raw_measurement {
@@ -454,6 +464,14 @@ pub(crate) fn start_receiver(
             let packet = tokio::select! {
                 biased;
                 _ = stop.cancelled() => { interrupted=true; break; },
+                updated = async { finite_deadline.as_mut().unwrap().await }, if finite_deadline.is_some() => {
+                    finite_deadline = None;
+                    match updated {
+                        Ok(deadline) => drain_end = drain_end.min(deadline),
+                        Err(_) => { interrupted = true; break; }
+                    }
+                    continue;
+                },
                 _ = tokio::time::sleep_until(drain_end) => {
                     fixed_drain_observed = true;
                     break;
@@ -2196,6 +2214,7 @@ mod tests {
             branch: "hit".into(),
             direction: "up".into(),
             client_ipv4: Ipv4Addr::LOCALHOST,
+            source_base_port: LEGACY_SOURCE_BASE,
             origin: Ipv4Addr::new(10, 0, 0, 2),
             base_port: 24000,
             destinations: 64,
@@ -2211,6 +2230,7 @@ mod tests {
             branch: "hit".into(),
             direction: "up".into(),
             client_ipv4: Ipv4Addr::LOCALHOST,
+            source_base_port: LEGACY_SOURCE_BASE,
             origin: Ipv4Addr::new(10, 0, 0, 2),
             base_port: 24000,
             destinations: 64,

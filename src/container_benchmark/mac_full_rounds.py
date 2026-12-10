@@ -8,9 +8,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from .mac_full_acceptance import SUCCESS_STATUSES
+from .mac_full_acceptance import SUCCESS_STATUSES, automatic_relative_min_candidates
 from .mac_full_plan import (
+    ANDROID_PACKET_PATH,
+    MAX_PRODUCTION_CANDIDATES,
     PROCESSING_MODES,
+    WINDOWS_PACKET_PATH,
     WORKLOAD_VERSION,
     digest,
     is_sha256,
@@ -18,6 +21,7 @@ from .mac_full_plan import (
     validate_manifest,
     window_id,
 )
+from .memory_policy import memory_gate_allows
 
 RUN_KINDS = (
     "primary",
@@ -82,7 +86,14 @@ class CandidateLedger:
             },
         )
         attempts = entry["attempts"]
-        if entry["closure"] is not None or len(attempts) >= 20:
+        continued = (
+            manifest["packetPath"] in (WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH)
+            and candidate.get("targetWindowID") == manifest["windowID"]
+            and is_sha256(candidate.get("failedRelativeReportSHA256"))
+        )
+        if len(attempts) >= MAX_PRODUCTION_CANDIDATES or (
+            entry["closure"] is not None and not continued
+        ):
             raise ValueError("strict candidate stage is already closed or exhausted")
         for previous in attempts:
             if (
@@ -127,15 +138,17 @@ class CandidateLedger:
             )
         )
         count = len(entry["attempts"])
-        ended = count == 20 or (count >= 2 and entry["closure"] is not None)
+        ended = count >= automatic_relative_min_candidates(manifest) or (
+            count >= 2 and entry["closure"] is not None
+        )
         audit = {"schemaVersion": 1, "workloadVersion": WORKLOAD_VERSION, **entry}
         return {
             **audit,
             "optimizationCandidateCount": count,
-            "maximumCandidates": 20,
+            "maximumCandidates": MAX_PRODUCTION_CANDIDATES,
             "strictStageEnded": ended,
             "eligible": ended,
-            "limitReached": count == 20,
+            "limitReached": count >= MAX_PRODUCTION_CANDIDATES,
             "auditSHA256": digest(audit),
         }
 
@@ -282,8 +295,9 @@ class RoundLedger:
     def _round(self):
         return self.plan["rounds"][self.state["executionRound"] - 1]
 
-    def _accepted(self, assessment):
+    def _accepted(self, assessment, packet_path):
         gates = assessment.get("gates", {})
+        reference_memory = packet_path in (WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH)
         required = (
             "input",
             "tcpIntegrity",
@@ -307,8 +321,9 @@ class RoundLedger:
             and all(
                 gates.get(key, {}).get("status") == "PASS"
                 for key in required
-                if key != "udpIntegrity"
+                if key != "udpIntegrity" and (key != "memory" or not reference_memory)
             )
+            and (not reference_memory or memory_gate_allows(gates.get("memory")))
             and gates.get("udpIntegrity", {}).get("status")
             in ("PASS", "NOT_APPLICABLE")
         )
@@ -345,7 +360,7 @@ class RoundLedger:
                 raise ValueError("cannot measure a future round before current closure")
             if identifier in self.state["primaryMeasurements"]:
                 raise ValueError("primary measured already; use an additional retest")
-        passed = self._accepted(assessment)
+        passed = self._accepted(assessment, manifest["packetPath"])
         row = {
             "runID": run_id,
             "windowID": identifier,
@@ -397,10 +412,27 @@ class RoundLedger:
             }
         )
 
-    def checkpoint(self, *, reason="round-measured") -> dict:
+    def _applicable_round_windows(self, platform_unsupported):
+        current = self._round()
+        expected = current["windowIDs"]
+        if platform_unsupported and (
+            self.plan.get("scheduleVersion") != "windows-v3"
+            or current["name"] != "tcp-mptcp-brutal"
+            or tuple(platform_unsupported) != tuple(expected)
+            or any(
+                self.windows[key]["packetPath"] != WINDOWS_PACKET_PATH
+                for key in expected
+            )
+        ):
+            raise ValueError(
+                "platform dispositions must be exact current Windows windows"
+            )
+        return [] if platform_unsupported else expected
+
+    def checkpoint(self, *, reason="round-measured", platform_unsupported=()) -> dict:
         """Seal all statuses, including failures and exact unexecuted coordinates."""
         _identifier(reason, "checkpoint reason")
-        expected = self._round()["windowIDs"]
+        expected = self._applicable_round_windows(platform_unsupported)
         missing = [
             key for key in expected if key not in self.state["primaryMeasurements"]
         ]
@@ -440,12 +472,65 @@ class RoundLedger:
             )
             and not missing,
         }
+        if platform_unsupported:
+            result["platformUnsupported"] = list(platform_unsupported)
+            result["statuses"].update(
+                dict.fromkeys(platform_unsupported, "PLATFORM_UNSUPPORTED")
+            )
         self.state["checkpoints"].append(deepcopy(result))
         self.state["nextRoundAllowed"] = False
         self.state["status"] = (
             "OPTIMIZATION_REQUIRED" if failures or missing else "CHECKPOINTED"
         )
         return result
+
+    def _windows_affected_scope(self, identifiers) -> set[str]:
+        if isinstance(identifiers, (str, bytes, dict)):
+            raise ValueError("Windows affected scope requires exact window IDs")
+        try:
+            affected = tuple(identifiers)
+        except TypeError as error:
+            raise ValueError(
+                "Windows affected scope requires exact window IDs"
+            ) from error
+        if not affected or any(not isinstance(key, str) for key in affected):
+            raise ValueError("Windows affected scope requires exact window IDs")
+        selected = set(affected)
+        if not selected <= self.windows.keys():
+            raise ValueError("unknown window in targeted regression scope")
+        return selected
+
+    def retain_passed_windows(self):
+        """Keep the latest formal qualification with its actual build and report."""
+        if self.plan.get("scheduleVersion") != "windows-v3":
+            raise ValueError("carried formal passes require the Windows v3 schedule")
+        latest = {
+            row["windowID"]: row
+            for row in self.state["runs"]
+            if row.get("runKind")
+            in (
+                "primary",
+                "retest",
+                "shared-regression",
+                "final-qualification",
+                "preparation-error",
+            )
+        }
+        restored = {}
+        for key in self.state["pendingRegression"]:
+            row = latest.get(key, {})
+            if (
+                row.get("accepted")
+                and key not in self.state["optimizationTasks"]
+                and self._accepted(row["assessment"], self.windows[key]["packetPath"])
+            ):
+                self.state["currentPasses"][key] = deepcopy(row)
+                restored[key] = row["reportSHA256"]
+        self.state["pendingRegression"] = sorted(
+            set(self.state["pendingRegression"]) - restored.keys()
+        )
+        self.state["retainPassedWindows"] = True
+        return restored
 
     def begin_candidate(
         self,
@@ -456,6 +541,7 @@ class RoundLedger:
         shared=True,
         affected_window_ids=None,
         protected_regressions=None,
+        target_window_id=None,
     ) -> dict:
         """Snapshot historical passes before invalidating affected qualifications."""
         for value, label in (
@@ -481,22 +567,55 @@ class RoundLedger:
                 "measure all current-round primary windows before optimization"
             )
         passed = set(self.state["currentPasses"])
-        if shared is not False:
-            # A single passed mode pulls in both modes of its combination.
-            profiles = {self.windows[key]["profileID"] for key in passed}
-            required = {
-                window_id(profile, mode)
-                for profile in profiles
-                for mode in PROCESSING_MODES
-            } & set(self.windows)
+        windows_standard = self.plan.get("scheduleVersion") == "windows-v3"
+        if target_window_id is not None:
+            pending = set(self.state["pendingRegression"])
+            previous = self.state["candidates"][-1] if self.state["candidates"] else {}
+            repair = (
+                previous.get("targetWindowID") == target_window_id
+                and pending
+                and target_window_id in passed
+            )
+            if not windows_standard or (
+                target_window_id not in self.state["optimizationTasks"] and not repair
+            ):
+                raise ValueError(
+                    "focused candidates need an unresolved scheduled window"
+                )
+            if affected_window_ids is None and shared:
+                affected_window_ids = passed | {target_window_id}
+        windows_bounded = windows_standard and affected_window_ids is not None
+        if windows_bounded:
+            affected = self._windows_affected_scope(affected_window_ids)
+            if target_window_id is not None and (
+                target_window_id not in affected
+                or not affected
+                <= passed | set(self.state["pendingRegression"]) | {target_window_id}
+            ):
+                raise ValueError("declare only the target and affected passing windows")
+            required = affected & passed
+        elif shared is not False:
+            if windows_standard:
+                required = passed.copy()
+            else:
+                # A single passed mode pulls in both modes of its combination.
+                profiles = {self.windows[key]["profileID"] for key in passed}
+                required = {
+                    window_id(profile, mode)
+                    for profile in profiles
+                    for mode in PROCESSING_MODES
+                } & set(self.windows)
         else:
             if not affected_window_ids:
                 raise ValueError(
                     "protocol-only changes require an explicit affected scope"
                 )
-            required = set(affected_window_ids)
-            if not required <= set(self.windows):
+            affected = set(affected_window_ids)
+            if not affected <= set(self.windows):
                 raise ValueError("unknown window in targeted regression scope")
+            required = affected
+        if self.state.get("retainPassedWindows"):
+            required.clear()
         required |= set(self.state["pendingRegression"])
         declared = protected_regressions or []
         if not isinstance(declared, list):
@@ -520,6 +639,10 @@ class RoundLedger:
             "initiatingExecutionRound": self.state["executionRound"],
             "protectedRegressions": sorted(protected),
         }
+        if windows_bounded:
+            record["affectedWindowIDs"] = sorted(affected)
+        if target_window_id is not None:
+            record["targetWindowID"] = target_window_id
         for key in required:
             self.state["currentPasses"].pop(key, None)
         self.state["candidates"].append(record)
@@ -569,8 +692,8 @@ class RoundLedger:
             self.state["status"] = "REGRESSION_REQUIRED"
         return sorted(required)
 
-    def close_round(self) -> dict:
-        expected = self._round()["windowIDs"]
+    def close_round(self, *, platform_unsupported=()) -> dict:
+        expected = self._applicable_round_windows(platform_unsupported)
         missing_primary = [
             key for key in expected if key not in self.state["primaryMeasurements"]
         ]
@@ -580,6 +703,8 @@ class RoundLedger:
         checkpointed = bool(self.state["checkpoints"]) and (
             self.state["checkpoints"][-1]["executionRound"]
             == self.state["executionRound"]
+            and self.state["checkpoints"][-1].get("platformUnsupported", [])
+            == list(platform_unsupported)
         )
         if self.state["pendingRegression"] or self.state["protectedRegressions"]:
             status = "REGRESSION_REQUIRED"
@@ -590,11 +715,13 @@ class RoundLedger:
             or not checkpointed
         ):
             status = "OPTIMIZATION_REQUIRED"
+        elif platform_unsupported:
+            status = "ROUND_CLOSED_WITH_PLATFORM_UNSUPPORTED"
         else:
             status = "ROUND_PASSED"
-        allowed = status == "ROUND_PASSED"
+        allowed = status in ("ROUND_PASSED", "ROUND_CLOSED_WITH_PLATFORM_UNSUPPORTED")
         self.state.update(status=status, nextRoundAllowed=allowed)
-        return {
+        result = {
             "status": status,
             "executionRound": self.state["executionRound"],
             "nextRoundAllowed": allowed,
@@ -602,9 +729,14 @@ class RoundLedger:
             "unqualified": unqualified,
             "pendingRegression": deepcopy(self.state["pendingRegression"]),
         }
+        if platform_unsupported:
+            result["platformUnsupported"] = list(platform_unsupported)
+        return result
 
-    def start_next_round(self) -> int:
-        if self.close_round()["status"] != "ROUND_PASSED":
+    def start_next_round(self, *, platform_unsupported=()) -> int:
+        if not self.close_round(platform_unsupported=platform_unsupported)[
+            "nextRoundAllowed"
+        ]:
             raise ValueError(
                 "current optimization and regression queues must close first"
             )
@@ -616,12 +748,18 @@ class RoundLedger:
 
     def final_qualification(self) -> dict:
         build = self.state["currentBuildIdentity"]
-        missing = [
+        missing_on_build = [
             key
             for key in self.windows
             if key not in self.state["currentPasses"]
             or self.state["currentPasses"][key]["buildIdentity"] != build
         ]
+        retain = self.state.get("retainPassedWindows", False)
+        missing = (
+            [key for key in self.windows if key not in self.state["currentPasses"]]
+            if retain
+            else missing_on_build
+        )
         pending = self.state["pendingRegression"] or self.state["protectedRegressions"]
         identities = {
             tuple(
@@ -637,26 +775,64 @@ class RoundLedger:
         final_identity_met = len(identities) == 1 and all(
             is_sha256(value) for identity in identities for value in identity
         )
+        artifact_evidence = (
+            (
+                bool(identities)
+                and len({identity[2] for identity in identities}) == 1
+                and all(
+                    is_sha256(value) for identity in identities for value in identity
+                )
+            )
+            if retain
+            else final_identity_met
+        )
         complete = (
             not missing
             and not pending
-            and final_identity_met
+            and artifact_evidence
             and self.state["executionRound"] == len(self.plan["rounds"])
             and len(self.state["primaryMeasurements"]) == len(self.windows)
             and self.close_round()["status"] == "ROUND_PASSED"
         )
         return {
-            "status": "FINAL_QUALIFIED" if complete else "FINAL_QUALIFICATION_REQUIRED",
+            "status": (
+                "WINDOWS_CAMPAIGN_PASSED_WITH_RETAINED_RECEIPTS"
+                if complete and retain and missing_on_build
+                else "FINAL_QUALIFIED"
+                if complete
+                else "FINAL_QUALIFICATION_REQUIRED"
+            ),
             "buildIdentity": build,
             "qualified": complete,
             "requiredWindowCount": len(self.windows),
-            "sameFinalBuildWindowCount": len(self.windows) - len(missing),
+            "sameFinalBuildWindowCount": len(self.windows) - len(missing_on_build),
             "sameFinalArtifactIdentity": final_identity_met,
             "benchmarkOwnerSHA256s": sorted(
                 {identity[2] for identity in identities if is_sha256(identity[2])}
             ),
             "remainingWindowIDs": missing,
-            "scope": "same final Core source, binary and benchmark for both modes",
+            "scope": (
+                "per-window measured passes on their recorded Core builds"
+                if retain
+                else "same final Core source, binary and benchmark for both modes"
+            ),
+            **(
+                {
+                    "qualificationPolicy": "retain-passed-windows",
+                    "receiptsHaveFrozenArtifactIdentities": artifact_evidence,
+                    "carriedWindowReports": {
+                        key: {
+                            "buildIdentity": row["buildIdentity"],
+                            "runID": row["runID"],
+                            "reportSHA256": row["reportSHA256"],
+                        }
+                        for key, row in self.state["currentPasses"].items()
+                        if row["buildIdentity"] != build
+                    },
+                }
+                if retain
+                else {}
+            ),
         }
 
     def snapshot(self) -> dict:
@@ -675,6 +851,11 @@ class RoundLedger:
         # never fabricate closure evidence for that historical omission.
         snapshot.setdefault("protectedClosures", [])
         instance = cls(plan, build_identity=snapshot.get("currentBuildIdentity"))
+        if (
+            snapshot.get("retainPassedWindows") is True
+            and plan.get("scheduleVersion") == "windows-v3"
+        ):
+            instance.state["retainPassedWindows"] = True
         if set(snapshot) != set(instance.state):
             raise ValueError("saved ledger fields differ from the explicit schema")
         if not 1 <= snapshot.get("executionRound", 0) <= len(plan["rounds"]):
@@ -692,7 +873,7 @@ class RoundLedger:
                 ):
                     raise ValueError("saved proof scope differs")
                 if field == "currentPasses" and not instance._accepted(
-                    row["assessment"]
+                    row["assessment"], manifest["packetPath"]
                 ):
                     raise ValueError("saved current qualification is not a full pass")
         for key, binding in snapshot["windowBindings"].items():

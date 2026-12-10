@@ -22,7 +22,8 @@ const udpRecoveryLimit = 16 * udpPacerBatch
 const udpSequencePeriod = 614400 * time.Nanosecond
 
 var udpMagic = [8]byte{'V', 'M', 'F', 'U', 'D', 'P', '0', '1'}
-var udpPayloadHash = sha256.Sum256(bytes.Repeat([]byte{'a'}, udpPayloadBytes))
+var udpExpectedPayload = bytes.Repeat([]byte{'a'}, udpPayloadBytes)
+var udpPayloadHash = sha256.Sum256(udpExpectedPayload)
 
 type udpPacket struct {
 	kind     byte
@@ -40,10 +41,8 @@ func parseUDPPacket(data []byte) (udpPacket, bool) {
 	if subtle.ConstantTimeCompare(data[64:96], udpPayloadHash[:]) != 1 {
 		return packet, false
 	}
-	for _, value := range data[96:] {
-		if value != 'a' {
-			return packet, false
-		}
+	if !bytes.Equal(data[udpHeaderBytes:], udpExpectedPayload) {
+		return packet, false
 	}
 	packet.kind = data[8]
 	packet.flow = int(binary.BigEndian.Uint16(data[10:12]))

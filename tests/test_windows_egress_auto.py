@@ -122,6 +122,7 @@ class AutomationTests(unittest.TestCase):
                 ["--backend", "wintun", "--via", "fd00::1"],
                 ["--backend", "wintun", "--via", VIA, "--anchor", "a"],
                 ["--backend", "uwp", "--default-gateway"],
+                ["--backend", "uwp", "--via", VIA, "--anchor", "a", "--manual-cable"],
             ):
                 with self.assertRaises(SystemExit):
                     auto.main(args + invalid)
@@ -333,27 +334,36 @@ class AutomationTests(unittest.TestCase):
         for case in auto.plan():
             with self.subTest(case=case):
                 self.exercise(case)
+            if case["anchor"] == "b":
+                with self.subTest(manual=case):
+                    self.exercise(case, manual=True)
 
-    def exercise(self, case):
+    def exercise(self, case, manual=False):
         args = managed(
-            backend=case["backend"], anchor=case["anchor"], scenario="single"
+            backend=case["backend"],
+            anchor=case["anchor"],
+            scenario="single",
+            manual_cable=manual,
         )
         lab = Lab(args)
         args.scenario = case["scenario"]
         lab.sequence = iter(
             (
-                "a-only"
+                "b-only"
+                if step == "cable-out"
+                else "a-only"
                 if step in ("disconnect", "disable")
                 else "prefer-a"
                 if step == "prefer-a"
                 else "prefer-b"
             )
-            for step in case["actions"]
+            for step in (["cable-out"] if manual else []) + case["actions"]
             for _ in range(2)
         )
         report = {"phases": []}
         proc = helper(
             receipt(),
+            *([receipt(), receipt()] if manual else []),
             *(
                 rapid(int(s[-1])) if s.startswith("rapid-") else receipt()
                 for s in case["actions"]
@@ -390,6 +400,17 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(report["status"], "PASS")
         self.assertTrue(report["networkRestored"])
         self.assertEqual([p["action"] for p in report["phases"]], case["actions"])
+        if manual:
+            self.assertEqual(report["wifiStartup"]["selected"], 13)
+            self.assertEqual(report["wifiStartup"]["status"], "PASS")
+            self.assertEqual(
+                [r["action"] for r in report["actions"][:4]],
+                ["init", "prefer-b", "cable-out", "cable-in"],
+            )
+            self.assertEqual(
+                vpn.return_value.__enter__.return_value.verify.call_count,
+                len(case["actions"]) + 1,
+            )
         self.assertFalse(lab.active)
         vpn.assert_called_once()
         self.assertEqual(

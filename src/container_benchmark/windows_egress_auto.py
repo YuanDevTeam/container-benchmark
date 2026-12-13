@@ -93,12 +93,29 @@ def measure(args, report):
         report["pending"] = "pre-VPN connectivity"
         direct_checks(args, report)
         report["pending"] = sequence[0]
-        first = _switch(control, sequence[0], await_wifi=args.anchor == "b")
+        manual = getattr(args, "manual_cable", False)
+        first = _switch(
+            control, sequence[0], await_wifi=args.anchor == "b" and not manual
+        )
+        if manual:
+            report["pending"] = "cable-out"
+            control("cable-out")
+            report["pending"] = "b-only"
         with (
             backend(args, report) as vpn,
             ExitStack() as streams,
             monitor(args, report) as timing,
         ):
+            if manual:
+                # Establish the actual wake transport before requesting Ethernet.
+                # Keep these startup probes separate from outage acceptance.
+                startup, _ = e._phase(args, "b-only", {}, streams, None, e._observe)
+                report["wifiStartup"] = startup
+                startup["status"] = "FAIL"
+                vpn.verify(startup)
+                startup["status"] = "PASS"
+                report["pending"] = "cable-in"
+                control("cable-in")
             held = None
             for pos, action in enumerate(sequence):
                 report["pending"] = action
@@ -145,6 +162,11 @@ def _parse(argv):
     parser.add_argument("--ethernet", dest="uplink_a", type=int)
     parser.add_argument("--wifi", dest="uplink_b", type=int)
     parser.add_argument("--wifi-profile", help="currently connected saved WLAN profile")
+    parser.add_argument(
+        "--manual-cable",
+        action="store_true",
+        help="prompt for unplug and replug to start UWP on Wi-Fi only (--anchor b)",
+    )
     parser.add_argument("--scenario", choices=SCENARIOS)
     parser.add_argument(
         "--anchor", choices=("a", "b"), help="expected UWP wake transport"
@@ -180,6 +202,8 @@ def _parse(argv):
     uwp = args.backend == "uwp"
     if bool(args.anchor) != (uwp and args.scenario in OUTAGES):
         parser.error("use --anchor a|b only and always for UWP Wi-Fi outages")
+    if args.manual_cable and args.anchor != "b":
+        parser.error("--manual-cable requires a UWP outage with --anchor b")
     if not args.core_exe.is_file():
         parser.error("supply an existing Core executable")
     args.core_exe = args.core_exe.resolve(strict=True)
@@ -205,6 +229,7 @@ def main(argv=None):
         "backend": args.backend,
         "scenario": args.scenario,
         "expectedAnchor": args.anchor,
+        "manualCable": args.manual_cable,
         "target": args.target,
         "tunAddress": args.tun_ip,
         "path": "dedicated prefix" if args.via else "default gateway",

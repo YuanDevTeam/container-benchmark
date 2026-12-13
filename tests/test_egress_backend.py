@@ -128,6 +128,31 @@ class BackendTest(unittest.TestCase):
         self.append(self.provider, [*QUEUE, approval(anchor)])
         vpn.verify(sample(anchor))
 
+    def test_wifi_start_requires_solo_approval_then_verified_dual_approval(self):
+        with b.backend(self.args, self.report) as vpn:
+            self.append(self.session, [*START, binding(B)])
+            self.append(self.provider, [*QUEUE, approval(B)])
+            with self.assertRaisesRegex(ValueError, "live physical"):
+                vpn.verify(sample(B, phase="b-only"))
+            solo = (
+                f"binding approval anchor={B} verified=false revision=5 "
+                f"interfaces=[{B}]"
+            )
+            virtual = (
+                f"binding approval anchor={B} verified=true revision=6 "
+                f"interfaces=[10, {B}]"
+            )
+            self.append(self.provider, [solo, virtual])
+            startup = sample(B, phase="b-only")
+            vpn.verify(startup)
+            self.assertEqual(startup["lifecycle"]["approvedInterfaces"], [10, B])
+            with self.assertRaisesRegex(ValueError, "live physical"):
+                vpn.verify(sample(B))
+            self.append(self.provider, [approval(B, revision=7)])
+            vpn.verify(sample(B))
+        self.assertEqual(self.report["backendEvidence"]["initialAnchor"], B)
+        self.assertEqual(self.report["backendEvidence"]["activations"], 0)
+
     def test_recovery_requires_fresh_queue_and_one_confirmed_activation(self):
         with b.backend(self.args, self.report) as vpn:
             self.begin(vpn)

@@ -296,11 +296,19 @@ class _Uwp:
         wanted = {"a": a, "b": b, None: None}[self.args.anchor]
         approved = {int(i) for i in approval[4].split(",")}
         only_a = result["phase"] == "a-only"
+        only_b = result["phase"] == "b-only"
         if (
-            anchor not in ({a} if only_a else {a, b})
+            anchor not in {a, b}
             or anchor not in approved
-            or (only_a and b in approved)
-            or (not only_a and (approval[2] != "true" or not {a, b} <= approved))
+            or (only_a and (anchor != a or b in approved))
+            # Provider approvals may include virtual LAN adapters without a
+            # default route. The observer independently checks all live uplinks.
+            or (only_b and (self.owner or wanted != b or anchor != b or a in approved))
+            or (
+                not only_a
+                and not only_b
+                and (approval[2] != "true" or not {a, b} <= approved)
+            )
         ):
             raise ValueError("Provider approval does not match live physical links")
         rebuilt = self.owner is not None and self.owner != owner
@@ -347,6 +355,8 @@ class _Uwp:
             "anchor": anchor,
             "rebuilt": rebuilt,
             "approvalRevision": int(approval[3]),
+            "approvedInterfaces": sorted(approved),
+            "crossInterfaceVerified": approval[2] == "true",
             "bindingRevision": int(revision),
             "old": old,
         }

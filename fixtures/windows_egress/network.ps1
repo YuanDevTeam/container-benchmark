@@ -2,6 +2,8 @@
 # receipt per command on stdout. Never run the controller when dot sourced.
 $ErrorActionPreference = 'Stop'
 
+. "$PSScriptRoot\cable-prompt.ps1"
+
 function Initialize-EgressWlan {
     # Query the actual saved profile by interface GUID. An SSID, a connection
     # profile name, and the name of a WLAN profile need not be the same.
@@ -61,7 +63,7 @@ function Add-EgressEvent($State, $Name) {
     $State.events += $row
 }
 
-function Get-EgressAdapter($Card, [switch]$Reenumerating) {
+function Get-EgressAdapter($Card, [switch]$Reenumerating, [switch]$AllowMissing) {
     # A newly enumerated adapter can have a different index. Resolve the
     # original physical device again before every mutating operation.
     $wait = [Diagnostics.Stopwatch]::StartNew()
@@ -69,6 +71,7 @@ function Get-EgressAdapter($Card, [switch]$Reenumerating) {
         $matches = @(Get-NetAdapter -Physical -IncludeHidden | Where-Object {
             [guid]$_.InterfaceGuid -eq $Card.guid -and [int]$_.InterfaceType -eq $Card.kind
         })
+        if (!$matches.Count -and $AllowMissing) { return $null }
         if ($matches.Count -eq 1) {
             # A disabled adapter may not have an active IP interface. Preserve
             # the last known index in its offline receipt, never use a recycled
@@ -145,7 +148,8 @@ function Test-EgressOwned($State, $Card, $Route) {
 }
 
 function Confirm-EgressRoutes($State, [switch]$Baseline, [switch]$Restoring) {
-    $expected = @($State.a)
+    $expected = @()
+    if (!$State.cableOut) { $expected += $State.a }
     if (!$State.offline) { $expected += $State.b }
     $seen = @{}
     $capture = $false
@@ -231,6 +235,14 @@ function Set-EgressPriority($State, [bool]$WifiFirst) {
 }
 
 function Confirm-EgressLinks($State, [switch]$Initial) {
+    if ($State.cableOut) {
+        if ($State.offline -or !(Test-EgressCableOut $State)) {
+            throw 'Expected only Wi-Fi during manual startup'
+        }
+        Invoke-EgressWlan $State 'check'
+        $null = Get-EgressCost $State $State.b
+        return
+    }
     $a = Get-EgressCost $State $State.a -Initial:$Initial
     if ($State.offline) {
         if ((Get-EgressAdapter $State.b).Status -eq 'Up') { throw 'Wi-Fi returned unexpectedly' }
@@ -252,6 +264,7 @@ function Start-EgressNetwork($State, $Request) {
         $Request.profile.Contains([char]0)) { throw 'Invalid init request' }
     $State.profile = $Request.profile
     $State.tunIP = $Request.tunIP
+    $State.manualCable = $Request.manualCable -eq $true -and $Request.tunIP -eq '198.18.0.2'
     $State.via = $Request.via
     if ($null -ne $State.via -and ($State.via -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)' -or
         [ipaddress]::Parse($State.via).ToString() -ne $State.via)) { throw 'Expected a private IPv4 next hop' }
@@ -358,9 +371,68 @@ function Connect-EgressWifi($State, [switch]$Restoring) {
     throw 'Wi-Fi reconnection timed out'
 }
 
+function Test-EgressCableOut($State) {
+    # Unplugging a USB Ethernet adapter removes the entire device. Only allow
+    # absence here. Reconnection and route writes still require the same GUID.
+    $adapter = Get-EgressAdapter $State.a -AllowMissing
+    return !$adapter -or $adapter.Status -in 'Disconnected','Not Present'
+}
+
+function Wait-EgressCableOut($State) {
+    if (!$State.manualCable -or !$State.preferB -or $State.cableUsed -or $State.offline) {
+        throw 'Unexpected manual cable request'
+    }
+    Confirm-EgressLinks $State
+    # Remove the owned lab route while the Ethernet adapter is still reachable.
+    Remove-EgressRoute $State $State.a
+    $State.cableUsed = $true
+    Add-EgressEvent $State 'unplug-prompt'
+    try {
+        Show-EgressCablePrompt $false 75 {
+            if ((Get-EgressAdapter $State.b).Status -ne 'Up') { throw 'Lost Wi-Fi' }
+            return Test-EgressCableOut $State
+        }
+    } finally {
+        $State.cableOut = Test-EgressCableOut $State
+    }
+    if (!$State.cableOut) { throw 'Cable remained connected' }
+    Add-EgressEvent $State 'ethernet-disconnected'
+    Wait-EgressWifiTransport $State
+}
+
+function Wait-EgressCableIn($State, [switch]$Restoring) {
+    if (!$State.manualCable -or !$State.cableOut -or $State.offline) { throw 'Unexpected cable return' }
+    $State.returnRequested = $true
+    if ((Get-EgressAdapter $State.a -AllowMissing).Status -ne 'Up') {
+        Add-EgressEvent $State 'plug-prompt'
+        Show-EgressCablePrompt $true 75 { return (Get-EgressAdapter $State.a -AllowMissing).Status -eq 'Up' }
+    }
+    Add-EgressEvent $State 'ethernet-connected'
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            # DHCP, route, DNS and automatic metric can settle after link up.
+            $null = Get-EgressCost $State $State.a
+            break
+        } catch {
+            if ($timer.Elapsed.TotalSeconds -ge 30) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    } while ($true)
+    $State.cableOut = $false
+    if (!$Restoring) { Add-EgressRoute $State $State.a }
+    Add-EgressEvent $State 'ethernet-ready'
+}
+
 function Restore-EgressNetwork($State) {
     if (!$State.started) { return }
     $failed = @()
+    if ($State.cableOut) {
+        try {
+            if ($State.returnRequested) { throw 'Ethernet was not restored' }
+            Wait-EgressCableIn $State -Restoring
+        } catch { $failed += 'Ethernet' }
+    }
     try { if ($State.offline) { Connect-EgressWifi $State -Restoring } } catch { $failed += 'Wi-Fi' }
     try { Set-EgressPriority $State $false } catch { $failed += 'metric' }
     foreach ($role in 'b','a') {
@@ -398,8 +470,13 @@ function Invoke-EgressRequest($State, $Request) {
         throw 'Unexpected network command'
     }
     if (!$State.started -and $Request.action -ne 'init') { throw 'Expected init' }
+    if ($State.cableOut -and $Request.action -notin 'cable-in','restore') {
+        throw 'Reconnect Ethernet before any other action'
+    }
     switch ($Request.action) {
         'init' { Start-EgressNetwork $State $Request }
+        'cable-out' { Wait-EgressCableOut $State }
+        'cable-in' { Wait-EgressCableIn $State }
         'prefer-a' { Set-EgressPriority $State $false }
         'prefer-b' {
             Set-EgressPriority $State $true

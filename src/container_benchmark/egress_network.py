@@ -164,7 +164,8 @@ def network(args, report):
         proc.stdin.write(json.dumps({"action": action, **fields}) + "\n")
         proc.stdin.flush()
         try:
-            line = responses.get(timeout=150)
+            # A failed unplug step can include a second prompt during rollback.
+            line = responses.get(timeout=220 if action == "cable-out" else 150)
         except queue.Empty as error:
             raise TimeoutError("network helper did not respond") from error
         if not line:
@@ -191,6 +192,7 @@ def network(args, report):
             via=args.via,
             profile=args.wifi_profile,
             tunIP=args.tun_ip,
+            manualCable=getattr(args, "manual_cable", False),
         )
         yield control
     finally:

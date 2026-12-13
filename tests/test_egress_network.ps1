@@ -16,6 +16,7 @@ function New-Fixture {
 function Get-NetAdapter([switch]$Physical, [switch]$IncludeHidden, $InterfaceIndex) {
     Assert-Condition $Physical 'Expected a physical adapter'
     foreach ($nic in $lab.a,$lab.b) {
+        if ($lab.removed -and $nic.InterfaceType -eq 6) { continue }
         if (!$InterfaceIndex -or $nic.ifIndex -eq $InterfaceIndex) { $nic }
     }
 }
@@ -83,6 +84,13 @@ function Get-EgressInternetAdapter {
     if (!$lab.transports -or !$lab.transports.Count) { throw 'Unexpected WinRT query' }
     $lab.transports.Dequeue()
 }
+function Show-EgressCablePrompt([bool]$Connect, [int]$Seconds, [scriptblock]$Ready) {
+    Assert-Condition ($lab.b.Status -eq 'Up' -and $lab.b.InterfaceMetric -eq 5) 'Wi-Fi must stay preferred'
+    Assert-Condition ($lab.routes.Count -eq 1 -and $lab.routes[0].InterfaceIndex -eq 13) 'Expected only Wi-Fi lab route'
+    $lab.a.Status = if ($Connect) { 'Up' } else { 'Disconnected' }
+    $lab.removed = $lab.usb -and !$Connect
+    Assert-Condition (& $Ready) 'Cable event was not detected'
+}
 function Send-MockRequest($Action, $Seconds) {
     $req = if ($Action -eq 'init') { $lab.req } else { @{ action=$Action; seconds=$Seconds } }
     Invoke-EgressRequest $lab.state $req
@@ -136,6 +144,34 @@ $lab.transports = [Collections.Queue]::new()
 foreach ($id in $lab.a.InterfaceGuid, $lab.b.InterfaceGuid, $lab.b.InterfaceGuid) { $lab.transports.Enqueue($id) }
 $waited = Invoke-EgressRequest $lab.state @{ action='prefer-b'; awaitWifiTransport=$true }
 Assert-Condition (!$lab.transports.Count -and ($waited.events.event -join ',') -eq 'winrt-ethernet,winrt-wifi') 'No stable Wi-Fi observation'
+$null = Send-MockRequest restore
+Assert-Restored
+
+foreach ($case in 'cable','usb','rollback') {
+    New-Fixture
+    $lab.usb = $case -ne 'cable'
+    $lab.req.manualCable = $true
+    $lab.transports = [Collections.Queue]::new()
+    1..2 | ForEach-Object { $lab.transports.Enqueue($lab.b.InterfaceGuid) }
+    $null = Send-MockRequest init
+    $null = Send-MockRequest prefer-b
+    $out = Send-MockRequest cable-out
+    Assert-Condition (($out.events.event -join ',') -eq 'unplug-prompt,ethernet-disconnected,winrt-wifi') 'No Wi-Fi-only observation'
+    Assert-Rejected { Send-MockRequest disconnect }
+    Assert-Rejected { Send-MockRequest disable }
+    if ($case -ne 'rollback') {
+        $up = Send-MockRequest cable-in
+        Assert-Condition ($lab.routes.Count -eq 2 -and $up.events[-1].event -eq 'ethernet-ready') 'Ethernet not ready'
+        Assert-Rejected { Send-MockRequest cable-out }
+    }
+    $null = Send-MockRequest restore
+    Assert-Condition ($lab.a.Status -eq 'Up') 'Cable not restored'
+    Assert-Restored
+}
+New-Fixture
+$null = Send-MockRequest init
+$null = Send-MockRequest prefer-b
+Assert-Rejected { Send-MockRequest cable-out }
 $null = Send-MockRequest restore
 Assert-Restored
 

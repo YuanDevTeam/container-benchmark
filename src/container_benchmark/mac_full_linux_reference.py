@@ -1093,6 +1093,45 @@ def _routing_connection(manifest, connection):
     }
 
 
+def _unmatched_udp_sample(manifest, connection, samples):
+    """Keep one diagnostic per owned origin without retaining any unknown host."""
+    metadata = _mapping(connection.get("metadata"))
+    try:
+        source = int(metadata["sourcePort"])
+        destination = int(metadata["destinationPort"])
+    except (KeyError, TypeError, ValueError):
+        return
+    for flow in _rows(manifest.get("fullFlows")):
+        branch = flow.get("cnBranch")
+        if branch not in ("hit", "miss") or branch in samples:
+            continue
+        if flow.get("family") != "udp" or source != 54000 + flow["flow"]:
+            continue
+        chains = connection.get("chains")
+        host = metadata.get("host")
+        samples[branch] = {
+            "sourcePort": source,
+            "destinationPort": destination,
+            "ipMatchesOrigin": any(
+                t.get("cnBranch") == branch
+                and t.get("ipv4") == metadata.get("destinationIP")
+                for t in _rows(manifest.get("targets"))
+            ),
+            "hostPresent": bool(host),
+            "hostMatchesOrigin": bool(host)
+            and any(
+                t.get("cnBranch") == branch and t.get("host") == host
+                for t in _rows(manifest.get("targets"))
+            ),
+            "matchedGeoSiteCN": str(connection.get("rule")).lower() == "geosite"
+            and str(connection.get("rulePayload")).lower() == "cn",
+            "groups": [
+                g for g in ("CN", "OTHER") if isinstance(chains, list) and g in chains
+            ],
+        }
+        return
+
+
 def _required_routes(manifest):
     return {row["family"] + "-" + row["cnBranch"] for row in manifest["targets"]} | {
         "udp-" + str(row["flow"])
@@ -1199,6 +1238,10 @@ def _observe_routes(manifest, process, launch_monotonic_ns, *, fetch_connections
                         else "unmatchedUDPTupleOrShape"
                     )
                     counts[key] += 1
+                    if key == "unmatchedUDPTupleOrShape":
+                        samples = result.setdefault("firstUnmatchedUDP", {})
+                        if len(samples) < 2:
+                            _unmatched_udp_sample(manifest, connection, samples)
                 continue
             counts["matchedUDPTuples" if network == "udp" else "matchedHTTPTuples"] += 1
             if network == "udp" and not row["valid"]:

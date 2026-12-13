@@ -49,6 +49,13 @@ class LinuxReferenceTests(unittest.TestCase):
         self.assertFalse(subject._routing_connection(manifest, connection)["valid"])
         connection["metadata"]["destinationPort"] = 28300
         self.assertIsNone(subject._routing_connection(manifest, connection))
+        samples = {}
+        subject._unmatched_udp_sample(manifest, connection, samples)
+        self.assertFalse(samples["miss"]["hostPresent"])
+        self.assertEqual(samples["miss"]["groups"], ["OTHER"])
+        connection["metadata"]["host"] = "unrecognized.example"
+        subject._unmatched_udp_sample(manifest, connection, samples)
+        self.assertFalse(samples["miss"]["hostPresent"])
 
     def test_reference_manifest_stages_guest_paths_on_a_windows_host(self):
         original = {"runID": "test-run", "windowID": "direct::mixed"}

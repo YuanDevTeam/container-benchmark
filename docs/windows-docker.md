@@ -27,17 +27,27 @@ Windows UWP、Linux、macOS、Android 与 OpenWrt 使用相同的目录、验收
 
 各阶段的默认门槛、优化候选与对照规则见[测量与验收](validation-strategy.md)，对端规则见[服务端选择](server-selection.md)。
 
-**恢复正式优化前的待办。** 当前 `matrix --platform windows-uwp` 解析了 `--stage`，但设备调度没有把该参数传到 [Windows 执行器](../src/container_benchmark/windows_uwp_compound.py)，[结算](../src/container_benchmark/mac_full_runtime.py)也没有向 `assess_window` 提交候选阶段。需补齐精确窗口、环境及候选收据校验，验证第 2–9 个候选提前结束严格阶段和满 10 个候选的分段标准均能生效。验收前以实际报告里的阶段证据为准。预检、切网注入和同包复测均不增加候选数。
+### 候选阶段与断点
+
+`matrix --platform windows-uwp` 已将 `--stage` 传到 [Windows 执行器](../src/container_benchmark/windows_uwp_compound.py)和[最终结算](../src/container_benchmark/mac_full_runtime.py)。恢复普通矩阵后，可在原有完整执行参数上追加 `--profile direct --mode js --stage <stage.json>`，换成需要评估的精确窗口。文件为 [CandidateLedger.policy](../src/container_benchmark/mac_full_rounds.py) 从同窗已绑定的清单生成的公开 JSON。未传时沿用默认及严格对照门槛。
+
+- 仅接受单个受支持的正式窗。列表、构建、前检专用及断点管理操作不能附带阶段。调度产生的组前检不带阶段，正式窗和同次断流复测使用同一份候选证据。
+- 启动前核对窗口、负载版本、独立生产改动、构建、已关闭的完整测量收据和审计摘要。2–9 个候选须显式记录提前结束严格阶段的理由，满 10 个候选自动放宽。每窗上限仍为 20 个。详见[验收口径](validation-strategy.md#普通矩阵)。
+- 结算时用实际输入和对照环境重算 `scopeSHA256`，并核对 Windows 实测的 `environmentIdentity`。阶段与实测范围不符时按正常流程保存报告、检查清理，记录 `INVALID_STAGE` 并拒绝入账。查看 `public-report.json` 中的 `acceptance.stage`、`acceptance.performance` 和 `acceptanceManifest.comparisonContext`。断点用 `stageSHA256` 绑定正式窗的阶段内容，更换同路径文件也会重新判定，已有合格前检可复用。
+
+[离线回归](../tests/test_windows_stage.py)覆盖分段结算和恢复。历史报告保留当时的判定，未重算 195 账本。
 
 ## 自动路由与动态选卡专项
 
-计划和预期结果见 [Windows 验证交接](2026-12-13-vole-egress-and-reuse.md#windows-自动路由验收目标)。**当前尚无 Windows 双网卡专项命令。** `matrix` 没有 Wintun 平台，`--check-egress` 仅供 OpenWrt 25 使用。下表区分现有固定路径和待开发的专项。
+入口见 [Windows 双出口功能验证](../fixtures/windows_egress/README.md)，顺序见[切网专项验收](2026-12-13-vole-egress-and-reuse.md#切网专项验收)。`uv run --locked python -m container_benchmark.windows_egress --list` 只列场景，输出 `NOT RUN`。Wintun 和签名 UWP 分别实测。`matrix` 没有 Wintun 平台，`--check-egress` 仍仅供 OpenWrt 25 使用。
 
-| 环节 | 固定出口 UWP 矩阵 | 新专项需要补齐 |
+| 环节 | 固定出口 UWP 矩阵 | 双出口专项 |
 | --- | --- | --- |
-| 构建与配置 | [x64 测试包](../fixtures/windows_uwp/build.ps1)带互通特性。[输入](../src/container_benchmark/mac_full_inputs.py)使用 MTU 1400，两个网络开关均关闭 | Wintun 原生宿主与签名 UWP 发布功能集独立验收。以两个开关都开启为主场景，覆盖省略和单独开关。测试探针的证据单列 |
-| 流量入口 | [Python](../src/container_benchmark/windows_uwp_host.py) 与 [C++](../fixtures/windows_uwp/Matrix.cpp) 固定 `testIpv4Egress`、`captureOnlyDestinations`，关闭 LAN 直出，限定 VPN `/32` 并拒绝分拆默认路由 | 单独的动态宿主省略固定测试字段。用未绑接口的合成流验证系统捕获、范围外旁路和 DNS。排除样本要有成功旁路的证据 |
-| 拓扑 | [当前前检](../src/container_benchmark/windows_uwp_lab.py)要求同一 WSL 直连接口，测量期间接口须保持不变 | 两张卡都能经网关到达同一受控容器目标。另用本地目标验证直连。记录每次变化前后的接口、路由、DNS、Profile、会话和旧资源回收 |
-| 证据 | [发生器](../fixtures/native_load_generator/src/scoped.rs)的业务绑定 TUN，`physicalInterfaceIndex` 对应控制连接 | 关联请求、TUN 收发、Core 实际出站 socket 的 GUID、索引、源地址、NAT 前首跳和有效响应。代理看客户端到协议对端，UWP 主传输单独记录 |
+| 构建与配置 | [x64 测试包](../fixtures/windows_uwp/build.ps1)带互通特性。[输入](../src/container_benchmark/mac_full_inputs.py)使用 MTU 1400，两个网络开关均关闭 | 使用 Wintun 原生宿主或 `build.ps1 -Egress` 构建的独立签名 x64 包 `Vole.Egress.Dev`，后者使用 `ffi,windows-uwp`。主场景两个开关均开启 |
+| 流量入口 | [Python](../src/container_benchmark/windows_uwp_host.py) 与 [C++](../fixtures/windows_uwp/Matrix.cpp) 固定 `testIpv4Egress`、`captureOnlyDestinations`，关闭 LAN 直出，限定 VPN `/32` 并拒绝分拆默认路由 | [独立宿主](../fixtures/windows_egress/Egress.cpp)用 `vole-egress.exe start <privateIPv4>` 捕获指定私网目标，保留 VPN DNS，允许 LAN，省略互通测试字段。用 `status` 查询，结束用 `stop`。仅覆盖 IPv4 DIRECT |
+| 拓扑 | [当前前检](../src/container_benchmark/windows_uwp_lab.py)要求同一 WSL 直连接口，测量期间接口须保持不变 | 两张卡均须能经默认网关访问同一个非直连的自有容器目标。管理通道独立。VMware 双以太网与实机有线加 Wi-Fi 分开记录 |
+| 证据 | [发生器](../fixtures/native_load_generator/src/scoped.rs)的业务绑定 TUN，`physicalInterfaceIndex` 对应控制连接 | [观察器](../src/container_benchmark/windows_egress.py)关联未绑接口的探测连接、TUN 选路、Core 新 socket 的源地址和端口、接口身份及对端回包。系统 DNS 劫持和自动恢复另取证 |
 
-保留现有固定路径的校验和隔离。动态专项在隔离网络中执行，另留独立管理链路。先记录基线，完成后核对恢复。按场景、后端、架构、构建、有效策略及拓扑分别保存证据。无真实切网记录时标为 `NOT RUN`。故障注入不写普通矩阵断点，也不触发 Mihomo 容量对照。
+**先做双卡始终在线的优先级切换。** 有线为 A，Wi-Fi 为 B。每个后端在同次启动下循环三轮 A→B→A，按系统默认路由和接口的合计 metric 核对每一段。观察器不改网络设置。下一阶段仅在明确提示时手动拔线或插回，Wi-Fi 保持在线。快速切换和单卡启动排在后面。双断、195 账本和全量压测继续暂停。
+
+**普通 `-Egress` 包会向 Windows 分配系统 DNS。** 仅在专用隔离主机执行，开始前记录基线，结束后恢复原优先级并核对路由、DNS、Profile 和旧资源。真实 IP Helper 枚举及无发包 Winsock 绑定、真实 TUN 启动、远端端到端切换、自动恢复分别出结论。缺少实测时记 `NOT RUN`。专项不写普通矩阵断点，也不触发 Mihomo 容量对照。

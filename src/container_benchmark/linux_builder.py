@@ -5,10 +5,8 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
-import os
 import platform
 import re
-import subprocess
 import tarfile
 import time
 import tomllib
@@ -31,7 +29,7 @@ from .containers import (
 from .download_cache import daily
 from .guest_architecture import architecture, machine_name, rust_target
 from .inputs import save, sha256
-from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
+from .paths import BENCHMARK_ROOT
 from .prepared_image import DEPENDENCY_PACKAGES
 
 PACKAGES = DEPENDENCY_PACKAGES
@@ -276,6 +274,7 @@ class LinuxGuest:
         if self.kernel is not None:
             verify_kernel_override(self.kernel_environment, self.kernel["path"])
         self.kernel = kernel_file_identity(self.kernel_environment["paths"]["image"])
+        router = self.role == "openwrt-client"
         runtime_tun = self.runtime_tun
         if container_backend.is_windows():
             guest_capabilities = (
@@ -383,7 +382,7 @@ class LinuxGuest:
                 "/bin/sh",
                 self.image,
                 "-ec",
-                "exec sleep infinity",
+                "exec sleep 86400" if router else "exec sleep infinity",
                 timeout=60,
             )
             self.record.update(
@@ -412,11 +411,12 @@ class LinuxGuest:
                     f"Ubuntu guest resource allocation differs from {CPUS} CPU/"
                     f"{self.memory_bytes // 1024**3} GiB"
                 )
-            self.record.update(
-                ubuntu_identity(
-                    command("exec", self.name, "/bin/cat", "/etc/os-release")
+            if not router:
+                self.record.update(
+                    ubuntu_identity(
+                        command("exec", self.name, "/bin/cat", "/etc/os-release")
+                    )
                 )
-            )
             machine = command("exec", self.name, "/bin/uname", "-m").strip()
             if machine != machine_name():
                 raise RuntimeError(
@@ -433,7 +433,12 @@ class LinuxGuest:
             verify_guest_kernel(
                 self.kernel_environment, self.execute, self.record, self.log_dir
             )
-            if self.role != "image-builder":
+            if router:
+                from .openwrt_image import verify_router
+
+                verify_router(self)
+                _configure_hostname(self)
+            elif self.role != "image-builder":
                 verify_prepared_guest(self)
             if self.ipvlan_addresses:
                 from . import windows_uwp_docker_net as docker_net
@@ -535,7 +540,7 @@ class LinuxGuest:
         path,
         log,
         *arguments,
-        module="container_benchmark.core_comparison",
+        module,
         timeout=1800,
     ):
         self.execute(
@@ -596,11 +601,7 @@ def _configure_hostname(guest):
 def install_tools(guest, *, toolchain=True):
     """Verify preinstalled dependencies and the per-guest hostname."""
     from .prepared_image import verify_prepared_guest
-    from .server_vm import ServerGuest
 
-    if isinstance(guest, ServerGuest):
-        guest.check_tools(toolchain=toolchain)
-        return
     verify_prepared_guest(guest, guest.log_dir / "prepared-image-check.log")
     _configure_hostname(guest)
     guest.execute(
@@ -617,34 +618,3 @@ def install_tools(guest, *, toolchain=True):
         guest.log_dir / "tools-preflight.log",
         timeout=30,
     )
-
-
-def build_traffic(root):
-    """Use the host Go toolchain only for CGO-free Linux fixture compilation."""
-    artifacts = root / "artifacts"
-    artifacts.mkdir(exist_ok=True)
-    run_logged(
-        [
-            "go",
-            "build",
-            "-trimpath",
-            "-o",
-            artifacts / "traffic-linux",
-            FIXTURE_ROOT / "workload/traffic.go",
-            FIXTURE_ROOT / "workload/experience.go",
-            FIXTURE_ROOT / "workload/tls.go",
-            FIXTURE_ROOT / "workload/dns_pressure.go",
-            FIXTURE_ROOT / "workload/pacing_linux.go",
-        ],
-        artifacts / "traffic-build.log",
-        env=os.environ
-        | {"GOOS": "linux", "GOARCH": architecture(), "CGO_ENABLED": "0"},
-        timeout=180,
-    )
-    result = subprocess.check_output(["go", "version"], text=True).strip()
-    host_os = {"Darwin": "darwin", "Windows": "windows"}.get(platform.system())
-    if host_os is None or not re.fullmatch(
-        r"go version go[0-9.]+ " + host_os + "/" + architecture(), result
-    ):
-        raise RuntimeError("unsupported host Go toolchain identity")
-    return result

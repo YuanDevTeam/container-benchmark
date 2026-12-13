@@ -4,9 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from container_benchmark import pressure_batch
 from container_benchmark.interop import native_peer_releases, xray_interop
 from container_benchmark.pressure_catalog import catalogue
 from container_benchmark.pressure_peers import PeerLab
@@ -49,39 +48,6 @@ class PeerPrepareCacheTests(unittest.TestCase):
             choices[name]
             for name in ("vless-xray-tcp-ech", "vless-xray-tcp-ech-chrome")
         ]
-
-    def test_batch_ech_workers_reuse_the_group_prepared_xray(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            owner = self.owner(Path(temporary) / "pressure-peers")
-            prepared = owner.identities["xray"]
-            owner.start = Mock()
-            owner.stop = Mock(return_value={"status": "STOPPED", "joined": True})
-            with (
-                patch.object(
-                    native_peer_releases,
-                    "official_xray",
-                    side_effect=AssertionError("group Xray must not be copied again"),
-                ) as copy_xray,
-                patch.object(
-                    xray_interop,
-                    "_generate_ech",
-                    side_effect=[
-                        ("client-one", "server-one"),
-                        ("client-two", "server-two"),
-                    ],
-                ) as generate,
-                pressure_batch.serving(owner, self.profiles()) as peers,
-            ):
-                self.assertEqual(len(peers), 2)
-                self.assertEqual(
-                    [peer["node"]["ech-opts"]["config"] for peer in peers.values()],
-                    ["client-one", "client-two"],
-                )
-            copy_xray.assert_not_called()
-            self.assertEqual(generate.call_count, 2)
-            self.assertIs(owner.identities["xray"], prepared)
-            owner.start.assert_called_once()
-            owner.stop.assert_called_once()
 
     def test_serial_ech_workers_reuse_the_owner_prepared_xray(self):
         with tempfile.TemporaryDirectory() as temporary:

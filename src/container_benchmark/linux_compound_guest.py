@@ -32,13 +32,13 @@ from .mac_full_linux_reference import (
     _private_address,
     _routing_checks,
 )
-from .mac_full_plan import WORKLOAD_VERSION
+from .mac_full_plan import LINUX_PATHS, OPENWRT_PACKET_PATH, WORKLOAD_VERSION
 from .native_process import NativeProcess
+from .openwrt_lan import RouterLAN
 from .tun_workload import RealTunWorkload
 
 GUEST_ROOT = Path("/run/benchmark")
 EXECUTION_DRIVER = "linux-vole"
-PACKET_PATH = "linux-real-tun"
 INPUTS = {
     "manifestSHA256": "guest-manifest.json",
     "coreInputSHA256": "core-input.json",
@@ -103,7 +103,9 @@ def _validate_manifest(root, manifest):
     cert = str(root / INPUTS["caCertSHA256"])
     if (
         manifest.get("executionDriver") != EXECUTION_DRIVER
-        or manifest.get("path") != PACKET_PATH
+        or manifest.get("path") not in LINUX_PATHS
+        or (manifest["path"] == OPENWRT_PACKET_PATH)
+        != Path("/etc/vole-benchmark-router.json").is_file()
         or manifest.get("workloadVersion") != WORKLOAD_VERSION
         or manifest.get("fixtureClientIPv4") != CLIENT_ADDRESS
         or manifest.get("mode") not in ("js", "mixed")
@@ -164,7 +166,9 @@ def _stage_core(root, manifest, core_input, tun):
         or tun_config.get("auto-route") is not False
         or tun_config.get("auto-detect-interface") is not False
     ):
-        raise ValueError("Linux compound requires the exact plugin and host-owned TUN")
+        raise ValueError(
+            "Linux compound requires the exact plugin and neutral TUN template"
+        )
     authorization = _authorization(manifest, config)
     ca = {
         "certificate": _read_ca(root / INPUTS["caCertSHA256"]),
@@ -339,13 +343,22 @@ def _driver_identity(process, executable):
     raise RuntimeError("Linux workload PID did not execute the selected driver")
 
 
+def _tun_verified(execution):
+    key = (
+        "routerTunVerified"
+        if execution.get("packetPath") == OPENWRT_PACKET_PATH
+        else "borrowedTunFDVerified"
+    )
+    return execution.get(key) is True
+
+
 def _normal_runtime(report, manifest):
     driver = _mapping(report.get("driver"))
     expected_status = "PREFLIGHT_PASSED" if manifest["preflightOnly"] else "MEASURED"
     return (
         driver.get("status") == expected_status
         and report["execution"].get("inputsVerified") is True
-        and report["execution"].get("borrowedTunFDVerified") is True
+        and _tun_verified(report["execution"])
         and report["execution"].get("ready") is True
         and report.get("tun", {}).get("traffic_seen") is True
         and all(report["cleanup"].get(key) is True for key in CLEANUP_REQUIREMENTS)
@@ -359,7 +372,7 @@ def run_guest(root):
         raise ValueError("Linux compound guest requires a fresh report path")
     manifest, tun, core, client, owner = {}, None, None, None, None
     cleanup = {}
-    execution = {"client": "vole", "packetPath": PACKET_PATH, "inputsVerified": False}
+    execution = {"client": "vole", "inputsVerified": False}
     schedule = {
         "activeControllerObserverStarted": False,
         "measurementBarrierFileWritten": False,
@@ -383,6 +396,8 @@ def run_guest(root):
         )
         manifest = _json(root / INPUTS["manifestSHA256"])
         _validate_manifest(root, manifest)
+        execution["packetPath"] = manifest["path"]
+        router = manifest["path"] == OPENWRT_PACKET_PATH
         report.update(
             runID=manifest["runID"],
             windowID=manifest["windowID"],
@@ -392,9 +407,11 @@ def run_guest(root):
         stage = "prepare-tun"
         owner = _prepare_native_directory(manifest)
         report["nativePreparation"] = owner
-        tun = RealTunWorkload()
+        tun = RouterLAN(manifest) if router else RealTunWorkload()
         with tun:
-            report["managementBypass"] = _management_bypass(tun, manifest)
+            report["managementBypass"] = (
+                tun.management if router else _management_bypass(tun, manifest)
+            )
             stage = "stage-core"
             prepared = _stage_core(root, manifest, core_input, tun)
             execution.update(
@@ -405,8 +422,17 @@ def run_guest(root):
                 _controller_connections, authorization=prepared["authorization"]
             )
             stage = "start-core"
+            if router:
+                report["systemMemory"] = {
+                    "samples": 0,
+                    "missing": 0,
+                    "metric": "MemAvailable",
+                }
             core = NativeProcess(
-                prepared["argv"], root / "vole-process", pass_fds=tun.pass_fds
+                prepared["argv"],
+                root / "vole-process",
+                pass_fds=tun.pass_fds,
+                system_memory=report.get("systemMemory"),
             )
             report["memory"] = core.record
             try:
@@ -418,14 +444,16 @@ def run_guest(root):
                 if not execution["coreProcess"]:
                     raise RuntimeError("Linux Vole did not execute the selected Core")
                 execution["ready"] = True
-                execution["borrowedTunFD"] = _borrowed_tun(tun, core.child.pid)
-                execution["borrowedTunFDVerified"] = execution["borrowedTunFD"][
-                    "verified"
-                ]
-                if not execution["borrowedTunFDVerified"]:
-                    raise ValueError(
-                        "Linux Vole did not inherit the owned raw-IP TUN fd"
-                    )
+                if router:
+                    execution["routerTun"] = tun.ready(core.child.pid)
+                    execution["routerTunVerified"] = execution["routerTun"]["verified"]
+                else:
+                    execution["borrowedTunFD"] = _borrowed_tun(tun, core.child.pid)
+                    execution["borrowedTunFDVerified"] = execution["borrowedTunFD"][
+                        "verified"
+                    ]
+                if not _tun_verified(execution):
+                    raise ValueError("Core did not own the expected raw-IP TUN")
                 schedule["readinessFinishedMonotonicNS"] = time.monotonic_ns()
                 schedule["readinessFinishedUnixNS"] = time.time_ns()
                 executable = root / INPUTS["driverSHA256"]
@@ -435,7 +463,7 @@ def run_guest(root):
                         "ip",
                         "netns",
                         "exec",
-                        tun.tun.name,
+                        tun.name if router else tun.tun.name,
                         str(executable),
                         str(root / INPUTS["manifestSHA256"]),
                         manifest["outputFile"],
@@ -471,7 +499,7 @@ def run_guest(root):
                 if (
                     workload.get("executionDriver") != EXECUTION_DRIVER
                     or workload.get("client") != "vole"
-                    or workload.get("packetPath") != PACKET_PATH
+                    or workload.get("packetPath") != manifest["path"]
                     or workload.get("processingMode") != manifest["mode"]
                 ):
                     raise ValueError(
@@ -485,9 +513,14 @@ def run_guest(root):
                 _verify_inputs(root, request)
                 execution["inputsVerified"] = True
             finally:
-                report["memory"] = core.close()
+                try:
+                    if router:
+                        tun.seal()
+                finally:
+                    report["memory"] = core.close()
     except BaseException as error:
         report["errorKind"] = type(error).__name__
+        report["errorMessage"] = str(error)[:512]
         report["errorStage"] = stage
     finally:
         _finish(root, report, manifest, tun, core, client, owner)
@@ -543,7 +576,7 @@ def _finish(root, report, manifest, tun, core, client, owner):
     report["dnsRouteObservation"] = {
         "throughCore": prepared_dns.get("prepared") is True
         and report.get("tun", {}).get("traffic_seen") is True
-        and report["execution"].get("borrowedTunFDVerified") is True,
+        and _tun_verified(report["execution"]),
         "directConfigured": report["execution"].get("directDNSConfigured") is True,
     }
     if "errorKind" not in report and _normal_runtime(report, manifest):

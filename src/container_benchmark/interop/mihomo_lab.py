@@ -135,7 +135,7 @@ def Guest(
     capabilities=(),
     drop_capabilities=(),
 ):
-    """Choose an owned compute backend without changing the interop consumer."""
+    """Validate the role and capabilities before allocating an owned container."""
     capabilities = tuple(capabilities)
     drop_capabilities = tuple(drop_capabilities)
     tun_consumer = role in _CONSUMER_ROLES
@@ -166,33 +166,23 @@ def Guest(
         raise ValueError("unsupported interop container capability")
     if source and role not in _BUILDER_ROLES:
         raise ValueError("interop Vole source is only available to a builder")
-    if tun_consumer or role in _BUILDER_ROLES or role == "core":
-        return _ContainerGuest(
-            session,
-            image,
-            role,
-            cache=cache,
-            source=source,
-            capabilities=capabilities,
-            drop_capabilities=drop_capabilities,
-        )
-    if role not in _SERVER_ROLES and re.fullmatch(r"pmtu-origin-[0-9]+", role) is None:
+    if not (
+        tun_consumer
+        or role in _BUILDER_ROLES
+        or role == "core"
+        or role in _SERVER_ROLES
+        or re.fullmatch(r"pmtu-origin-[0-9]+", role)
+    ):
         raise ValueError("unsupported interop guest role")
-
-    from ..server_vm import ServerGuest
-
-    guest = ServerGuest(
-        session.work,
+    return _ContainerGuest(
+        session,
         image,
-        role=role,
+        role,
         cache=cache,
-        layout="interop",
-        session=session,
+        source=source,
         capabilities=capabilities,
         drop_capabilities=drop_capabilities,
     )
-    session.guests.append(guest)
-    return guest
 
 
 class _ContainerGuest:
@@ -459,11 +449,6 @@ def prepare_tools(session, *, extra_packages=()):
 
 def install_tools(guest, *, rust=None):
     """Verify preinstalled tools; each guest keeps its image filesystem intact."""
-    from ..server_vm import ServerGuest
-
-    if isinstance(guest, ServerGuest):
-        guest.check_tools(toolchain=False)
-        return
     verify_prepared_guest(guest, guest.root / (guest.name + "-tools-preflight.log"))
     if rust:
         if rust.get("target") != TARGET:

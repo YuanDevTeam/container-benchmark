@@ -14,9 +14,8 @@ from pathlib import Path
 
 from mihomo_probe import tcp_connect, tcp_response
 
-from container_benchmark.interop.h3_pressure import validate_tun_result
 from container_benchmark.interop.processes import OwnedProcess
-from container_benchmark.tun_workload import RealTunWorkload
+from container_benchmark.tun_workload import RealTunWorkload, validate_tun_result
 
 
 def events(path):

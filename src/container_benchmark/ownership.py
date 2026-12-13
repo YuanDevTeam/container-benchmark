@@ -17,7 +17,7 @@ OFFICIAL_IMAGE = re.compile(
     r"docker\.io/library/ubuntu"
     r"(?::[A-Za-z0-9][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})"
 )
-PREPARED_IMAGE = re.compile(r"localhost/vole-benchmark/ubuntu:[0-9a-f]{64}")
+PREPARED_IMAGE = re.compile(r"localhost/vole-benchmark/(?:ubuntu|openwrt):[0-9a-f]{64}")
 IMAGE = re.compile("(?:" + OFFICIAL_IMAGE.pattern + "|" + PREPARED_IMAGE.pattern + ")")
 CONTAINER = re.compile(r"benchmark-[0-9a-f]{12}-[A-Za-z0-9._-]+")
 
@@ -159,20 +159,6 @@ def register_container(name, *, run_id=None):
         record["containers"].setdefault(name, labels)
 
 
-def register_server_vm(name, active):
-    work = _work()
-    if work is None:
-        return
-    active = active.resolve()
-    relative = active.relative_to(work.resolve())
-    if not re.fullmatch(r"vole-bench-server-[0-9a-f]{16}", name) or relative.parts[
-        -3:
-    ] != ("server-vm", name, "active"):
-        raise ValueError("invalid owned VM server marker")
-    with _registry(work) as record:
-        record.setdefault("serverVMs", {})[name] = relative.as_posix()
-
-
 def cleanup(work):
     """Delete registered owned resources only; return every cleanup failure."""
     errors = []
@@ -180,17 +166,6 @@ def cleanup(work):
     with _registry(work) as record:
         containers = dict(record["containers"])
         images = dict(record["images"])
-        servers = dict(record.get("serverVMs", {}))
-    for name, relative in servers.items():
-        marker = work / relative
-        if not marker.resolve().is_relative_to(work.resolve()) or marker.parts[-3:] != (
-            "server-vm",
-            name,
-            "active",
-        ):
-            errors.append("invalid registered VM server ownership")
-        elif marker.exists():
-            errors.append(f"VM server cleanup incomplete: {name}")
     if containers:
         try:
             current = {

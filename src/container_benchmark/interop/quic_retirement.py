@@ -19,11 +19,8 @@ from container_benchmark import core_vole_adapter
 from container_benchmark.guest_architecture import elf_machine
 from container_benchmark.inputs import save, sha256, source_identity
 from container_benchmark.interop import mihomo_lab as lab
-from container_benchmark.interop.h3_pressure import validate_tun_result
 from container_benchmark.interop.processes import OwnedProcess, run_command
-from container_benchmark.server_vm import watch_server_files
-from container_benchmark.server_vm_source import interop_source
-from container_benchmark.tun_workload import RealTunWorkload
+from container_benchmark.tun_workload import RealTunWorkload, validate_tun_result
 
 FILTER = "transport::quic::physical::gate::real_tun_native_udp_retirement_gate"
 MODULE = "container_benchmark.interop.quic_retirement"
@@ -278,7 +275,7 @@ def run(source, binary, output):
                         lab.install_tools(guest)
                     fixture = {
                         "origin": peer.ipv4,
-                        "consumer": interop_source(client, peer, report),
+                        "consumer": client.ipv4,
                     }
                     save(root / "retirement-fixture.json", fixture)
                     prefix = [
@@ -289,7 +286,6 @@ def run(source, binary, output):
                         "/work/quic_retirement.py",
                     ]
                     with (
-                        watch_server_files(peer, "retirement-origin-ready.json"),
                         concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool,
                     ):
                         pending = pool.submit(

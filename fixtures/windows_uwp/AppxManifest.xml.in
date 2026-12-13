@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap5 uap10 desktop rescap">
+  <Identity Name="Vole.UwpWslEnv.Dev" Publisher="__PUBLISHER__" Version="__VERSION__" ProcessorArchitecture="x64"/>
+  <Properties>
+    <DisplayName>Vole Matrix Test</DisplayName>
+    <PublisherDisplayName>Vole</PublisherDisplayName>
+    <Logo>Logo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19042.0" MaxVersionTested="10.0.26200.0"/>
+    <PackageDependency Name="Microsoft.VCLibs.140.00" MinVersion="14.0.0.0"
+      Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"/>
+  </Dependencies>
+  <Resources><Resource Language="en-us"/></Resources>
+  <Applications>
+    <Application Id="Matrix" Executable="VoleMatrix.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Vole Matrix Test" Description="Isolated packet flow test"
+        Square150x150Logo="Logo.png" Square44x44Logo="Logo.png" BackgroundColor="transparent"/>
+      <Extensions>
+        <uap5:Extension Category="windows.appExecutionAlias" Executable="VoleMatrix.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap5:AppExecutionAlias><uap5:ExecutionAlias Alias="vole-uwp-benchmark.exe"/></uap5:AppExecutionAlias>
+        </uap5:Extension>
+        <desktop:Extension Category="windows.fullTrustProcess" Executable="vole-windows-session-host.exe">
+          <desktop:FullTrustProcess/>
+        </desktop:Extension>
+        <Extension Category="windows.backgroundTasks" Executable="vole-windows-vpn-host.exe"
+          EntryPoint="Vole.VpnBackgroundTask" uap10:RuntimeBehavior="windowsApp" uap10:TrustLevel="appContainer">
+          <BackgroundTasks><uap:Task Type="vpnClient"/></BackgroundTasks>
+        </Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClientServer"/>
+    <Capability Name="privateNetworkClientServer"/>
+    <rescap:Capability Name="runFullTrust"/>
+    <rescap:Capability Name="networkingVpnProvider"/>
+  </Capabilities>
+  <Extensions>
+    <Extension Category="windows.activatableClass.inProcessServer">
+      <InProcessServer>
+        <Path>vole.dll</Path>
+        <ActivatableClass ActivatableClassId="Vole.VpnBackgroundTask" ThreadingModel="both"/>
+      </InProcessServer>
+    </Extension>
+  </Extensions>
+</Package>

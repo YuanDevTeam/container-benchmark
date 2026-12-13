@@ -17,7 +17,6 @@ import sys
 import time
 from pathlib import Path
 
-from ..server_vm import watch_server_files
 from . import mihomo_interop as reference
 from .mihomo_lab import save, sha256
 
@@ -395,7 +394,6 @@ def wait_realm_sessions(root, selected):
 
 
 def run(source_path, binary, output, selected=None):
-    from ..server_vm_source import interop_source
     from .mihomo_lab import (
         Guest,
         Session,
@@ -455,9 +453,7 @@ def run(source_path, binary, output, selected=None):
                     if case.get("realm")
                 }
                 stun_sources = {
-                    f"ipv{family}": interop_source(
-                        consumer, peer, report, family=family
-                    )
+                    f"ipv{family}": getattr(consumer, f"ipv{family}")
                     for family in sorted(stun_families)
                 }
                 save(
@@ -477,16 +473,6 @@ def run(source_path, binary, output, selected=None):
                         "pin": pin,
                         "cases": chosen,
                     },
-                )
-                stack.enter_context(
-                    watch_server_files(
-                        peer,
-                        "peer/ready",
-                        "peer/status.json",
-                        "peer/server-1.log",
-                        STUN_SNAPSHOT,
-                        push=(STUN_SNAPSHOT_REQUEST,),
-                    )
                 )
                 for instance, command, name in (
                     (

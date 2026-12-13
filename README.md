@@ -1,49 +1,40 @@
 # Vole / Mihomo TUN benchmark
 
-在隔离环境中运行协议互通、Vole 真实 TUN 压测和 Vole／Mihomo 同负载比较。 [结果总览](docs/benchmark.md)
-
-## 环境
-
-- 协议对端、原站和 DNS 使用自有容器。Linux 压测客户端使用真实 raw-IP TUN，macOS 综合压测使用独立 Network Extension（NE）和真实 utun。测试限于合成流量、自有地址和身份，保留宿主 VPN、路由、DNS、防火墙和无关资源。 [容器服务端](docs/server-containers.md) · [隔离与授权](AGENTS.md)
-- Apple Silicon 使用 `container`，Windows 使用 Docker Desktop 的本地 `desktop-linux` 引擎，来宾架构匹配宿主。通用编译和运行共用预制 Ubuntu LTS 镜像。专用编译容器为 5 CPU／16 GiB，客户端运行容器为 5 CPU／4 GiB。停止 builder 后启动负载。 [预制镜像](docs/prepared-image.md) · [Windows / Docker Desktop](docs/windows-docker.md)
-- 自有容器使用最新维护中的 Linux 7.3 stable，验证 MPTCP、匹配且可信的 TCP Brutal 模块和默认 BBR。需要 MPTCP 或 Brutal 的场景另验业务连接。 [内核环境](docs/kernel-environment.md)
-- 每次会话冻结 Core、官方对端、镜像、工具链及同一 MetaCubeX/meta-rules-dat revision 的完整 CN GeoSite／GeoIP，核验实际路由和原站来源。完整多端口集合在分配前展开去重，最多 50 个。 [服务端选择](docs/server-selection.md) · [端口预算](docs/port-budget.md)
-
-显式提供 Vole checkout，例如 `--source vole=/absolute/path/to/Vole`。真实 TUN 窗口记录包路径及正常 Stop／join／清理。Controller 只作管理入口。
+本仓库提供协议互通检查、1 Gbps MITM＋JS 综合矩阵和 macOS 弱网内存专项。普通矩阵在默认性能未达标时追加 Linux Mihomo 容量对照。 [验收与优化](docs/validation-strategy.md) · [历史结果](docs/benchmark.md)
 
 ## MITM＋JS 综合压测
 
-Linux、macOS 与 Windows UWP 共用 1 Gbps 综合负载，为每个组合定义纯 JS 和 JS＋内置规则两窗。Windows UWP 通过本机 WinRT VPN 访问 Docker 原站、DNS 和协议对端。macOS 另有 100 Mbps 弱网内存专项。 [综合压测](docs/mac-full-pressure.md) · [Windows UWP 入口](docs/windows-docker.md#uwp-综合压测)
+所有平台使用同一份协议目录和[共享负载发生器](docs/load-generator.md)。175 个组合各按纯 JS（`js`）、JS＋内置规则（`mixed`）顺序运行两窗，共 37 组、15 轮、350 个正式窗。DIRECT 和 PROXY 基线计入总数，预检及容量对照单独记录。
 
-Windows、macOS 和 Linux 使用名为 `vole-load-generator` 的原生发生器。Android 复用范围、接口和真机资格见[共享负载发生器](docs/load-generator.md)。
+| 客户端 | 业务路径 | 内存指标 |
+| --- | --- | --- |
+| [OpenWrt 25](docs/openwrt-25.md) | Apple Container 内的隔离 LAN 经 OpenWrt 转发至 Core 自建 TUN | Core RSS、VmHWM、系统可用内存，仅记录 |
+| Linux | 隔离命名空间内的 CLI 借用真实 raw-IP TUN fd | Core RSS、VmHWM，仅记录 |
+| macOS | 签名测试 App、独立 Network Extension 和真实 utun | NE 生命周期 `phys_footprint` 峰值 ≤45 MiB |
+| Android | 真机测试 App 和独立 `:vpn` 进程的 VpnService TUN | VPN 进程 PSS、RSS，仅记录 |
+| [Windows UWP](docs/windows-docker.md) | 签名 Provider 和 Session Host，经真实 WinRT VPN | 两个进程的工作集和峰值，分别记录 |
+
+Windows 第 13 轮的 4 窗保留编号，标为平台不支持。macOS 另有同一目录的 [350 窗弱网内存专项](docs/mac-full-pressure.md#macos-弱网内存专项)。本次验证范围仅为 **OpenWrt 25**，其余平台只统一代码，iOS 和 tvOS 暂不接入。下方历史结果保留各自的版本及验收口径。
+
+## 运行入口
+
+在 benchmark 根目录离线查看计划与运行参数。
 
 ```sh
-uv run --locked python -m container_benchmark.linux_compound --list
-uv run --locked python -m container_benchmark.mac_full_campaign --list
-uv run --locked python -m container_benchmark.windows_uwp_compound --list
-```
-
-## 互通与传输压力入口
-
-下列目录可离线查看。旧运行入口的服务端适配说明见 [容器服务端](docs/server-containers.md)。
-
-```sh
+uv run --locked container-benchmark matrix --platform openwrt-25 --list
+uv run --locked container-benchmark matrix --help
 uv run --locked container-benchmark interop --list
-uv run --locked container-benchmark stress --list
-uv run --locked container-benchmark compare --list
-uv run --locked container-benchmark experience --list
 ```
 
-| 入口 | 作用 |
-| --- | --- |
-| `interop` | 用 `--protocol`／`--backend`选择功能代表，按协议字段选择对端 |
-| `stress` | Vole 定速窗口，`--campaign --reference-on-failure`支持从断点续跑及匹配 Mihomo 参考 |
-| `compare` | 同输入比较两客户端，使用 `--rates`、`--seconds`、`--transports`、`--protocols`选择范围 |
-| `experience` | 用 `--scenarios`选择 `daily`、`mixed-slow`、`single-tcp` 或 `high-concurrency` |
+- `matrix` 先建立完整目录，再按 `--round`、`--group`、`--profile` 或 `--mode` 缩小范围。用 `--all-rounds` 选择全量，用 `--resume` 从已核对的断点继续。构建与运行时显式提供 Core 源码路径，按平台冻结镜像、产物和规则输入。 [负载与轮次](docs/mac-full-pressure.md) · [OpenWrt 准备](docs/openwrt-25.md)
+- `interop` 用 `--protocol`、`--backend` 选择功能用例。互通结果、正式压力结果和容量对照分别记账。
 
-传输压力默认 1 Gbps、60 秒、64 条业务流和额外 1,000 QPS DNS。两客户端的 TUN／eth0 `txqueuelen` 为 4096，业务期间 Controller 保持空闲。覆盖 TCP、UDP 和混合，纯 TCP 组合只执行适用的窗口。验收使用运行时完整 CN 正反见证，`--geoip-format metadb`用于单客户端测试。 [测量与验收](docs/validation-strategy.md)
+## 环境
 
-`stress --campaign` 支持用 `--window-selection`、`--tls13-window-selection`精确指定窗口。默认跳过有效的已通过窗口。公共层改动使用 `--retest-passed` 回归受影响窗口。 `--smoke-only`用于功能前检。 [批量编排](docs/batch-orchestration.md)
+- 原站、DNS 和协议对端均运行在[自有容器](docs/server-containers.md)。使用合成数据和测试身份，保持宿主已有 VPN、默认路由、系统 DNS、防火墙及 ChatGPT 等无关流量不变。 [隔离与授权](AGENTS.md)
+- Apple Silicon 使用 Apple Container，Windows 使用 Docker Desktop 本地 Linux 引擎。通用编译、服务端和 Linux 客户端使用[预制 Ubuntu LTS](docs/prepared-image.md)。OpenWrt 被测客户端使用专用 ARM64 镜像。专用编译容器分配 5 CPU／16 GiB，运行容器分配 5 CPU／4 GiB。编译容器退出后再启动负载。
+- 自有容器使用最新维护中的 Linux 7.3 stable，验证 MPTCP、匹配的可信 TCP Brutal 模块和默认 BBR。相应场景须核对业务 socket 的协商或算法。Linux 真实 TUN 客户端与 Linux Mihomo 均将 TUN／eth0 的 `txqueuelen` 设为 4096 并记录实际读数。 [内核环境](docs/kernel-environment.md)
+- 每次会话冻结 Core、发生器、官方对端、工具链、镜像和同一 MetaCubeX/meta-rules-dat 版本的完整 GeoSite／GeoIP。运行时验证 CN／OTHER 分流和原站来源，Controller 仅作管理使用。每个多端口组合先展开所有候选，去重后最多 50 个。 [服务端选择](docs/server-selection.md) · [端口预算](docs/port-budget.md)
 
 ## 专项入口
 
@@ -58,8 +49,8 @@ uv run --locked container-benchmark experience --list
 | QUIC 字段、证书、UDP 与路径 MTU | `quic_clients`、`client_inputs`、`quic_socket`、`passive_pmtu`、`final_representatives` |
 | TUN 及 TCP 选项 | `native_tun_network`、`tcp_options` |
 
-- HTTP 专项保留 Linux Invoke／Free、选择性 TLS 和 CA 代次检查。CA 私钥使用临时 `0600` 文件，测试信任由客户端持有。旧 `http_pressure`、`http_experience` 和 `http_body_experience` 的参数见各模块 `--help`。 [Android HTTP JS 功能探针](fixtures/android_http_js/README.md)
-- MPTCP 与 TCP Brutal 分别核验实际协商或 socket 算法。传输压力代表为 `vless-tcp-plain-mptcp` 和 `vless-tcp-tls-h2mux-brutal`。`brutal-h2mux-local-absent` 在预加载模块的环境中为 `NOT_APPLICABLE`。
+- HTTP 专项保留 Linux Invoke／Free、选择性 TLS 和 CA 代次检查。CA 私钥使用临时 `0600` 文件，测试信任由客户端持有。[Android HTTP JS 功能探针](fixtures/android_http_js/README.md)
+- MPTCP 与 TCP Brutal 分别核验实际协商或 socket 算法。综合压测代表为 `vless-tcp-plain-mptcp` 和 `vless-tcp-tls-h2mux-brutal`。`brutal-h2mux-local-absent` 在预加载模块的环境中为 `NOT_APPLICABLE`。
 
 ## 离线检查与清理
 

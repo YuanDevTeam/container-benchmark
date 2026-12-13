@@ -7,14 +7,13 @@ import json
 import os
 import platform
 import shutil
-import signal
 import subprocess
-import sys
 from contextlib import ExitStack
 from pathlib import Path
 
 from . import (
     core_vole_adapter,
+    linux_reference_pair,
     mac_full_inputs,
     mac_full_runtime,
     macos_ne_proxy,
@@ -23,19 +22,28 @@ from . import (
 from .guest_architecture import architecture, rust_target
 from .inputs import redact, save, sha256, source_identity
 from .linux_builder import LinuxGuest, install_tools
+from .linux_compound_guest import CLEANUP_REQUIREMENTS
+from .mac_container_peer import _process_cleanup
 from .mac_driver import _json as _bounded_json
 from .mac_driver import _save_private, verify_inputs
 from .mac_full_acceptance import assess_window
-from .mac_full_collect import bind_window, collect, public_record
+from .mac_full_collect import _linux_tun_verified, bind_window, collect, public_record
 from .mac_full_linux_reference import (
     LOAD_GENERATOR_ARTIFACT,
     _json,
     _native_reference_paths,
     build_reference,
+    new_reference_ids,
+    reference_dns_nonce,
     shared_sources,
 )
 from .mac_full_peer import observe_peer_window
-from .mac_full_plan import LINUX_PACKET_PATH, PROCESSING_MODES, build_plan, digest
+from .mac_full_plan import (
+    HTTP_FAMILIES,
+    LINUX_PACKET_PATH,
+    OPENWRT_PACKET_PATH,
+    digest,
+)
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 from .peer_binary_cache import source_files
 from .port_budget import validate_profile_ports
@@ -110,6 +118,8 @@ def _stage_client(window, manifest, core_binary, driver_binary):
     guest_manifest = manifest | {
         "caFile": mount + "/ca/ca-cert.pem",
         "caCertFile": mount + "/ca/ca-cert.pem",
+        "coreConfigFile": mount + "/core-input.json",
+        "acceptanceManifestFile": "/run/benchmark/inputs/acceptance-manifest.json",
         "outputFile": str(output),
         "measurementBarrierFile": str(barrier),
     }
@@ -130,7 +140,15 @@ def _dns_observation(record, manifest):
     origin = record["origins"]["hit"]
     carrier = record["preparation"]["dnsCarrier"]
     cleanup = origin.get("serverCleanup") or {}
-    sent = (driver.get("dns") or {}).get("sent")
+    dns = driver.get("dns") or {}
+    sent = dns.get("sent")
+    if (
+        manifest.get("preflightOnly") is True
+        and dns.get("preflightOnly") is True
+        and dns.get("formalDNSMeasured") is False
+    ):
+        # The separate preparation query has sequence 60000 and its own counters.
+        sent = 0
     prepared = driver.get("preparation", {}).get("pressureDNS", {}).get("prepared")
     expected = sent if prepared is True and type(sent) is int else None
     conserved = expected is not None and all(
@@ -174,24 +192,31 @@ def _dns_observation(record, manifest):
         and receipt.get("pressurePreflightReplied") == 1,
         "pressureNamesOnly": conserved and valid,
         "expectedCarrierQueries": expected,
-        "method": "real Linux TUN and nonce/source-verified CN origin receipt",
+        "method": "real TUN and nonce/source-verified CN origin receipt",
     }
 
 
 def _finalize_window(root, args, record, prepared, manifest, core_sha):
     conclusion = args.conclusions / (root.name + ".json")
+    guest = record.get("linuxGuest") or {}
+    origins = record.get("origins", {})
     clean = (
         record["linuxGuestJoined"]
-        and set(record.get("origins", {})) == {"hit", "miss"}
-        and all(owner.get("joined") is True for owner in record["origins"].values())
+        and set(origins) == {"hit", "miss"}
+        and all(
+            owner.get("joined") is True
+            and (owner.get("serverCleanup") or {}).get("joined") is True
+            for owner in origins.values()
+        )
         and record["peer"].get("joined") is True
+        and linux_reference_pair.reference_closed(record)
     )
-    record["cleanup"] = {
+    record["cleanup"] = cleanup = {
         "conclusionPersisted": False,
         "exactResourcesClosed": clean,
         "privateMaterialsRemoved": False,
     }
-    if manifest is None or "linuxGuest" not in record:
+    if manifest is None or not guest:
         _save_private(root / "run-report.json", record)
         save(conclusion, public_record(record))
         return
@@ -202,40 +227,214 @@ def _finalize_window(root, args, record, prepared, manifest, core_sha):
         prepared["acceptanceManifest"], prepared, record["build"], core_sha, record
     )
     record["acceptanceManifest"] = bound
-    record["actualExecutionContext"] = bound["actualExecutionContext"]
+    record["actualExecutionContext"] = context = bound["actualExecutionContext"]
+    linux_reference_pair.attach_reference(record)
+    environment = record["environment"]["linuxGuest"]
+    context.update(
+        serverBackend=manifest["serverBackend"],
+        clientGuest={
+            key: environment[key]
+            for key in (
+                "name",
+                "architecture",
+                "kernel_release",
+                "kernelPreflight",
+                "kernelEnvironment",
+                "preparedImage",
+                "openwrt",
+                "cpus",
+                "memory_bytes",
+                "mtu",
+                "joined",
+            )
+            if key in environment
+        },
+        clientImage=record["environment"]["image"],
+        generatorSHA256=record["linuxGeneratorSHA256"],
+        expectedOriginSources=manifest["expectedOriginSourceIPv4ByBranch"],
+        dnsOrigin=record.get("linuxDNSOrigin"),
+        dnsRouteObservation=record["dnsRouteObservation"],
+        routingChecks=guest.get("routingChecks"),
+        actualRouteWitnesses=(guest.get("routing") or {}).get("actualWitnesses"),
+        tun={
+            key: value
+            for key, value in (guest.get("tun") or {}).items()
+            if key
+            in (
+                "kind",
+                "packet_deltas",
+                "traffic_seen",
+                "routes_preserved",
+                "cleanup",
+                "verification",
+                "lan",
+                "lanRoutes",
+                "tunFlags",
+                "fw4SHA256",
+                "fwForwardPackets",
+            )
+        },
+        originKernelEvidence={
+            branch: {
+                key: owner["container"].get(key)
+                for key in ("kernelPreflight", "kernelEnvironment", "preparedImage")
+            }
+            for branch, owner in origins.items()
+        },
+    )
+    if "systemMemory" in guest:
+        context["systemMemory"] = guest["systemMemory"]
+    if guest.get("errorKind"):
+        context["guestError"] = {
+            "kind": guest["errorKind"],
+            "stage": guest.get("errorStage"),
+        }
+
+    def diagnose():
+        driver = guest.get("driver") or {}
+        rows = [row for row in driver.get("httpFlows", []) if row.get("requests", 0)]
+        cells = {
+            (family, direction, branch)
+            for family in HTTP_FAMILIES
+            for direction in ("up", "down")
+            for branch in ("hit", "miss")
+        }
+        dns = record["dnsRouteObservation"]
+        route = guest.get("routingChecks") or {}
+        tun = guest.get("tun") or {}
+        execution = guest.get("execution") or {}
+        checks = {
+            "nativePreflight": guest.get("status") == "GUEST_PREFLIGHT_PASSED"
+            and record["executionStatus"] != "ERROR"
+            and guest.get("runID") == manifest["runID"]
+            and guest.get("windowID") == manifest["windowID"]
+            and driver.get("status") == "PREFLIGHT_PASSED"
+            and driver.get("formalWindow") is False
+            and not record.get("linuxGuestExitCode")
+            and "errorKind" not in record,
+            "actualAllHTTPCells": len(rows) == len(cells)
+            and {
+                (row.get("family"), row.get("direction"), row.get("cnBranch"))
+                for row in rows
+            }
+            == cells,
+            "actualHTTPBodyStagesSourceAndURL": bool(rows)
+            and all(
+                row.get(key) is True
+                for row in rows
+                for key in (
+                    "payloadValid",
+                    "stageValid",
+                    "sourceValid",
+                    "originalURLSelectionVerified",
+                )
+            ),
+            "actualRouteWitnesses": route.get("actualCNAndOtherRouting") is True,
+            "controllerIdleDuringActive": route.get("controllerIdleBeforeActive")
+            is True,
+            "dnsCarrierActualDirect": dns["directSelected"] and dns["throughCore"],
+            "nativeTunVerified": execution.get("packetPath") == manifest["path"]
+            and _linux_tun_verified(
+                tun, execution, (guest.get("memory") or {}).get("pid")
+            )
+            is True,
+            "sourceInputsVerified": record["inputVerification"]
+            == {"before": True, "after": True}
+            and execution.get("inputsVerified") is True
+            and execution.get("coreSHA256") == core_sha
+            and execution.get("driverSHA256") == record["linuxGeneratorSHA256"],
+            "peerHealthy": record["peer"].get("status")
+            == ("NOT_APPLICABLE" if record["profileID"] == "direct" else "PASS")
+            and record["peer"].get("identityVerified") is True,
+            "originOwnersJoined": all(
+                _process_cleanup(owner.get("serverCleanup"), allow_truncated_logs=True)
+                is True
+                for owner in origins.values()
+            ),
+            "nativeOwnersJoined": all(
+                guest.get("cleanup", {}).get(key) is True
+                for key in CLEANUP_REQUIREMENTS
+            ),
+            "windowClosed": all(cleanup.values()),
+        }
+        passed = all(checks.values())
+        record["diagnosticCheck"] = {
+            "status": "PASS" if passed else "FAIL",
+            "passed": passed,
+            "checks": checks,
+            "scope": "finite route, rewrite, DNS and lifecycle checks only",
+        }
+        if record["executionStatus"] != "ERROR":
+            record["executionStatus"] = (
+                "PREFLIGHT_PASSED" if passed else "PREFLIGHT_FAILED"
+            )
+        return passed
 
     def assess():
+        if record["preflightOnly"]:
+            return diagnose()
         record["evidence"] = collect(bound, manifest, record)
-        record["acceptance"] = assess_window(bound, record["evidence"])
+        record["acceptance"] = assess_window(
+            bound,
+            record["evidence"],
+            reference=record.get("reference"),
+            stage=getattr(args, "stage", None),
+        )
+        return (
+            record["executionStatus"] == "MEASURED" and record["acceptance"]["accepted"]
+        )
 
+    # First persist the actual observations with cleanup pending. Only the
+    # second verdict may claim that the conclusion and private cleanup exist.
     assess()
     save(conclusion, public_record(record))
-    record["cleanup"]["conclusionPersisted"] = True
+    cleanup["conclusionPersisted"] = True
     if clean:
-        for name in ("inputs", "linux-client", "peer-core-files", "proxy-owner"):
+        # Private inputs must go before the final verdict. Preserve bounded
+        # process diagnostics for a failed run and remove them with a PASS.
+        if (root / "linux-client").is_symlink():
+            raise ValueError("private Linux client path changed into a symlink")
+        for log in ("linux-compound-client.log", "vole-process"):
+            source = root / "linux-client" / log
+            if source.exists() and not source.is_symlink():
+                source.rename(root / log)
+        for name in (
+            "inputs",
+            "linux-client",
+            "peer-core-files",
+            "proxy-owner",
+            mac_full_runtime.REFERENCE_DIRECTORY,
+        ):
             path = root / name
             if path.is_symlink():
                 raise ValueError("private Linux cleanup target changed into a symlink")
             if path.exists():
                 shutil.rmtree(path)
-        record["cleanup"]["privateMaterialsRemoved"] = True
-    assess()
+        cleanup["privateMaterialsRemoved"] = True
+    passed = assess()
+    record["formalGatePassed"] = not record["preflightOnly"] and passed
     save(conclusion, public_record(record))
-    if record["executionStatus"] == "MEASURED" and record["acceptance"]["accepted"]:
+    if passed:
         shutil.rmtree(root)
     else:
         _save_private(root / "run-report.json", record)
 
 
 def run_window(root, args, profile, mode, *, core, driver, origin):
-    root.mkdir(mode=0o700)
     ports = list(validate_profile_ports(profile))
     core_binary, driver_binary = _artifact(core), _artifact(driver)
+    router_image = getattr(args, "router_image", None)
+    packet_path = OPENWRT_PACKET_PATH if router_image else LINUX_PACKET_PATH
+    preflight = getattr(args, "preflight_only", False)
+    reference_build = (
+        None if preflight else getattr(args, "reference_build_record", None)
+    )
+    root.mkdir(mode=0o700)
     record = {
         "schemaVersion": 1,
         "profileID": profile.name,
         "processingMode": mode,
-        "preflightOnly": False,
+        "preflightOnly": preflight,
         "networkExecuted": False,
         "executionStatus": "ERROR",
         "candidatePorts": ports,
@@ -248,19 +447,17 @@ def run_window(root, args, profile, mode, *, core, driver, origin):
         else {},
         "build": {
             "verified": True,
-            "diagnosticOnly": False,
+            "diagnosticOnly": preflight,
             "recordSHA256": sha256(args.core_build),
             "record": core
             | {
-                "joined": True,
+                "joined": core["builderJoinedBeforeLoad"]
+                and driver["builderJoinedBeforeLoad"],
                 "httpDiagnostics": False,
                 "diagnosticSymbols": False,
                 "h2Source": driver["h2Source"],
                 "sharedSources": driver["sharedSources"],
-                "fixtureSources": {
-                    "src/" + name: checksum
-                    for name, checksum in driver["sharedSources"].items()
-                },
+                "fixtureSources": driver["fixtureSources"],
             },
         },
     }
@@ -270,30 +467,22 @@ def run_window(root, args, profile, mode, *, core, driver, origin):
         with ExitStack() as stack:
             origins = tuple(
                 stack.enter_context(
-                    mac_full_runtime.Origin(
-                        root, args.image, branch, origin, apple_container=True
-                    )
+                    mac_full_runtime.Origin(root, args.image, branch, origin)
                 )
                 for branch in ("hit", "miss")
             )
             record["origins"] = {item.branch: item.record for item in origins}
             addresses = {item.branch: item.guest.ipv4 for item in origins}
-            guest = stack.enter_context(
-                LinuxGuest(root, args.image, role="full-vole-compound")
-            )
-            install_tools(guest, toolchain=False)
-            expected = dict.fromkeys(addresses, guest.ipv4)
             peer = None
             if profile.name != "direct":
                 executables = macos_ne_proxy.required_executables(
-                    profile, args.peer_inventory, apple_container=True
+                    profile, args.peer_inventory
                 )
                 peer = stack.enter_context(
                     macos_ne_proxy.serving(
                         root,
                         profile,
                         tuple(item.guest for item in origins),
-                        vm_config=None,
                         container_image=args.image,
                         peer_artifacts=args.peer_artifacts,
                         peer_artifact_inventory=args.peer_inventory,
@@ -303,62 +492,152 @@ def run_window(root, args, profile, mode, *, core, driver, origin):
                         record=record["peer"],
                     )
                 )
-                expected = peer["originSources"]
-            prepared = mac_full_inputs.prepare(
-                root / "inputs",
-                args.source,
-                profile,
-                mode,
-                assets=args.assets,
-                revision=args.revision,
-                origin_ipv4=addresses,
-                expected_origin_source_ipv4=expected,
-                proxy_node=peer["node"] if peer else None,
-                proxy_endpoint_ipv4=peer["peerIPv4"] if peer else None,
-                dns_upstream=(addresses["hit"], mac_full_inputs.DEFAULT_PORTS["dns"]),
-                packet_path=LINUX_PACKET_PATH,
-                linux_dns_source_ipv4=guest.ipv4,
+            # Reserve a source before freezing DNS. The reference remains idle
+            # unless the primary guest joins with a sealed performance failure.
+            reference_receipt = None
+            if reference_build is not None:
+                reference_stack = stack.enter_context(ExitStack())
+                reference_guest = LinuxGuest(root, args.image, role="full-reference")
+                record["referenceReservation"] = reference_guest.record
+                reference_stack.enter_context(reference_guest)
+                reference_ids = new_reference_ids()
+                reference_receipt = {
+                    "run_id": reference_ids[0],
+                    "nonce": reference_dns_nonce(*reference_ids),
+                    "source_ipv4": reference_guest.ipv4,
+                    "result_path": "/run/benchmark/dns-reference-result.json",
+                }
+            guest = LinuxGuest(
+                root,
+                router_image or args.image,
+                role="openwrt-client" if router_image else "full-vole-compound",
             )
-            record["preparation"] = prepared
-            manifest = _json(root / "inputs/manifest.json")
-            for item in origins:
-                item.start(prepared, manifest)
-                item.observe("before")
-            job, mount = _stage_client(root, manifest, core_binary, driver_binary)
+            with guest:
+                if not router_image:
+                    install_tools(guest, toolchain=False)
+                expected = (
+                    peer["originSources"]
+                    if peer
+                    else dict.fromkeys(addresses, guest.ipv4)
+                )
+                prepared = mac_full_inputs.prepare(
+                    root / "inputs",
+                    args.source,
+                    profile,
+                    mode,
+                    assets=args.assets,
+                    revision=args.revision,
+                    origin_ipv4=addresses,
+                    expected_origin_source_ipv4=expected,
+                    proxy_node=peer["node"] if peer else None,
+                    proxy_endpoint_ipv4=peer["peerIPv4"] if peer else None,
+                    dns_upstream=(
+                        addresses["hit"],
+                        mac_full_inputs.DEFAULT_PORTS["dns"],
+                    ),
+                    packet_path=packet_path,
+                    linux_dns_source_ipv4=guest.ipv4,
+                    reference_pressure_receipt=reference_receipt,
+                    group_id=getattr(args, "group_id", 1),
+                    execution_round=getattr(args, "execution_round", None),
+                    preflight_only=preflight,
+                )
+                record["preparation"] = prepared
+                record["workloadVersion"] = prepared["workloadVersion"]
+                manifest = _json(root / "inputs/manifest.json")
+                for item in origins:
+                    item.start(prepared, manifest)
+                    item.observe("before")
+                job, mount = _stage_client(root, manifest, core_binary, driver_binary)
+                verify_inputs(root / "inputs", prepared)
+                record["inputVerification"]["before"] = True
+                if (
+                    observe_peer_window(peer, manifest, "before", kind="linux")[
+                        "verified"
+                    ]
+                    is not True
+                ):
+                    raise ValueError(
+                        "proxy owner identity changed before Vole measurement"
+                    )
+                record["networkExecuted"] = True
+                try:
+                    guest.python(
+                        "--guest-job",
+                        mount,
+                        root / "guest-run.log",
+                        module="container_benchmark.linux_compound_guest",
+                        timeout=220,
+                    )
+                except subprocess.CalledProcessError as error:
+                    record["linuxGuestExitCode"] = error.returncode
+                finally:
+                    report_path = job / "linux-guest-report.json"
+                    if report_path.is_file():
+                        record["linuxGuest"] = _json(report_path)
+                    after = observe_peer_window(peer, manifest, "after", kind="linux")
+                    record["peer"]["identityVerified"] = after["verified"]
+                for item in origins:
+                    item.observe("after")
+            record["linuxGuestJoined"] = guest.record.get("joined") is True
+            record["environment"] = {
+                "architecture": "x86_64" if architecture() == "amd64" else "arm64",
+                "hostIdentity": digest(platform.node()),
+                "image": guest.image,
+                "queueIdentity": {
+                    "client": "isolated-lan" if router_image else "kernel-sockets",
+                    "mtu": guest.record.get("mtu"),
+                    "txqueuelen": 4096,
+                },
+                "environmentIdentity": digest(
+                    {
+                        "image": guest.image,
+                        "servers": args.image,
+                        "kernel": guest.record.get("kernel_release"),
+                    }
+                ),
+                "linuxGuest": guest.record,
+            }
+            if after["verified"] is not True:
+                raise ValueError("proxy owner identity changed during Vole measurement")
             verify_inputs(root / "inputs", prepared)
-            record["inputVerification"]["before"] = True
-            if observe_peer_window(peer, manifest, "before")["verified"] is not True:
-                raise ValueError(
-                    "proxy owner identity changed before Linux measurement"
+            execution = record["linuxGuest"]["execution"]
+            if execution.get("pluginSHA256") != prepared["httpPluginSHA256"]:
+                if record["linuxGuest"].get("errorKind"):
+                    raise RuntimeError(
+                        f"guest failed at {record['linuxGuest'].get('errorStage')}"
+                    )
+                raise ValueError("Vole did not receive the frozen shared plugin")
+            record["inputVerification"]["after"] = True
+            if reference_build is not None:
+                linux_reference_pair.maybe_run_reference(
+                    root,
+                    manifest,
+                    prepared,
+                    record,
+                    peer,
+                    guest=reference_guest,
+                    reference_stack=reference_stack,
+                    reference_ids=reference_ids,
+                    build=reference_build,
+                    core_sha=core["binarySHA256"],
                 )
-            record["networkExecuted"] = True
-            try:
-                guest.python(
-                    "--guest-job",
-                    mount,
-                    root / "guest-run.log",
-                    module="container_benchmark.linux_compound_guest",
-                    timeout=220,
-                )
-            except subprocess.CalledProcessError as error:
-                record["linuxGuestExitCode"] = error.returncode
-            finally:
-                report_path = job / "linux-guest-report.json"
-                if report_path.is_file():
-                    record["linuxGuest"] = _json(report_path)
-                observe_peer_window(peer, manifest, "after")
-            for item in origins:
-                item.observe("after")
-        receipt_path = root / "dns-origin-result.json"
-        if receipt_path.is_file():
-            record["linuxDNSOrigin"] = _bounded_json(receipt_path, limit=16384)
-        verify_inputs(root / "inputs", prepared)
-        if record["linuxGuest"]["execution"].get("pluginSHA256") != prepared.get(
-            "httpPluginSHA256"
+            elif preflight:
+                record["referenceStatus"] = "NOT_RUN_FINITE_PREFLIGHT_NOT_ELIGIBLE"
+            else:
+                record["referenceStatus"] = "NOT_RUN_REFERENCE_BUILD_UNAVAILABLE"
+        for name, key in (
+            ("dns-origin-result.json", "linuxDNSOrigin"),
+            ("dns-reference-result.json", "linuxReferenceDNSOrigin"),
         ):
-            raise ValueError("Linux Core did not receive the frozen shared plugin")
-        record["inputVerification"]["after"] = True
-        if record["linuxGuest"].get("status") == "GUEST_MEASURED":
+            if (root / name).is_file():
+                record[key] = _bounded_json(root / name, limit=16384)
+        verify_inputs(root / "inputs", prepared)
+        if preflight:
+            record["executionStatus"] = "PREFLIGHT_FAILED"
+        elif record["linuxGuest"].get("status") == "GUEST_MEASURED" and not record.get(
+            "linuxGuestExitCode"
+        ):
             record["executionStatus"] = "MEASURED"
     except (
         OSError,
@@ -367,75 +646,86 @@ def run_window(root, args, profile, mode, *, core, driver, origin):
         KeyError,
         subprocess.SubprocessError,
     ) as error:
+        record["inputVerification"]["after"] = False
         record["errorKind"] = type(error).__name__
         record["errorMessage"] = redact(str(error))[:512]
     finally:
         if guest is not None:
             record["linuxGuestJoined"] = guest.record.get("joined") is True
-            record["environment"] = {
-                "architecture": "x86_64" if architecture() == "amd64" else "arm64",
-                "hostIdentity": digest(platform.node()),
-                "queueIdentity": {
-                    "client": "kernel-sockets",
-                    "mtu": 1500,
-                    "txqueuelen": 4096,
-                },
-                "environmentIdentity": digest(
-                    {"image": args.image, "kernel": guest.record.get("kernel_release")}
-                ),
-                "linuxGuest": guest.record,
-            }
+            record.setdefault(
+                "environment", {"image": guest.image, "linuxGuest": guest.record}
+            )
         _finalize_window(root, args, record, prepared, manifest, core["binarySHA256"])
     return record
 
 
-def main(argv=None):
+def execute(args, plan, rows, options):
+    from .matrix import execute_queue
+    from .openwrt_build import build_musl
+    from .openwrt_link import probe
+
+    router = args.platform == "openwrt-25"
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--list", action="store_true")
-    parser.add_argument("--build", choices=("core", "driver", "origin", "all"))
-    parser.add_argument("--mode", choices=PROCESSING_MODES)
-    parser.add_argument("--profile", default="direct")
-    parser.add_argument("--source", metavar="vole=PATH")
-    parser.add_argument("--image")
+    parser.add_argument("--source", metavar="vole=PATH", required=True)
+    parser.add_argument(
+        "--build", choices=("core", "driver", "origin", "reference", "all")
+    )
+    parser.add_argument("--image", required=True)
+    parser.add_argument("--router-image")
+    parser.add_argument("--check-link", action="store_true")
     parser.add_argument("--revision")
     for flag in (
-        "root",
         "assets",
         "core-build",
         "driver-build",
         "origin-build",
+        "reference-build",
         "peer-artifacts",
+        "musl-toolchain",
     ):
         parser.add_argument("--" + flag, type=Path)
-    args = parser.parse_args(argv)
-    if args.list:
-        print(json.dumps(build_plan(packet_path=LINUX_PACKET_PATH), indent=2))
-        return 0
+    args = parser.parse_args(options, namespace=args)
+    if not args.source.startswith("vole=") or not args.root:
+        parser.error("supply --source vole=PATH and --root")
+    if bool(args.router_image) != router and not (router and args.build):
+        parser.error("use --router-image only with OpenWrt")
+    if args.check_link and not router:
+        parser.error("the LAN probe requires an OpenWrt router")
     if (
-        not args.source
-        or not args.source.startswith("vole=")
-        or not args.root
-        or not args.image
+        not args.build
+        and not args.check_link
+        and not (args.profile or args.group or args.round or args.all_rounds)
     ):
-        parser.error("execution requires --source vole=PATH, --root and --image")
+        parser.error("select a profile, group, round or --all-rounds")
     args.source = Path(args.source.removeprefix("vole=")).resolve(strict=True)
     root = mac_full_runtime._run_root(args.root)
     source = source_identity(args.source)
     benchmark = source_identity(BENCHMARK_ROOT)
     if source["dirty"] or benchmark["dirty"]:
-        raise ValueError("formal Linux compound runs require frozen clean sources")
+        raise ValueError("formal runs require clean, frozen Core and benchmark sources")
     root.mkdir(mode=0o700, parents=True)
     (root / ".owned-session").write_text(str(os.getpid()))
     ownership.initialize(root)
-    os.environ.update(
-        BENCHMARK_SESSION_ACTIVE="1",
-        BENCHMARK_WORK_DIR=str(root),
-        BENCHMARK_CACHE_FREEZE="1",
-    )
+    env = {
+        "BENCHMARK_SESSION_ACTIVE": "1",
+        "BENCHMARK_WORK_DIR": str(root),
+        "BENCHMARK_CACHE_FREEZE": "0" if args.build else "1",
+    }
+    previous = {key: os.environ.get(key) for key in env}
+    os.environ.update(env)
     try:
         if args.build:
             if args.build in ("core", "all"):
-                build_core(root / "core", args.image, args.source)
+                if router:
+                    if not args.musl_toolchain:
+                        parser.error(
+                            "supply an ARM64 rust:1-alpine OCI --musl-toolchain"
+                        )
+                    build_musl(
+                        root / "core", args.image, args.source, args.musl_toolchain
+                    )
+                else:
+                    build_core(root / "core", args.image, args.source)
             if args.build in ("driver", "all"):
                 build_reference(
                     root / "driver",
@@ -443,8 +733,14 @@ def main(argv=None):
                     source=args.source,
                     driver_feature="linux-vole",
                 )
+            if args.build in ("reference", "all"):
+                build_reference(root / "reference", args.image, source=args.source)
             if args.build in ("origin", "all"):
                 mac_full_runtime.build_origin(root / "origin", args.image)
+            return 0
+        if args.check_link:
+            rates = probe(root / "lan", args.image, args.router_image)
+            print(json.dumps({k: rates[k] for k in ("upMbps", "downMbps")}))
             return 0
         if not all(
             (
@@ -453,38 +749,42 @@ def main(argv=None):
                 args.core_build,
                 args.driver_build,
                 args.origin_build,
+                args.preflight_only or args.reference_build,
             )
         ):
             parser.error(
-                "measurement requires fixed GeoData and three joined build records"
+                "supply frozen GeoData, Core, driver, origin and reference builds"
             )
         args.assets = args.assets.resolve(strict=True)
         core, driver, origin = map(
             _json, (args.core_build, args.driver_build, args.origin_build)
         )
         if (
-            core.get("kind") != "linux-compound-vole-cli"
+            core.get("kind")
+            != ("openwrt-musl-vole-cli" if router else "linux-compound-vole-cli")
             or core.get("source") != source
             or core.get("image") != args.image
             or driver.get("source") != source
             or driver.get("executionDriver") != "linux-vole"
-            or shared_sources(FIXTURE_ROOT / "mac_http/src")
+            or shared_sources(FIXTURE_ROOT / "native_load_generator/src")
             != driver.get("sharedSources")
-            or source_files(FIXTURE_ROOT / "mac_full_reference")
+            or source_files(FIXTURE_ROOT / "native_load_generator")
             != driver.get("fixtureSources")
             or source_files(FIXTURE_ROOT / "mac_full_origin") != origin.get("sources")
         ):
-            raise ValueError(
-                "Linux Core, driver and origin require their exact frozen sources"
-            )
-        _artifact(origin)
+            raise ValueError("Core, driver or origin has changed since the build")
+        for record in (core, driver, origin):
+            _artifact(record)
+        args.reference_build_record = (
+            _json(args.reference_build) if args.reference_build else None
+        )
+        if args.reference_build_record:
+            _artifact(args.reference_build_record)
+        if args.stage:
+            if len(rows) != 1 or args.preflight_only:
+                parser.error("select one measured window for a production candidate")
+            args.stage = _json(args.stage)
         profiles = catalogue()
-        if args.profile not in profiles or (
-            args.profile != "direct" and args.peer_artifacts is None
-        ):
-            parser.error(
-                "choose a known profile with isolated peer artifacts when needed"
-            )
         args.peer_inventory = (
             macos_ne_proxy.artifact_inventory(args.peer_artifacts)
             if args.peer_artifacts
@@ -492,51 +792,56 @@ def main(argv=None):
         )
         args.conclusions = BENCHMARK_ROOT / "conclusions" / root.name
         args.conclusions.mkdir(mode=0o700, parents=True, exist_ok=False)
-        summary = []
-        for mode in (args.mode,) if args.mode else PROCESSING_MODES:
+        frozen = {
+            "source": source,
+            "core": core["binarySHA256"],
+            "driver": driver["binarySHA256"],
+            "origin": origin["binarySHA256"],
+            "image": args.image,
+            "router": args.router_image,
+            "revision": args.revision,
+            "benchmark": benchmark["tree"],
+            "reference": (args.reference_build_record or {}).get("binarySHA256"),
+        }
+
+        def bind(w):
+            profile = profiles[w["profileID"]]
+            peers = (
+                macos_ne_proxy.required_executables(profile, args.peer_inventory)
+                if profile.name != "direct"
+                else {}
+            )
+            return digest(frozen | {"peers": peers})
+
+        def run(w, name, preflight):
             if (
                 source_identity(args.source) != source
                 or source_identity(BENCHMARK_ROOT) != benchmark
             ):
-                raise ValueError(
-                    "frozen Linux compound sources changed between windows"
-                )
+                raise ValueError("frozen sources changed between windows")
+            launch = argparse.Namespace(**vars(args))
+            launch.preflight_only = preflight
+            launch.group_id = w["groupID"]
+            launch.execution_round = w["executionRound"]
             record = run_window(
-                root / mode,
-                args,
-                profiles[args.profile],
-                mode,
+                root / name,
+                launch,
+                profiles[w["profileID"]],
+                w["processingMode"],
                 core=core,
                 driver=driver,
                 origin=origin,
             )
-            summary.append(
-                {
-                    "processingMode": mode,
-                    "executionStatus": record["executionStatus"],
-                    "acceptance": record.get("acceptance"),
-                }
-            )
-            save(root / "summary.json", summary)
-        return (
-            0
-            if all(
-                row["executionStatus"] == "MEASURED"
-                and row["acceptance"]
-                and row["acceptance"].get("accepted") is True
-                for row in summary
-            )
-            else 1
-        )
+            return record, args.conclusions / (name + ".json")
+
+        return execute_queue(args, plan, rows, run, bind)
     finally:
-        if ownership.cleanup(root):
-            raise RuntimeError("Linux compound owned cleanup incomplete")
-
-
-if __name__ == "__main__":
-
-    def stop(*_):
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, stop)
-    sys.exit(main())
+        try:
+            if ownership.cleanup(root):
+                raise RuntimeError("owned resource cleanup incomplete")
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value

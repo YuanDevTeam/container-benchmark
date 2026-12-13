@@ -16,9 +16,10 @@ from .mac_full_plan import (
     ANDROID_PACKET_PATH,
     BUILD_IDENTITY_FIELDS,
     HTTP_FAMILIES,
-    LINUX_PACKET_PATH,
+    LINUX_PATHS,
     MAX_PRODUCTION_CANDIDATES,
     MEMORY_LIMIT_BYTES,
+    OPENWRT_PACKET_PATH,
     UDP_PAYLOAD_BYTES,
     WINDOWS_PACKET_PATH,
     WORKLOAD_VERSION,
@@ -36,10 +37,8 @@ LINUX_REFERENCE_TYPE = "linux-real-tun-protocol-path-v1"
 RAW_DELIVERY_POLICY = "mihomo-raw-delivery-v1"
 ACTUAL_IO_QUALIFICATION = "mihomo-actual-io-v1"
 RELATIVE_REFERENCE_TOLERANCE = 0.40
-WINDOWS_THROUGHPUT_ONLY_CANDIDATES = 10
-WINDOWS_THROUGHPUT_ONLY_POLICY = (
-    f"windows-{WINDOWS_THROUGHPUT_ONLY_CANDIDATES}-throughput-only-v1"
-)
+THROUGHPUT_ONLY_CANDIDATES = 10
+THROUGHPUT_ONLY_POLICY = f"matrix-{THROUGHPUT_ONLY_CANDIDATES}-throughput-only-v1"
 REFERENCE_PLATFORM_FIELDS = (
     "hostIdentity",
     "architecture",
@@ -556,9 +555,7 @@ def _performance(metrics, manifest, minimum, maximum_loss):
 
 
 def automatic_relative_min_candidates(manifest):
-    if manifest["packetPath"] in (WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH):
-        return WINDOWS_THROUGHPUT_ONLY_CANDIDATES
-    return MAX_PRODUCTION_CANDIDATES
+    return THROUGHPUT_ONLY_CANDIDATES
 
 
 def _eligible_stage(manifest, stage):
@@ -708,7 +705,7 @@ def assess_window(
     gates["ports"] = _ports(manifest, evidence)
     identity = evidence.get("identity", {})
     production_build = _flag(identity, "productionBuild")
-    linux = manifest["packetPath"] == LINUX_PACKET_PATH
+    linux = manifest["packetPath"] in LINUX_PATHS
     windows = manifest["packetPath"] == WINDOWS_PACKET_PATH
     android = manifest["packetPath"] == ANDROID_PACKET_PATH
     input_qualified = gates["input"]["status"] == "PASS" and production_build is True
@@ -731,6 +728,8 @@ def assess_window(
             if android
             else "Windows"
             if windows
+            else "OpenWrt"
+            if manifest["packetPath"] == OPENWRT_PACKET_PATH
             else "Linux"
             if linux
             else "Darwin"
@@ -810,16 +809,8 @@ def assess_window(
             | {"environmentIdentity": stage_environment}
         }
     eligible = _eligible_stage(stage_manifest, stage)
-    if (
-        (windows or android)
-        and eligible
-        and len(stage["attempts"]) >= WINDOWS_THROUGHPUT_ONLY_CANDIDATES
-    ):
-        ref["relativePolicy"] = (
-            "android-10-throughput-only-v1"
-            if android
-            else WINDOWS_THROUGHPUT_ONLY_POLICY
-        )
+    if eligible and len(stage["attempts"]) >= THROUGHPUT_ONLY_CANDIDATES:
+        ref["relativePolicy"] = THROUGHPUT_ONLY_POLICY
         ref["relativeToleranceFraction"] = 0.50
         ref["relativeMinimumMbps"] = (
             min(800, 0.50 * ref["rawGoodputMbps"]) if ref["usable"] else None

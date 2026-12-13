@@ -28,6 +28,8 @@ WEAK_NETWORK = {
 PACKET_PATH = "macos-ne-utun"
 ACCEPTANCE_SCOPE = "macOS Network Extension with real utun"
 LINUX_PACKET_PATH = "linux-real-tun"
+OPENWRT_PACKET_PATH = "openwrt-25-lan-tun"
+LINUX_PATHS = (LINUX_PACKET_PATH, OPENWRT_PACKET_PATH)
 LINUX_ACCEPTANCE_SCOPE = "linux-real-tun-mitm-js-v1"
 ANDROID_PACKET_PATH = "android-vpnservice-real-tun"
 ANDROID_ACCEPTANCE_SCOPE = (
@@ -38,6 +40,7 @@ WINDOWS_ACCEPTANCE_SCOPE = "Windows UWP VPN with native WinRT packet callbacks"
 ACCEPTANCE_SCOPES = {
     PACKET_PATH: ACCEPTANCE_SCOPE,
     LINUX_PACKET_PATH: LINUX_ACCEPTANCE_SCOPE,
+    OPENWRT_PACKET_PATH: "OpenWrt 25 LAN gateway with a Core-owned raw-IP TUN",
     WINDOWS_PACKET_PATH: WINDOWS_ACCEPTANCE_SCOPE,
     ANDROID_PACKET_PATH: ANDROID_ACCEPTANCE_SCOPE,
 }
@@ -287,12 +290,15 @@ def manifest_for_profile(
 
 def build_plan(profiles=None, *, packet_path=PACKET_PATH, weak_network=False) -> dict:
     """Expand the current shared catalogue; importing this module does no work."""
+    from .matrix_schedule import schedule
     from .pressure_catalog import catalogue
     from .pressure_planning import profile_batches, protocol_family
 
-    selected = list(catalogue().values() if profiles is None else profiles)
-    names = [profile.name for profile in selected]
-    if not selected or len(set(names)) != len(names):
+    selected = list(catalogue().values())
+    requested = None if profiles is None else [profile.name for profile in profiles]
+    if requested is not None and (
+        not requested or len(set(requested)) != len(requested)
+    ):
         raise ValueError("plan requires a nonempty unique profile selection")
     groups, manifests = [], []
     for group_id, profiles_in_group in enumerate(
@@ -319,27 +325,20 @@ def build_plan(profiles=None, *, packet_path=PACKET_PATH, weak_network=False) ->
                 "windowIDs": [row["windowID"] for row in group_windows],
             }
         )
-    rounds = [
-        {
-            "executionRound": offset // GROUPS_PER_ROUND + 1,
-            "groupIDs": [g["groupID"] for g in groups[offset : offset + 5]],
-            "windowIDs": [
-                key
-                for group in groups[offset : offset + 5]
-                for key in group["windowIDs"]
-            ],
-        }
-        for offset in range(0, len(groups), GROUPS_PER_ROUND)
-    ]
+    groups, manifests, rounds = schedule(groups, manifests, packet_path, requested)
     return {
         "schemaVersion": SCHEMA_VERSION,
         "status": "PLAN_ONLY_NOT_EXECUTED",
         "workloadVersion": WEAK_WORKLOAD_VERSION if weak_network else WORKLOAD_VERSION,
+        "scheduleVersion": "matrix-v1",
         "counts": {
-            "profilesIncludingDirect": len(selected),
-            "proxyProfiles": sum(p.name != "direct" for p in selected),
-            "udpCapableIncludingDirect": sum("udp" in p.modes for p in selected),
-            "tcpOnly": sum("udp" not in p.modes for p in selected),
+            "profilesIncludingDirect": len(manifests) // 2,
+            "proxyProfiles": sum(r["profileID"] != "direct" for r in manifests) // 2,
+            "udpCapableIncludingDirect": sum(
+                r["workload"]["udpApplicable"] for r in manifests
+            )
+            // 2,
+            "tcpOnly": sum(not r["workload"]["udpApplicable"] for r in manifests) // 2,
             "physicalPrimaryWindows": len(manifests),
             "groups": len(groups),
             "executionRounds": len(rounds),

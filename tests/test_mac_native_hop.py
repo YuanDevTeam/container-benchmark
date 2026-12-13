@@ -26,7 +26,7 @@ class NativeHopProofTests(unittest.TestCase):
     def test_mac_counters_use_the_owned_profile_guest(self):
         name = "hysteria2-native-hop"
         guest = SimpleNamespace(root=Path("/pressure-peers/profiles") / name)
-        owner = SimpleNamespace(apple_container=True, root=guest.root, guest=guest)
+        owner = SimpleNamespace(root=guest.root, guest=guest)
         peer = {"_identityOwner": owner, "_identityRecord": {}}
         profile = SimpleNamespace(name=name, case={"id": name})
         identity = {

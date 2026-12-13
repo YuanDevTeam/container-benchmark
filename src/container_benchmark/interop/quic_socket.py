@@ -28,8 +28,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ..paths import FIXTURE_ROOT
-from ..server_vm import watch_server_files
-from ..server_vm_source import interop_source
 from . import mihomo_interop as reference
 from . import quic_socket_oracle as oracle
 from .mihomo_lab import (
@@ -1033,9 +1031,9 @@ def _run(source, binary, output, chosen, report):
                 fixture = {
                     "peer4": server.ipv4,
                     "peer6": server.ipv6,
-                    "consumer4": interop_source(client, server, report),
+                    "consumer4": client.ipv4,
                     "consumer6": (
-                        interop_source(client, server, report, family=6)
+                        client.ipv6
                         if any(CASES[name]["family"] == 6 for name in chosen)
                         else client.ipv6
                     ),
@@ -1086,7 +1084,6 @@ def _run(source, binary, output, chosen, report):
                     MODULE,
                 ]
                 with (
-                    watch_server_files(server, "d05-peer-ready.json"),
                     ThreadPoolExecutor(max_workers=1) as worker,
                 ):
                     pending = worker.submit(

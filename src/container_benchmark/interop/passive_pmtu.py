@@ -391,8 +391,7 @@ def exchange(probe, tun, origin, witness, mtu):
 
 
 def guest(root):
-    from ..tun_workload import RealTunWorkload
-    from .h3_pressure import validate_tun_result
+    from ..tun_workload import RealTunWorkload, validate_tun_result
 
     if sys.platform != "linux" or os.environ.get("VOLE_INTEROP_ISOLATED") != "1":
         raise RuntimeError("passive PMTU requires the owned Linux consumer")

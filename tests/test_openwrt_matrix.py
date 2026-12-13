@@ -1,0 +1,113 @@
+"""OpenWrt matrix selection, packet path and restart boundaries."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from container_benchmark.inputs import save
+from container_benchmark.mac_full_acceptance import automatic_relative_min_candidates
+from container_benchmark.mac_full_collect import _linux_tun_verified
+from container_benchmark.mac_full_plan import (
+    OPENWRT_PACKET_PATH,
+    build_plan,
+    validate_manifest,
+)
+from container_benchmark.matrix import _checkpoint, execute_queue
+from container_benchmark.port_budget import validate_profile_ports
+from container_benchmark.pressure_catalog import catalogue
+
+
+class RouterMatrix(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.plan = build_plan(packet_path=OPENWRT_PACKET_PATH)
+
+    def test_all_profiles_including_mptcp_and_brutal(self):
+        rows = self.plan["windows"]
+        profiles = catalogue()
+        self.assertEqual(len(rows), 350)
+        self.assertEqual(len(self.plan["rounds"]), 15)
+        self.assertEqual(len(self.plan["groups"]), 37)
+        self.assertEqual(
+            {row["windowID"] for row in rows},
+            {f"{key}::{mode}" for key in profiles for mode in ("js", "mixed")},
+        )
+        self.assertTrue(all(r["readiness"] == "runnable" for r in self.plan["rounds"]))
+        self.assertEqual(len(self.plan["rounds"][12]["windowIDs"]), 4)
+        for row in rows:
+            validate_manifest(row)
+            self.assertLessEqual(
+                len(validate_profile_ports(profiles[row["profileID"]])), 50
+            )
+            self.assertEqual(automatic_relative_min_candidates(row), 10)
+            self.assertEqual(row["workload"]["rateMbps"], 1000)
+            self.assertEqual(row["workload"]["dns"]["qps"], 1000)
+            self.assertEqual(row["policy"]["minimumEffectiveMbps"], 800)
+            self.assertEqual(row["policy"]["maximumWeightedUDPLoss"], 0.01)
+
+    def test_tun_requires_both_forwarding_directions_and_owner(self):
+        tun = dict(
+            kind=OPENWRT_PACKET_PATH,
+            tunFlags=0x1001,
+            tunFDs=[7],
+            routerPID=45,
+            verification=True,
+            fwForwardPackets=[1, 1, 10, 8],
+            host_tun_preserved=True,
+            routes_preserved=True,
+            traffic_seen=True,
+            packet_deltas=dict(
+                rx_packets=8, tx_packets=10, rx_bytes=1024, tx_bytes=1278
+            ),
+        )
+        run = dict(
+            packetPath=OPENWRT_PACKET_PATH,
+            routerTunVerified=True,
+            routerTun=dict(verified=True, fds=[7], pid=45),
+        )
+        self.assertTrue(_linux_tun_verified(tun, run, 45))
+        self.assertFalse(_linux_tun_verified(tun, run, 46))
+        self.assertFalse(
+            _linux_tun_verified(tun | {"fwForwardPackets": [1, 1, 10, 0]}, run, 45)
+        )
+
+    def test_resume_only_keeps_unmodified_passed_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            args = SimpleNamespace(
+                platform="openwrt-25",
+                weak=False,
+                stage=None,
+                resume=None,
+                conclusions=out,
+                preflight_only=False,
+                retest_passed=False,
+            )
+            calls = []
+
+            def run(row, label, check):
+                calls.append(label)
+                report = {
+                    "windowID": row["windowID"],
+                    "preflightOnly": check,
+                    "executionStatus": "PREFLIGHT_PASSED" if check else "MEASURED",
+                    "diagnosticCheck": {"passed": check},
+                    "acceptance": {"accepted": not check},
+                }
+                path = out / (label + ".json")
+                save(path, report)
+                return report, path
+
+            def run_next():
+                return execute_queue(
+                    args, self.plan, self.plan["windows"][:2], run, lambda w: "frozen"
+                )
+
+            self.assertEqual(run_next(), 0)
+            args.resume = out / "checkpoint.json"
+            self.assertEqual(run_next(), 0)
+            self.assertEqual(len(calls), 3)
+            save(out / (calls[-1] + ".json"), {})
+            with self.assertRaises(ValueError):
+                _checkpoint(args, self.plan)

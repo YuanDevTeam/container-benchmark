@@ -1,0 +1,22 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <application android:label="Vole Matrix Test" android:allowBackup="false"
+        android:usesCleartextTraffic="true">
+        <!-- Only adb shell can request execution of a privately staged window. -->
+        <activity android:name=".MatrixActivity" android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"/>
+        <service android:name=".MatrixVpnService" android:process=":vpn"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:foregroundServiceType="specialUse" android:exported="false">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Foreground Vole test package VPN during a bounded benchmark"/>
+            <intent-filter>
+                <action android:name="android.net.VpnService"/>
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

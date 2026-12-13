@@ -20,7 +20,6 @@ import threading
 import time
 from pathlib import Path
 
-from ..server_vm import watch_server_files
 from . import config_apply as apply
 from . import controller_streams as controller
 from . import mihomo_interop as reference
@@ -314,8 +313,7 @@ def require_asset(data, expected):
 
 
 def guest(root):
-    from ..tun_workload import RealTunWorkload
-    from .h3_pressure import validate_tun_result
+    from ..tun_workload import RealTunWorkload, validate_tun_result
 
     if sys.platform != "linux" or os.environ.get("VOLE_INTEROP_ISOLATED") != "1":
         raise RuntimeError("owned Linux maintenance consumer required")
@@ -451,7 +449,6 @@ def guest(root):
 
 
 def run(source, binary, output):
-    from ..server_vm_source import interop_source
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
 
     report = {"status": "ERROR", "scope": "active maintenance, real TUN, no pressure"}
@@ -486,7 +483,7 @@ def run(source, binary, output):
                     {
                         "origin": peer.ipv4,
                         "consumer": consumer.ipv4,
-                        "source": interop_source(consumer, peer, report),
+                        "source": consumer.ipv4,
                         "control_token": secrets.token_urlsafe(),
                         "assets": report["assets"],
                     },
@@ -525,8 +522,7 @@ def run(source, binary, output):
                     )
                 for port in (24500, HTTP_PORT):
                     reference._wait_tcp(peer.ipv4, port)
-                with watch_server_files(peer, "maintenance-dns.ready"):
-                    wait_for(lambda: (root / "maintenance-dns.ready").is_file())
+                wait_for(lambda: (root / "maintenance-dns.ready").is_file())
                 consumer.execute(
                     [
                         "env",

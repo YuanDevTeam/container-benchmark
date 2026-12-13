@@ -300,3 +300,31 @@ def dns_answers(query, response):
     if position != len(response):
         raise ValueError("TUN DNS trailing bytes")
     return answers
+
+
+def validate_tun_result(result):
+    """Require actual bidirectional TUN traffic and its owning host cleanup."""
+    tun = result.get("tun")
+    if (
+        result.get("inbound") != "linux-real-tun"
+        or not isinstance(tun, dict)
+        or tun.get("kind") != "linux-real-tun"
+        or any(
+            tun.get(key) is not True
+            for key in (
+                "cleanup",
+                "host_tun_preserved",
+                "routes_preserved",
+                "traffic_seen",
+            )
+        )
+    ):
+        raise ValueError("real TUN traffic, host profile or cleanup witness differs")
+    delta = tun.get("packet_deltas")
+    if not isinstance(delta, dict) or any(
+        type(delta.get(direction + "_" + metric)) is not int
+        or delta[direction + "_" + metric] <= 0
+        for direction in ("rx", "tx")
+        for metric in ("packets", "bytes")
+    ):
+        raise ValueError("real TUN bidirectional packet/byte counters required")

@@ -13,11 +13,14 @@ from copy import deepcopy
 
 from .mac_full_plan import (
     ACTIVE_SECONDS,
+    ANDROID_PACKET_PATH,
     BUILD_IDENTITY_FIELDS,
     COMPARISON_CONTEXT_FIELDS,
     DRAIN_SECONDS,
     HTTP_FAMILIES,
     LINUX_PACKET_PATH,
+    LINUX_PATHS,
+    OPENWRT_PACKET_PATH,
     PACKET_PATH,
     UDP_PAYLOAD_BYTES,
     WINDOWS_PACKET_PATH,
@@ -95,15 +98,38 @@ def _linux_tun_verified(tun, execution, pid):
         return None
     flags = _mapping(tun.get("fd_before")).get("iff_flags_actual")
     counters = _mapping(tun.get("packet_deltas"))
-    borrowed = _mapping(execution.get("borrowedTunFD"))
-    fd = borrowed.get("fd")
-    return _all(
-        [
+    if execution.get("packetPath") == OPENWRT_PACKET_PATH:
+        router = _mapping(execution.get("routerTun"))
+        flags = tun.get("tunFlags")
+        fds, counts = tun.get("tunFDs"), tun.get("fwForwardPackets")
+        owner = [
+            _eq(tun.get("kind"), OPENWRT_PACKET_PATH),
+            _flag(execution.get("routerTunVerified")),
+            _flag(router.get("verified")),
+            _flag(tun.get("verification")),
+            _eq(tun.get("routerPID"), pid),
+            _eq(router.get("pid"), pid),
+            _eq(router.get("fds"), fds),
+            isinstance(fds, list)
+            and bool(fds)
+            and all(_count(fd) and fd > 2 for fd in fds),
+            isinstance(counts, list)
+            and len(counts) == 4
+            and all(_positive_count(v) for v in counts),
+        ]
+    else:
+        borrowed = _mapping(execution.get("borrowedTunFD"))
+        fd = borrowed.get("fd")
+        owner = [
             _eq(tun.get("kind"), LINUX_PACKET_PATH),
             _flag(execution.get("borrowedTunFDVerified")),
             _flag(borrowed.get("verified")),
             _eq(borrowed.get("pid"), pid),
             _count(fd) and fd > 2 if fd is not None else None,
+        ]
+    return _all(
+        [
+            *owner,
             _flag(tun.get("host_tun_preserved")),
             _flag(tun.get("routes_preserved")),
             _flag(tun.get("traffic_seen")),
@@ -162,8 +188,7 @@ def _windows_generator_tun(driver, observed):
 
 
 def _windows_origin_joined(origin, driver_manifest, branch):
-    lifecycle = _mapping(origin.get("lifecycle"))
-    process = _mapping(origin.get("process"))
+    lifecycle = _mapping(origin.get("nativeOwnerLifecycle"))
     expected_ipv4 = _mapping(driver_manifest.get("businessOriginIPv4")).get(branch)
     return _all(
         [
@@ -173,11 +198,8 @@ def _windows_origin_joined(origin, driver_manifest, branch):
             is_sha256(origin["binarySHA256"])
             if isinstance(origin.get("binarySHA256"), str)
             else None,
-            _positive_count(origin.get("processID")),
-            _eq(origin.get("processID"), process.get("processID")),
-            _flag(process.get("liveBeforeStop")),
-            _flag(process.get("joined")),
-            _eq(process.get("exitCode"), 0),
+            _flag(_mapping(origin.get("container")).get("joined")),
+            _joined_cleanup(origin.get("serverCleanup"), allow_truncated_logs=True),
             _eq(lifecycle.get("schema_version"), 1),
             _eq(lifecycle.get("run_id"), driver_manifest.get("runID")),
             _flag(lifecycle.get("joined")),
@@ -187,13 +209,17 @@ def _windows_origin_joined(origin, driver_manifest, branch):
     )
 
 
-def _windows_dns_origin(receipt, prepared, manifest, sent):
+def _device_dns_origin(receipt, prepared, manifest, sent):
     carrier = _mapping(prepared.get("dnsCarrier"))
-    upstream = carrier.get("frontAddress")
+    android = manifest.get("path") == ANDROID_PACKET_PATH
+    upstream = carrier.get("backendAddress" if android else "frontAddress")
     address = upstream[0] if isinstance(upstream, list) and len(upstream) == 2 else None
     return _all(
         [
-            _eq(carrier.get("kind"), "wsl-owned-dns-origin-v1"),
+            _eq(
+                carrier.get("kind"),
+                "android-owned-dns-origin-v1" if android else "wsl-owned-dns-origin-v1",
+            ),
             _eq(receipt.get("schemaVersion"), 1),
             # The unchanged shared fixture identifies its own accounting format.
             _eq(receipt.get("kind"), "linux-owned-dns-origin-v1"),
@@ -582,9 +608,7 @@ def bind_window(planmanifest, prepared, build_record, core_binary_sha256, run_re
     supplied = _mapping(run_record.get("comparisonContext"))
     driver = _mapping(
         run_record.get(
-            "linuxGuest"
-            if planmanifest["packetPath"] == LINUX_PACKET_PATH
-            else "driver"
+            "linuxGuest" if planmanifest["packetPath"] in LINUX_PATHS else "driver"
         )
     )
     tun = _mapping(driver.get("tun"))
@@ -1163,6 +1187,13 @@ def _joined_cleanup(cleanup, *, allow_truncated_logs=False):
 def _windows_peer_cleanup(peer):
     environment = _mapping(peer.get("environment"))
     cleanup = _mapping(environment.get("server_cleanup"))
+    if peer.get("container"):
+        return _all(
+            [
+                _flag(_mapping(peer.get("container")).get("joined")),
+                _joined_cleanup(cleanup, allow_truncated_logs=True),
+            ]
+        )
     processes = _rows(cleanup.get("processes"))
     snapshots = _mapping(peer.get("snapshots"))
     before = _rows(_mapping(snapshots.get("before")).get("processes"))
@@ -1301,9 +1332,10 @@ def collect(public_manifest, driver_manifest, run_record):
     validate_manifest(public_manifest)
     driver_manifest, run_record = _mapping(driver_manifest), _mapping(run_record)
     prepared = _mapping(run_record.get("preparation"))
-    linux = public_manifest["packetPath"] == LINUX_PACKET_PATH
+    linux = public_manifest["packetPath"] in LINUX_PATHS
     windows = public_manifest["packetPath"] == WINDOWS_PACKET_PATH
-    uwp = _mapping(run_record.get("windowsUwp")) if windows else {}
+    android = public_manifest["packetPath"] == ANDROID_PACKET_PATH
+    device = _mapping(run_record.get("windowsUwp" if windows else "android"))
     if linux:
         from .mac_full_linux_reference import _routing_checks
 
@@ -1565,10 +1597,10 @@ def collect(public_manifest, driver_manifest, run_record):
         _observe_actual_dns(evidence["dns"], dns)
     relay = _mapping(run_record.get("dnsRelay"))
     direct_route = _mapping(run_record.get("dnsRouteObservation"))
-    windows_dns = _mapping(uwp.get("dns"))
-    windows_dns_verified = (
-        _windows_dns_origin(windows_dns, prepared, driver_manifest, dns.get("sent"))
-        if windows
+    device_dns = _mapping(device.get("dns"))
+    device_dns_verified = (
+        _device_dns_origin(device_dns, prepared, driver_manifest, dns.get("sent"))
+        if windows or android
         else True
     )
     evidence["dns"]["directRouteVerified"] = _all(
@@ -1578,13 +1610,19 @@ def collect(public_manifest, driver_manifest, run_record):
             _flag(direct_route.get("pressureNamesOnly")),
             _flag(relay.get("joined")) if relay else True,
             _flag(relay.get("healthy")) if relay else True,
-            windows_dns_verified,
+            device_dns_verified,
         ]
     )
     if windows:
-        evidence["dns"]["wslOriginReceiptsVerified"] = windows_dns_verified
+        evidence["dns"]["wslOriginReceiptsVerified"] = device_dns_verified
+    if android:
+        evidence["dns"]["androidOriginReceiptsVerified"] = device_dns_verified
     routing = _mapping(driver.get("routing") if linux else run_record.get("routing"))
     targets = _rows(driver_manifest.get("targets"))
+    port_rules = _mapping(driver_manifest.get("portRoutingWitnesses"))
+    branch_origins = {
+        row.get("cnBranch"): row for row in _rows(driver_manifest.get("origins"))
+    }
     witnessed = set()
     udp_definitions = {
         row.get("flow"): row for row in expected_flows if row.get("family") == "udp"
@@ -1604,7 +1642,9 @@ def collect(public_manifest, driver_manifest, run_record):
                 continue
             branch = declared.get("cnBranch")
             base, destinations = (
-                driver_manifest.get("udpBasePort"),
+                branch_origins.get(branch, {}).get(
+                    "udpBasePort", driver_manifest.get("udpBasePort")
+                ),
                 declared.get("associationDestinations"),
             )
             destination = row.get("destinationPort")
@@ -1617,8 +1657,13 @@ def collect(public_manifest, driver_manifest, run_record):
                 or not base <= destination < base + destinations
                 or str(row.get("sourcePort"))
                 != str(driver_manifest.get("udpSourceBasePort", 54000) + flow_id)
-                or row.get("host")
-                != _mapping(driver_manifest.get("businessHostnames")).get(branch)
+                or (
+                    row.get("destinationIP")
+                    != branch_origins.get(branch, {}).get("ipv4")
+                    if port_rules
+                    else row.get("host")
+                    != _mapping(driver_manifest.get("businessHostnames")).get(branch)
+                )
             ):
                 continue
         else:
@@ -1629,6 +1674,13 @@ def collect(public_manifest, driver_manifest, run_record):
             if branch == "hit"
             else rule in ("ipcidr", "ip-cidr")
         )
+        if port_rules:
+            expected = _mapping(port_rules.get("http" if target else "udp")).get(branch)
+            expected_rule = bool(expected) and (
+                rule == expected["rule"].lower()
+                and row.get("rulePayload") == expected["rulePayload"]
+                and (not target or row.get("sniffHost") == target.get("host"))
+            )
         if (
             expected_rule
             and ("CN" if branch == "hit" else "OTHER") in chains
@@ -1999,9 +2051,9 @@ def collect(public_manifest, driver_manifest, run_record):
                 ]
             ),
         }
-    if windows:
-        evidence["memory"] = _public(deepcopy(_mapping(uwp.get("memory"))))
-        lifecycle = _mapping(uwp.get("lifecycle"))
+    if windows or android:
+        evidence["memory"] = _public(deepcopy(_mapping(device.get("memory"))))
+        lifecycle = _mapping(device.get("lifecycle"))
         native_io = _mapping(driver.get("nativeIO"))
         evidence["lifecycle"] = {
             "available": bool(lifecycle or driver or process),
@@ -2012,12 +2064,16 @@ def collect(public_manifest, driver_manifest, run_record):
                     _flag(lifecycle.get("allOwnersJoined")),
                     _flag(process.get("joined")),
                     _flag(native_io.get("joined")),
-                    _flag(native_io.get("signalTaskJoined")),
+                    _flag(
+                        device.get("monitorJoined")
+                        if android
+                        else native_io.get("signalTaskJoined")
+                    ),
                     _flag(_mapping(client.get("owners")).get("joined")),
                     connection_drivers,
                     _flag(routing.get("joined")),
-                    _flag(windows_dns.get("stoppedByOwner")),
-                    _flag(windows_dns.get("normalExit")),
+                    _flag(device_dns.get("stoppedByOwner")),
+                    _flag(device_dns.get("normalExit")),
                     origin_joins,
                     peer_joined,
                 ]
@@ -2069,9 +2125,24 @@ def collect(public_manifest, driver_manifest, run_record):
     build_eligibility = _build_eligibility(build)
     observed_identity = _mapping(run_record.get("identityVerification"))
     execution = _mapping(driver.get("execution"))
-    windows_identity = _mapping(uwp.get("identity"))
+    device_identity = _mapping(device.get("identity"))
     if windows:
-        native_tun = _windows_generator_tun(driver, windows_identity)
+        native_tun = _windows_generator_tun(driver, device_identity)
+    elif android:
+        ready = _mapping(device.get("ready"))
+        native_tun = _all(
+            [
+                _eq(driver.get("packetPath"), ANDROID_PACKET_PATH),
+                _eq(ready.get("vpnPID"), device_identity.get("vpnPID")),
+                _eq(ready.get("runID"), driver_manifest.get("runID")),
+                _eq(ready.get("vpnNetwork"), driver.get("tunnelNetworkHandle")),
+                _eq(ready.get("ethernetNetwork"), driver.get("physicalNetworkHandle")),
+                _positive_count(ready.get("vpnNetwork")),
+                _positive_count(ready.get("ethernetNetwork")),
+                ready.get("vpnNetwork") != ready.get("ethernetNetwork"),
+                _flag(device_identity.get("nativeTunVerified")),
+            ]
+        )
     elif linux:
         native_tun = _linux_tun_verified(tun, execution, process.get("pid"))
     else:
@@ -2111,10 +2182,14 @@ def collect(public_manifest, driver_manifest, run_record):
         generator_pid = generator_owner.get("pid")
         generator_image = generator_owner.get("executableDeviceInode")
         evidence["identity"].update(
-            platform="Linux"
-            if execution.get("packetPath") == LINUX_PACKET_PATH
+            platform=(
+                "OpenWrt"
+                if public_manifest["packetPath"] == OPENWRT_PACKET_PATH
+                else "Linux"
+            )
+            if execution.get("packetPath") == public_manifest["packetPath"]
             else None,
-            packetPath=LINUX_PACKET_PATH if native_tun is True else None,
+            packetPath=public_manifest["packetPath"] if native_tun is True else None,
             corePID=pid,
             windowID=public_manifest["windowID"]
             if isinstance(driver_manifest.get("runID"), str)
@@ -2142,7 +2217,7 @@ def collect(public_manifest, driver_manifest, run_record):
                     _flag(execution.get("inputsVerified")),
                     _eq(wrapper.get("executionDriver"), "linux-vole"),
                     _eq(wrapper.get("client"), "vole"),
-                    _eq(wrapper.get("packetPath"), LINUX_PACKET_PATH),
+                    _eq(wrapper.get("packetPath"), public_manifest["packetPath"]),
                     _eq(
                         wrapper.get("processingMode"), public_manifest["processingMode"]
                     ),
@@ -2167,10 +2242,43 @@ def collect(public_manifest, driver_manifest, run_record):
                 ]
             ),
         )
+    if android:
+        pid = device_identity.get("vpnPID")
+        generator = process.get("processID")
+        distinct = (
+            _positive_count(pid) and _positive_count(generator) and pid != generator
+        )
+        evidence["identity"].update(
+            platform="Android"
+            if _mapping(run_record.get("environment")).get("platform") == "Android"
+            else None,
+            packetPath=ANDROID_PACKET_PATH if native_tun is True else None,
+            vpnPID=pid,
+            generatorPID=generator,
+            freshVPNProcess=_all(
+                [_flag(device_identity.get("freshVPNProcess")), distinct]
+            ),
+            vpnSessionContinuous=_flag(device_identity.get("vpnSessionContinuous")),
+            nativeExecutionVerified=_all(
+                [
+                    native_tun,
+                    distinct,
+                    _flag(device_identity.get("nativeExecutionVerified")),
+                    _eq(driver.get("runID"), driver_manifest.get("runID")),
+                    _eq(driver_manifest.get("path"), ANDROID_PACKET_PATH),
+                    _eq(
+                        client.get("processingMode"), public_manifest["processingMode"]
+                    ),
+                    _eq(client.get("status"), "MEASURED"),
+                    "referenceClient" in client and client["referenceClient"] is None,
+                    "referenceMeasurementPolicy" not in client,
+                ]
+            ),
+        )
     if windows:
         provider_pid, session_pid, generator_pid = (
-            windows_identity.get("providerPID"),
-            windows_identity.get("sessionHostPID"),
+            device_identity.get("providerPID"),
+            device_identity.get("sessionHostPID"),
             process.get("processID"),
         )
         process_ids = (provider_pid, session_pid, generator_pid)
@@ -2197,16 +2305,14 @@ def collect(public_manifest, driver_manifest, run_record):
             == client.get("windowID")
             == driver_manifest["windowID"]
             else None,
-            freshProvider=_all(
-                [_flag(windows_identity.get("freshProvider")), distinct]
-            ),
+            freshProvider=_all([_flag(device_identity.get("freshProvider")), distinct]),
             freshSessionHost=_all(
-                [_flag(windows_identity.get("freshSessionHost")), distinct]
+                [_flag(device_identity.get("freshSessionHost")), distinct]
             ),
-            vpnSessionContinuous=_flag(windows_identity.get("vpnSessionContinuous")),
+            vpnSessionContinuous=_flag(device_identity.get("vpnSessionContinuous")),
             nativeExecutionVerified=_all(
                 [
-                    _flag(windows_identity.get("nativeExecutionVerified")),
+                    _flag(device_identity.get("nativeExecutionVerified")),
                     _eq(driver_manifest.get("path"), WINDOWS_PACKET_PATH),
                     _eq(driver.get("packetPath"), WINDOWS_PACKET_PATH),
                     _eq(
@@ -2244,9 +2350,14 @@ def collect(public_manifest, driver_manifest, run_record):
             },
             "separateScopes": True,
         }
+    if android:
+        evidence["cpuReference"] = {
+            "vpnProcess": {"cpuMS": device.get("cpuMS"), "referenceOnly": True},
+            "separateScopes": True,
+        }
     if windows:
         evidence["cpuReference"] = {
-            **_public(deepcopy(_mapping(uwp.get("cpuReference")))),
+            **_public(deepcopy(_mapping(device.get("cpuReference")))),
             "generatorParent": _cpu(
                 driver.get("parentSelfResources"), process.get("elapsed_seconds")
             ),

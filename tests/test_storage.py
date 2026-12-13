@@ -1,19 +1,15 @@
 """Offline checks for the small cache and exact-resource cleanup contract."""
 
 import contextlib
-import io
 import json
 import os
-import shutil
-import stat
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from container_benchmark import containers, download_cache, ownership, session
+from container_benchmark import containers, download_cache, ownership
 from container_benchmark.interop import mihomo_lab
 
 
@@ -176,96 +172,6 @@ class StorageTests(unittest.TestCase):
                 download_cache.daily("release", self.prepare)
         self.assertEqual(self.prepared, [1])
 
-    def test_session_saves_text_before_cleanup_and_restores_environment(self):
-        previous = {
-            name: os.environ.get(name)
-            for name in (
-                "BENCHMARK_WORK_DIR",
-                "BENCHMARK_SESSION_ACTIVE",
-                "BENCHMARK_CACHE_FREEZE",
-                "GOCACHE",
-                "PYTHONDONTWRITEBYTECODE",
-            )
-        }
-        previous_bytecode = sys.dont_write_bytecode
-        real_rmtree = shutil.rmtree
-        saved, read_only = [], []
-        external = self.root / "external-sdk"
-        external.mkdir()
-        (external / "source.go").write_text("outside owned scratch")
-        (external / "source.go").chmod(0o444)
-        external.chmod(0o555)
-        self.addCleanup(external.chmod, 0o755)
-
-        def restore_fixture():
-            for directory in read_only:
-                if directory.exists():
-                    directory.chmod(0o755)
-
-        self.addCleanup(restore_fixture)
-
-        def remove_after_save(path):
-            reports = list((self.root / "conclusions").glob("*.md"))
-            self.assertEqual(len(reports), 1)
-            saved.append(reports[0].read_text())
-            self.assertIn("matched workload complete", saved[-1])
-            self.assertIn("scratch cleanup pending", saved[-1])
-            for directory in read_only:
-                self.assertTrue(directory.stat().st_mode & stat.S_IWUSR)
-            if os.name != "nt":
-                self.assertEqual(stat.S_IMODE(external.stat().st_mode), 0o555)
-            self.assertEqual(
-                stat.S_IMODE((external / "source.go").stat().st_mode), 0o444
-            )
-            real_rmtree(path)
-
-        with (
-            patch.object(session, "BENCHMARK_ROOT", self.root),
-            patch.object(session.ownership, "cleanup", return_value=[]) as cleanup,
-            patch.object(session.shutil, "rmtree", side_effect=remove_after_save),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            with session.Session(["compare", "--core", "mihomo"]) as run:
-                (run.work / "summary.md").write_text("matched workload complete")
-                module = run.work / "go-modules/example.com/sdk@v1/pkg"
-                module.mkdir(parents=True)
-                (module / "source.go").write_text("private copied SDK")
-                (module / "source.go").chmod(0o444)
-                (module / "external").symlink_to(external, target_is_directory=True)
-                read_only[:] = [module.parent, module]
-                for directory in read_only:
-                    directory.chmod(0o555)
-                run.status = "COMPLETED"
-                self.assertTrue(sys.dont_write_bytecode)
-                self.assertEqual(os.environ["BENCHMARK_WORK_DIR"], str(run.work))
-            cleanup.assert_called_once_with(run.work)
-        self.assertEqual(len(saved), 1)
-        self.assertFalse(run.work.exists())
-        self.assertEqual((external / "source.go").read_text(), "outside owned scratch")
-        if os.name != "nt":
-            self.assertEqual(stat.S_IMODE(external.stat().st_mode), 0o555)
-        self.assertIn("Cleanup: complete", run.report.read_text())
-        self.assertEqual(sys.dont_write_bytecode, previous_bytecode)
-        self.assertEqual({name: os.environ.get(name) for name in previous}, previous)
-
-    def test_unconfirmed_device_cleanup_retains_evidence_and_restores_environment(self):
-        previous = os.environ.get("BENCHMARK_WORK_DIR")
-        with (
-            patch.object(session, "BENCHMARK_ROOT", self.root),
-            patch.object(session.ownership, "cleanup", return_value=[]) as cleanup,
-            contextlib.redirect_stdout(io.StringIO()),
-            self.assertRaisesRegex(RuntimeError, "device stop could not be confirmed"),
-            session.Session(["apple-http"]) as run,
-        ):
-            (run.work / "summary.md").write_text("device diagnosis preserved")
-            (run.work / "device-report.json").write_text('{"final": false}')
-            run.retain_work_reason = "device stop could not be confirmed"
-        cleanup.assert_called_once_with(run.work)
-        self.assertTrue((run.work / "device-report.json").is_file())
-        self.assertIn("device diagnosis preserved", run.report.read_text())
-        self.assertIn("scratch retained", run.report.read_text())
-        self.assertEqual(os.environ.get("BENCHMARK_WORK_DIR"), previous)
-
     def test_cleanup_changes_only_registered_matching_container(self):
         work = self.owned_work()
         run_id = "0123456789ab"
@@ -307,61 +213,43 @@ class StorageTests(unittest.TestCase):
         )
 
     def test_final_report_replace_failure_keeps_saved_text(self):
-        for frontend in ("comparison", "interop"):
+        with (
+            tempfile.TemporaryDirectory(dir=self.root) as directory,
+            contextlib.ExitStack() as stack,
+        ):
+            root = Path(directory)
+            stack.enter_context(patch.object(mihomo_lab, "SCRATCH", root / "work"))
+            reports = root / "conclusions"
+            stack.enter_context(patch.object(mihomo_lab, "CONCLUSIONS", reports))
+            stack.enter_context(
+                patch.object(mihomo_lab.platform, "system", return_value="Darwin")
+            )
+            stack.enter_context(
+                patch.object(mihomo_lab.platform, "machine", return_value="arm64")
+            )
+            run = mihomo_lab.Session()
+            replace = os.replace
+            writes = 0
+
+            def fail_final(source, destination, replace=replace):
+                nonlocal writes
+                writes += 1
+                if writes == 2:
+                    raise OSError("fixture final report failure")
+                replace(source, destination)
+
             with (
-                self.subTest(frontend=frontend),
-                tempfile.TemporaryDirectory(dir=self.root) as directory,
-                contextlib.ExitStack() as stack,
+                patch.object(os, "replace", side_effect=fail_final),
+                self.assertRaisesRegex(OSError, "final report failure"),
+                run,
             ):
-                root = Path(directory)
-                if frontend == "comparison":
-                    stack.enter_context(patch.object(session, "BENCHMARK_ROOT", root))
-                    stack.enter_context(
-                        patch.object(ownership, "cleanup", return_value=[])
-                    )
-                    run = session.Session(["compare"])
-                    reports = root / "conclusions"
-                else:
-                    stack.enter_context(
-                        patch.object(mihomo_lab, "SCRATCH", root / "work")
-                    )
-                    reports = root / "conclusions"
-                    stack.enter_context(
-                        patch.object(mihomo_lab, "CONCLUSIONS", reports)
-                    )
-                    stack.enter_context(
-                        patch.object(
-                            mihomo_lab.platform, "system", return_value="Darwin"
-                        )
-                    )
-                    stack.enter_context(
-                        patch.object(
-                            mihomo_lab.platform, "machine", return_value="arm64"
-                        )
-                    )
-                    run = mihomo_lab.Session()
-                replace = os.replace
-                writes = 0
-
-                def fail_final(source, destination, replace=replace):
-                    nonlocal writes
-                    writes += 1
-                    if writes == 2:
-                        raise OSError("fixture final report failure")
-                    replace(source, destination)
-
-                with (
-                    patch.object(os, "replace", side_effect=fail_final),
-                    self.assertRaisesRegex(OSError, "final report failure"),
-                    run,
-                ):
-                    (run.work / "summary.md").write_text("verified case result")
-                self.assertEqual(writes, 2)
-                self.assertFalse(run.work.exists())
-                report = next(reports.glob("*.md")).read_text()
-                self.assertIn("verified case result", report)
-                self.assertIn("scratch cleanup pending", report)
-                self.assertFalse(list(reports.glob("*.tmp")))
+                (run.work / "summary.md").write_text("verified case result")
+            self.assertEqual(writes, 2)
+            self.assertFalse(run.work.exists())
+            report = next(reports.glob("*.md")).read_text()
+            self.assertIn("verified case result", report)
+            self.assertIn("scratch cleanup pending", report)
+            self.assertFalse(list(reports.glob("*.tmp")))
 
     def test_cleanup_rechecks_ownership_after_stop_before_deleting(self):
         for frontend in ("peer", "interop", "recovery"):

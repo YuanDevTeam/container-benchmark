@@ -180,7 +180,9 @@ def build_reference(
     core_source = source_identity(source)
     selected_h2 = h2_source(source)
     benchmark = source_identity(BENCHMARK_ROOT)
-    if core_source["dirty"] or subprocess.check_output(["git", "status", "--porcelain", "--", str(FIXTURE)], cwd=BENCHMARK_ROOT):
+    if core_source["dirty"] or subprocess.check_output(
+        ["git", "status", "--porcelain", "--", str(FIXTURE)], cwd=BENCHMARK_ROOT
+    ):
         raise ValueError(
             "commit Core and benchmark common sources before the reference build"
         )
@@ -356,8 +358,9 @@ def prepare_reference(
     expected_origin_source_ipv4,
     proxy_node=None,
     reference_ids=None,
+    dns_source_ipv4=None,
 ):
-    """Create a distinct raw reference manifest without weakening the Mac one.
+    """Create a distinct raw reference manifest without weakening the Vole one.
 
     ``proxy_node`` must be the actual Linux-client node, with path-valued fields
     already under this caller's mounted input root. Mac private paths are rejected.
@@ -367,7 +370,7 @@ def prepare_reference(
         manifest.get("mode") not in ("js", "mixed")
         or manifest.get("workloadVersion") != WORKLOAD_VERSION
     ):
-        raise ValueError("reference requires a frozen new-scope js/mixed Mac manifest")
+        raise ValueError("reference requires a frozen ordinary js/mixed Vole manifest")
     if manifest.get("referenceClient") is not None:
         raise ValueError("a reference manifest cannot be used as its own original")
     run_id, window_id = new_reference_ids() if reference_ids is None else reference_ids
@@ -448,6 +451,42 @@ def prepare_reference(
     shutil.copyfile(origin_ca, root / "origin-ca.pem")
     value = deepcopy(manifest)
     value.pop("nativeHopAckWitness", None)
+    # The shared CLI deliberately rejects raw manifests that still select the
+    # strict Vole driver. Neither its control credentials nor CA are needed here.
+    for field in (
+        "executionDriver",
+        "controllerToken",
+        "controllerPort",
+        "acceptanceManifestFile",
+    ):
+        value.pop(field, None)
+    if dns_source_ipv4 is not None:
+        value["dnsCarrier"]["sourceIPv4"] = _private_address(dns_source_ipv4)
+    differences = DIFFERENCES.copy()
+    if manifest.get("executionDriver") == "linux-vole" or manifest.get("path") in (
+        "windows-uwp",
+        "android-vpnservice-real-tun",
+    ):
+        differences.pop("macPacketPath")
+        differences.update(
+            samePlatform=manifest["path"] == "linux-real-tun",
+            volePacketPath=manifest["path"],
+            scheduling="independent guest, inherited Linux thread policy",
+            memory="Mihomo Linux RSS for observation only",
+            dns="same owned CN origin with a distinct source and nonce",
+        )
+    if manifest.get("path") == "windows-uwp":
+        value.pop("udpSourceBasePort", None)
+        differences["udpSourceBasePort"] = 54000
+    if manifest.get("path") == "android-vpnservice-real-tun":
+        # The phone sees two port ranges on a single wired address. The
+        # reference guest reaches the very same listeners by private IP.
+        from .android_matrix import map_reference_origins
+
+        map_reference_origins(value, inputs_root)
+        differences["publication"] = (
+            "same Apple Container servers via their private IPs"
+        )
     original_mode = value["mode"]
     original_window = value["windowID"]
     declared_server_runs = {
@@ -457,6 +496,7 @@ def prepare_reference(
     value.update(
         {
             "mode": "off",
+            "mitmEnabled": False,
             "referenceClient": "mihomo",
             "referenceMeasurementPolicy": RAW_DELIVERY_POLICY,
             "referenceForProcessingMode": original_mode,
@@ -466,12 +506,12 @@ def prepare_reference(
             "token": os.urandom(32).hex(),
             "path": "linux-real-tun",
             "fixtureClientIPv4": CLIENT_ADDRESS,
-            "samePlatform": False,
+            "samePlatform": differences["samePlatform"],
             "generatorThreadPolicy": "inherit",
             "generatorTimerBackend": "ordinary",
             "generatorTimerScheduling": "qos",
             "generatorDnsRuntime": "dedicated",
-            "referenceDifferences": DIFFERENCES,
+            "referenceDifferences": differences,
             "declaredOriginServerRunIDs": declared_server_runs,
         }
     )
@@ -594,15 +634,15 @@ def prepare_reference(
         "metricPolicy": RAW_DELIVERY_POLICY,
         "referenceForProcessingMode": original_mode,
         "referenceForDriverWindowID": original_window,
-        "samePlatform": False,
+        "samePlatform": value["samePlatform"],
         "mode": "off",
         "frozenInputs": frozen,
         "inputsSHA256": digest(frozen),
-        "differences": DIFFERENCES,
+        "differences": differences,
         "geoDataSHA256": geodata,
         "referenceDriverRunID": value["runID"],
         "declaredOriginServerRunIDs": declared_server_runs,
-        "macManifestSHA256": digest(manifest),
+        "voleManifestSHA256": digest(manifest),
         "networkExecuted": False,
     }
     save(root / "reference-preparation.json", record)
@@ -802,6 +842,8 @@ def run_reference(client_guest, root, prepared, reference_build, *, mihomo=None)
             raise ValueError("frozen reference input changed")
     if reference_build.get("builderJoinedBeforeLoad") is not True:
         raise ValueError("reference builder must stop before runtime load")
+    if reference_build.get("executionDriver") == "linux-vole":
+        raise ValueError("the strict Vole generator cannot measure raw delivery")
     if (
         shared_sources(reference_build["sharedSourceRoot"])
         != reference_build["sharedSources"]
@@ -2187,8 +2229,8 @@ def _guest_run(root, *, tun_factory=None, origin_network_fd=None):
         "status": "ERROR",
         "referenceClient": "mihomo",
         "referenceForProcessingMode": manifest["referenceForProcessingMode"],
-        "samePlatform": False,
-        "differences": DIFFERENCES,
+        "samePlatform": manifest["samePlatform"],
+        "differences": manifest["referenceDifferences"],
         "measurementValid": False,
         "referenceUsable": False,
         "workload": {},
@@ -2205,6 +2247,10 @@ def _guest_run(root, *, tun_factory=None, origin_network_fd=None):
             "official_release_binary"
         )
         is True,
+        "officialMihomo": {
+            key: request["officialMihomo"].get(key)
+            for key in ("release", "asset", "binary_sha256", "archive_sha256")
+        },
         "runInputs": {
             key: value for key, value in request.items() if key.endswith("SHA256")
         },

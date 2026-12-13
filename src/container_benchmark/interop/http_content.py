@@ -14,9 +14,9 @@ import zlib
 from collections import Counter
 from http.server import BaseHTTPRequestHandler
 
-from ..http_experience_io import CHUNK, Wire
 from ..http_inputs import ca_material, plugin_payload
 from . import http_processing as http
+from .http_wire import CHUNK, Wire
 from .mihomo_lab import save
 
 HTTP, HTTPS1, HTTPS2 = 28880, 28881, 28882
@@ -427,7 +427,7 @@ def start_origins(root, consumer_ip, stack):
             if self.server.port != HTTPS2:
                 return super().handle()
             self.request.settimeout(5)
-            wire = Wire(self.request, "h2", client=False)
+            wire = Wire(self.request)
             headers = wire.headers()
             spec = catalog[headers[":path"]]
             body = bytearray()
@@ -450,7 +450,6 @@ def start_origins(root, consumer_ip, stack):
                     ("content-type", spec["content_type"]),
                 ],
                 body=bool(payload),
-                stream=wire.stream,
             )
             if payload:
                 wire.send_body(

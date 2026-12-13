@@ -10,9 +10,8 @@ import sys
 import tomllib
 from pathlib import Path, PurePosixPath
 
-from .core_comparison import CONTROLLER_ADDRESS
 from .guest_architecture import architecture, binary_format, elf_machine
-from .inputs import save, sha256, source_identity
+from .inputs import sha256
 from .linux_builder import NATIVE_CACHE_PATH, RUST_TARGET
 
 
@@ -142,23 +141,6 @@ def build(guest, root):
     }
 
 
-def use_binary(guest, root, binary):
-    """Reuse one final DUT without inferring build provenance from its version."""
-    root, binary = Path(root), Path(binary)
-    expected = sha256(binary)
-    destination = root / "artifacts/vole"
-    shutil.copyfile(binary, destination)
-    destination.chmod(0o755)
-    if sha256(destination) != expected or sha256(binary) != expected:
-        raise ValueError("explicit Vole CLI changed while being frozen")
-    return {
-        **_cli_identity(guest, root),
-        "build": "explicit existing CLI; build provenance not inferred",
-        "build_provenance": "external build evidence required",
-        "selected_source": source_identity(Path(guest.sources["vole"])),
-    }
-
-
 def _cli_identity(guest, root):
     guest.execute(
         ["/run/benchmark/artifacts/vole", "-v"],
@@ -188,91 +170,6 @@ def _cli_identity(guest, root):
         "build_identity": expected,
         "runtime_version": version,
         "lockfile_sha256": sha256(source / "Cargo.lock"),
-    }
-
-
-def configure(root, assets, witnesses, origins, dns, tun, *, geoip_format="dat"):
-    root, assets = Path(root), Path(assets)
-    data = root / "data"
-    geodata = data / "geodata"
-    geodata.mkdir(parents=True)
-    if geoip_format not in ("dat", "metadb"):
-        raise ValueError("unsupported GeoIP format")
-    # Runtime data has private inodes; repeated hardlinks can fail to open on VirtioFS.
-    shutil.copyfile(
-        (assets / "geosite.dat").resolve(strict=True), geodata / "geosite.dat"
-    )
-    geoip = geodata / "geoip.dat" if geoip_format == "dat" else data / "geoip.metadb"
-    shutil.copyfile((assets / geoip.name).resolve(strict=True), geoip)
-    nameserver = f"udp://{dns.ipv4}:24004#DIRECT"
-    config = {
-        "external-controller": CONTROLLER_ADDRESS,
-        "geodata-mode": geoip_format == "dat",
-        "geo-auto-update": False,
-        "tun": {
-            "enable": True,
-            "file-descriptor": tun.fd,
-            "device": tun.device,
-            "mtu": 1500,
-            "dns-hijack": ["198.18.0.1:53"],
-            "udp-timeout": 60,
-        },
-        "ipv6": False,
-        "proxies": [
-            {
-                "name": "unused",
-                "type": "socks5",
-                "server": origins[0].ipv4,
-                "port": 24003,
-                "udp": True,
-            }
-        ],
-        "proxy-groups": [{"name": "blocked", "type": "select", "proxies": ["REJECT"]}],
-        "dns": {
-            "enable": True,
-            "ipv6": False,
-            "nameserver": [nameserver],
-        },
-        "rules": [
-            "GEOSITE,cn,DIRECT",
-            f"DOMAIN,{witnesses['domain_positive']},REJECT",
-            "GEOIP,cn,REJECT",
-            *[f"IP-CIDR,{row.ipv4}/32,DIRECT,no-resolve" for row in origins],
-            "MATCH,blocked",
-        ],
-    }
-    save(root / "config.json", config)
-    return {
-        "config": root / "config.json",
-        "geoip": {
-            "format": geoip_format,
-            "geodata_mode": geoip_format == "dat",
-            "asset": geoip.relative_to(root).as_posix(),
-            "asset_bytes": geoip.stat().st_size,
-            "asset_sha256": sha256(geoip),
-            "representation": "complete CN DAT category"
-            if geoip_format == "dat"
-            else (
-                "complete unmodified MetaDB input; "
-                "retained representation selected by tested Core"
-            ),
-        },
-        "argv": [
-            str(root / "artifacts/vole"),
-            "-d",
-            str(data),
-            "-f",
-            str(root / "config.json"),
-        ],
-        "pass_fds": (tun.fd,),
-        "env": {},
-        "differences": [
-            "Normal production Vole CLI; the host-owned single raw-IP TUN fd "
-            "is declared in YAML and inherited at exec.",
-            "The shared comparison retains an unused concrete node and a "
-            "declared REJECT group for the historical Vole baseline; "
-            "neither introduces an additional traffic path.",
-        ],
     }
 
 

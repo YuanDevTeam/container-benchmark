@@ -1,27 +1,12 @@
 """Offline guards for real-fd wiring and bounded TUN DNS observations."""
 
 import copy
-import importlib.util
 import socket
-import struct
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from container_benchmark.tun_workload import RealTunWorkload, dns_answers, dns_question
-
-FIXTURES = Path(__file__).resolve().parents[2] / "fixtures/interop"
-SPEC = importlib.util.spec_from_file_location(
-    "h3_tun_dns_origin", FIXTURES / "h3_dns_origin.py"
-)
-DNS = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(DNS)
-SPEC = importlib.util.spec_from_file_location(
-    "h3_tun_consumer", FIXTURES / "h3_pressure_consumer.py"
-)
-CONSUMER = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(CONSUMER)
+from container_benchmark.tun_workload import RealTunWorkload
 
 
 class H3TunWorkload(unittest.TestCase):
@@ -128,22 +113,6 @@ class H3TunWorkload(unittest.TestCase):
         self.assertEqual(
             workload.record()["packet_deltas"], {"rx_packets": 1, "tx_packets": 2}
         )
-
-    def test_wire_dns_checks_unique_question_actual_address_and_zero_ttl(self):
-        name = "q17.h3-pressure.test"
-        for kind, expected in ((1, "192.0.2.42"), (28, "2001:db8::42")):
-            query = dns_question(name, kind, 0x3456)
-            _, reply = DNS.answer(query)
-            CONSUMER.check_dns(query, reply, expected, name)
-            wrong_id = bytes((reply[0] ^ 1,)) + reply[1:]
-            with self.assertRaises(ValueError):
-                dns_answers(query, wrong_id)
-            wrong_ttl = bytearray(reply)
-            struct.pack_into("!I", wrong_ttl, len(query) + 6, 1)
-            with self.assertRaises(ValueError):
-                CONSUMER.check_dns(query, wrong_ttl, expected, name)
-            with self.assertRaises(ValueError):
-                CONSUMER.check_dns(query, reply, expected, "different.test")
 
 
 if __name__ == "__main__":

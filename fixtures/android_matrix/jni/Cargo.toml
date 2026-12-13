@@ -1,0 +1,21 @@
+[package]
+name = "matrix-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+vole-load-generator = { path = "../../native_load_generator" }
+jni = { version = "0.21", default-features = false }
+serde_json = "1"
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"

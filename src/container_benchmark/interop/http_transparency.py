@@ -16,7 +16,6 @@ from pathlib import Path
 
 from ..http_inputs import private_ca_file
 from ..paths import BENCHMARK_ROOT, FIXTURE_ROOT
-from ..server_vm import watch_server_files
 from . import controller_streams as controller
 from . import http_processing as http
 from . import masque_interop as go_tools
@@ -178,8 +177,7 @@ def _isolated():
 
 
 def guest(root):
-    from ..tun_workload import RealTunWorkload
-    from .h3_pressure import validate_tun_result
+    from ..tun_workload import RealTunWorkload, validate_tun_result
 
     _isolated()
     fixture = json.loads((root / "fixture.json").read_text())
@@ -419,7 +417,6 @@ def build_fixture(session, image, root, boring_out, boring_include):
 
 
 def run(source, binary, output, boring_out, boring_include):
-    from ..server_vm_source import interop_source
 
     report = {
         "status": "ERROR",
@@ -464,7 +461,7 @@ def run(source, binary, output, boring_out, boring_include):
                     {
                         "origin": peer.ipv4,
                         "consumer": consumer.ipv4,
-                        "source": interop_source(consumer, peer, report),
+                        "source": consumer.ipv4,
                     },
                 )
                 save(
@@ -477,16 +474,6 @@ def run(source, binary, output, boring_out, boring_include):
                         "receipts": "/work/receipts.json",
                         "public_name": "public.test",
                     },
-                )
-                stack.enter_context(
-                    watch_server_files(
-                        peer,
-                        "origin-ready",
-                        "origin-owner.json",
-                        "material.json",
-                        "receipts.json",
-                        push=("origin-stop",),
-                    )
                 )
                 try:
                     peer.execute(

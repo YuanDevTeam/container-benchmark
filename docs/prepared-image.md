@@ -1,6 +1,6 @@
 # 共享依赖镜像
 
-编译与测试统一使用预装依赖的 Ubuntu 镜像。公共依赖只在制作镜像时安装，后续容器直接使用已冻结的镜像；`install_tools` 保留调用接口，只检查镜像标记和已安装工具。
+通用编译、原站、协议对端、互通及 Linux 客户端使用预装依赖的 Ubuntu LTS 镜像。仅 [OpenWrt 25 被测客户端](openwrt-25.md#冻结输入)使用基于官方 ARM64 rootfs 的专用镜像。通用依赖在制作 Ubuntu 镜像时安装，后续 `install_tools` 只检查镜像标记和已安装工具。
 
 ## 准备与复用
 
@@ -9,7 +9,7 @@
 3. 缓存命中时复核本地镜像身份。镜像不存在时从已核验的 OCI 归档恢复；归档、清单或镜像身份校验失败时重新准备，失败不能降级到裸 Ubuntu 或旧依赖。
 4. 将本次镜像 reference、digest、基础镜像、包版本、Rust／Go 和 fingerprint 写入准备记录。编译／测试容器读回 Ubuntu 身份和镜像标记，随后核验需要的命令。
 
-依赖镜像的公共入口为 `prepared_image.ensure_prepared_image`；压力／体验和旧 interop 入口共用该实现。`containers.shared_image` 返回派生镜像身份，官方 Ubuntu 拉取由 `containers.official_image` 负责，避免将本地派生镜像误当成 Ubuntu 官方 registry digest。
+矩阵和互通共用 `prepared_image.ensure_prepared_image` 准备依赖镜像。`containers.shared_image` 返回派生镜像身份，官方 Ubuntu 拉取由 `containers.official_image` 负责，避免将本地派生镜像误当成 Ubuntu 官方 registry digest。
 
 Windows 通用容器通过 Docker Desktop 的 `desktop-linux` 引擎运行。记录本地派生镜像的 config digest 和官方基础镜像的 registry digest。UWP 专项单独冻结 `--docker-origin-image` 和 `--linux-reference-image`，在窗口收据中记录各自的容器和镜像身份。 [Windows 容器合同](windows-docker.md)
 

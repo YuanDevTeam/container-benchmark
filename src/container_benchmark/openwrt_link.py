@@ -5,16 +5,19 @@ from __future__ import annotations
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 from .inputs import save
 from .openwrt_lan import NS, RouterLAN
 
 PORT = 24003
-SIZE = 256 * 1024 * 1024
+STREAMS = 8
+SIZE = 32 * 1024 * 1024
 BLOCK = bytes(256 * 1024)
 
 
@@ -25,44 +28,75 @@ def _send(conn):
 
 def _receive(conn):
     buf = bytearray(len(BLOCK))
-    start = time.monotonic_ns()
     remaining = SIZE
     while remaining:
         count = conn.recv_into(buf)
         if not count:
             raise EOFError("incomplete LAN control transfer")
         remaining -= count
-    return 8 * SIZE * 1000 / (time.monotonic_ns() - start)
+
+
+def _transfer(sockets, action):
+    with ThreadPoolExecutor(max_workers=STREAMS) as pool:
+        start = time.monotonic_ns()
+        list(pool.map(action, sockets))
+        return 8 * SIZE * STREAMS * 1000 / (time.monotonic_ns() - start)
 
 
 def _server(address, router):
-    with socket.create_server((address, PORT)) as listener:
+    with socket.create_server((address, PORT)) as listener, ExitStack() as stack:
         listener.settimeout(20)
-        conn, endpoint = listener.accept()
-        with conn:
+        # Virtio can hand the router oversized segments without GSO metadata.
+        # Keep the calibration server on 1500-byte wire frames. Formal clients
+        # and their separate origin guests retain normal offload settings.
+        from .interop.quic_socket import ethtool_bytes, offload_features
+
+        ethtool_bytes(listener, struct.pack("=II", 0x1F, 0))
+        if any(
+            x["active"] and x["name"] == "tx-tcp-segmentation"
+            for x in offload_features(listener)["features"]
+        ):
+            raise RuntimeError(
+                "LAN calibration peer could not disable TCP segmentation"
+            )
+        sockets = []
+        for _ in range(STREAMS):
+            conn, endpoint = listener.accept()
+            stack.enter_context(conn)
             if endpoint[0] != router:
                 raise ValueError("control transfer escaped the isolated OpenWrt router")
-            conn.settimeout(10)
-            upload = _receive(conn)
-            conn.sendall(f"{upload:016.6f}".encode())
-            _send(conn)
+            conn.settimeout(12)
+            sockets.append(conn)
+        sockets[0].sendall(b"!")
+        upload = _transfer(sockets, _receive)
+        print("upload Mbps", upload, flush=True)
+        sockets[0].sendall(f"{upload:016.6f}".encode())
+        if sockets[0].recv(1) != b"!":
+            raise ValueError("LAN direction handoff failed")
+        _transfer(sockets, _send)
 
 
 def _client(address):
-    for _ in range(50):
-        try:
-            conn = socket.create_connection((address, PORT), timeout=10)
-            break
-        except ConnectionRefusedError:
-            time.sleep(0.1)
-    else:
-        raise TimeoutError("LAN control receiver not ready")
-    with conn:
-        _send(conn)
-        upload = float(conn.recv(16, socket.MSG_WAITALL))
+    with ExitStack() as stack:
+        sockets = []
+        for _ in range(STREAMS):
+            conn = socket.create_connection((address, PORT), timeout=12)
+            sockets.append(stack.enter_context(conn))
+        if sockets[0].recv(1) != b"!":
+            raise ValueError("incomplete LAN probe")
+        _transfer(sockets, _send)
+        upload = float(sockets[0].recv(16, socket.MSG_WAITALL))
+        sockets[0].sendall(b"!")
+        down = _transfer(sockets, _receive)
         print(
             json.dumps(
-                {"upMbps": upload, "downMbps": _receive(conn), "bytesEach": SIZE}
+                {
+                    "upMbps": upload,
+                    "downMbps": down,
+                    "streams": STREAMS,
+                    "calibrationPeerTSO": False,
+                    "bytesEach": SIZE * STREAMS,
+                }
             )
         )
 

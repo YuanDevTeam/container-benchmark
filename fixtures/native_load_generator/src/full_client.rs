@@ -587,7 +587,7 @@ pub(crate) fn native_socket_plan(manifest: &Value) -> io::Result<NativeSocketPla
     let server_backend = if cfg!(windows) {
         "docker-desktop"
     } else {
-        "native-linux-vm"
+        "apple-container"
     };
     if !cfg!(target_os = "linux")
         && (config.reference

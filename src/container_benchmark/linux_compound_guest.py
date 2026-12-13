@@ -33,6 +33,7 @@ from .mac_full_linux_reference import (
     _routing_checks,
 )
 from .mac_full_plan import LINUX_PATHS, OPENWRT_PACKET_PATH, WORKLOAD_VERSION
+from .mac_native_hop import PATH_RECEIPT, PROFILES
 from .native_process import NativeProcess
 from .openwrt_lan import RouterLAN
 from .tun_workload import RealTunWorkload
@@ -104,6 +105,15 @@ def _validate_manifest(root, manifest):
     if (
         manifest.get("executionDriver") != EXECUTION_DRIVER
         or manifest.get("path") not in LINUX_PATHS
+        or (
+            "nativeHopAckWitness" in manifest
+            and not (
+                manifest["nativeHopAckWitness"] is True
+                and manifest.get("path") == OPENWRT_PACKET_PATH
+                and manifest.get("profileID") in PROFILES
+                and manifest.get("preflightOnly") is False
+            )
+        )
         or (manifest["path"] == OPENWRT_PACKET_PATH)
         != Path("/etc/vole-benchmark-router.json").is_file()
         or manifest.get("workloadVersion") != WORKLOAD_VERSION
@@ -428,9 +438,17 @@ def run_guest(root):
                     "missing": 0,
                     "metric": "MemAvailable",
                 }
+            observer = root / PATH_RECEIPT
+            env = os.environ.copy()
+            env.pop("VOLE_HY2_HOP_OBSERVER", None)
+            if manifest.get("nativeHopAckWitness"):
+                if os.path.lexists(observer):
+                    raise ValueError("a fresh Core path receipt is required")
+                env["VOLE_HY2_HOP_OBSERVER"] = str(observer)
             core = NativeProcess(
                 prepared["argv"],
                 root / "vole-process",
+                env=env,
                 pass_fds=tun.pass_fds,
                 system_memory=report.get("systemMemory"),
             )
@@ -518,6 +536,13 @@ def run_guest(root):
                         tun.seal()
                 finally:
                     report["memory"] = core.close()
+            if (
+                manifest.get("nativeHopAckWitness")
+                and not observer.is_symlink()
+                and observer.is_file()
+                and 0 < observer.stat().st_size <= 1 << 20
+            ):
+                report["hy2HopPathSHA256"] = sha256(observer)
     except BaseException as error:
         report["errorKind"] = type(error).__name__
         report["errorMessage"] = str(error)[:512]

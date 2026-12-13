@@ -401,7 +401,12 @@ def prepare(
         and (
             preflight_only
             or packet_path
-            not in (PACKET_PATH, WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH)
+            not in (
+                PACKET_PATH,
+                WINDOWS_PACKET_PATH,
+                ANDROID_PACKET_PATH,
+                OPENWRT_PACKET_PATH,
+            )
             or profile.backend != "hysteria2"
             or profile.name not in NATIVE_HOP_ACK_PROFILES
         )

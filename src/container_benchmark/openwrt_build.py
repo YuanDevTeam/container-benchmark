@@ -8,9 +8,25 @@ from pathlib import Path
 
 from .inputs import save, sha256, source_identity
 from .linux_builder import LinuxGuest
+from .mac_native_hop import CORE_FEATURE
 from .paths import BENCHMARK_ROOT
 
 TARGET = "aarch64-unknown-linux-musl"
+
+
+def check_hop_build(core, witness):
+    """Require a second release from the same checkout and toolchain."""
+    if (
+        any(
+            not core.get(key) or witness.get(key) != core[key]
+            for key in ("kind", "target", "source", "image", "toolchainLayers")
+        )
+        or witness.get("hy2HopWitnessFeature") != CORE_FEATURE
+        or witness.get("binarySHA256") == core.get("binarySHA256")
+        or witness.get("build")
+        != core["build"] | {"features": f"release-cli,{CORE_FEATURE}"}
+    ):
+        raise ValueError("HY2 witness must match the frozen OpenWrt release")
 
 
 def _layers(archive):
@@ -37,7 +53,7 @@ def _layers(archive):
         return [layer["digest"].removeprefix("sha256:") for layer in image["layers"]]
 
 
-def build_musl(root, image, source, toolchain):
+def build_musl(root, image, source, toolchain, *, hop=False):
     root = Path(root).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     identity = source_identity(source)
@@ -72,7 +88,15 @@ def build_musl(root, image, source, toolchain):
         extra_mounts=[(archive.parent, "/opt/toolchain")],
     ) as guest:
         guest.execute(
-            ["/bin/bash", "-ec", _BUILD, "build", archive.name, *layers],
+            [
+                "/bin/bash",
+                "-ec",
+                _BUILD,
+                "build",
+                archive.name,
+                CORE_FEATURE if hop else "release",
+                *layers,
+            ],
             root / "build.log",
             timeout=4000,
         )
@@ -91,8 +115,9 @@ def build_musl(root, image, source, toolchain):
             binaryPath=str(binary),
             binarySHA256=sha256(binary),
             toolchainLayers=layers,
+            **({"hy2HopWitnessFeature": CORE_FEATURE} if hop else {}),
             build={
-                "features": "release-cli",
+                "features": f"release-cli,{CORE_FEATURE}" if hop else "release-cli",
                 "linkage": "static-musl",
                 "source_changes": False,
             },
@@ -106,7 +131,9 @@ src=/run/benchmark
 work=/tmp/musl
 mkdir -p "$work"
 archive=/opt/toolchain/$1
-shift
+hop=$2
+if [ "$hop" = release ]; then hop=""; fi
+shift 2
 for layer in "$@"; do
   tar xf "$archive" -O "blobs/sha256/$layer" > /tmp/rust-layer.tar.gz
   echo "$layer  /tmp/rust-layer.tar.gz" | sha256sum -c -
@@ -120,7 +147,7 @@ done
 mkdir -p "$work/core" "$work/cache"
 mount --bind /cache "$work/cache"
 tar -xf "$src/core.tar" -C "$work/core"
-chroot "$work" /usr/bin/env -i HOME=/root \
+chroot "$work" /usr/bin/env -i HOME=/root HOP_FEATURE="$hop" \
   PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo /bin/sh -ec '
 apk add --no-cache bash binutils build-base clang clang-dev cmake curl \
@@ -135,10 +162,20 @@ for path in git registry; do
   ln -s "/cache/$path" "/usr/local/cargo/$path"
 done
 rustc -vV
-PYTHONPATH=scripts/src python3 -c \
-  "from vole_scripts.builds import build_cli; build_cli()"
+PYTHONPATH=scripts/src python3 - <<"PY"
+import os
+from vole_scripts.builds import _cargo_build, build_cli, cli_features, native_target
+hop = os.environ.pop("HOP_FEATURE")
+if hop:
+    target = native_target()
+    _cargo_build(target, ["--release"], cli_features(target) + "," + hop,
+                 os.environ.copy(), ("--bin", "vole"))
+else:
+    build_cli()
+PY
 '
 bin="$work/core/target/aarch64-unknown-linux-musl/release/vole"
+if [ -n "$hop" ]; then grep -aFq 'VOLE_HY2_HOP_OBSERVER' "$bin"; fi
 readelf -h -l -d "$bin" > "$src/elf.txt"
 if grep -Eq 'INTERP|NEEDED' "$src/elf.txt"; then echo 'expected static CLI'; exit 1; fi
 "$bin" -v

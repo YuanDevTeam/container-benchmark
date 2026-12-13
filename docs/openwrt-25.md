@@ -35,3 +35,7 @@ uv run --locked container-benchmark matrix --help
 ### 版本变更后的断点
 
 默认仅跳过构建和输入都相同且收据仍可核验的通过窗。局部修改后，可同时传入 `--resume` 和 `--impact-review`。后者是 JSON 文件，包含旧断点文件的 `checkpointSHA256`、新版本的 `coreCommit` 与 `benchmarkCommit`（完整提交 ID）、影响分析 `reason` 和逐项列出的 `unaffectedWindowIDs`。只有已验收且发生器、原站、规则数据版本、对端、镜像及对照产物均保持一致的窗口可以沿用。保留原构建和实测结果，另记适用版本与原因。未列出的受影响窗口按原要求复测。
+
+### HY2 原生跳跃
+
+两种原生跳跃组合的四个正式窗使用专用取证构建。用相同源码、预制镜像和 musl 工具链运行 `--build hop-core`，将其 `hop-core/build.json` 作为 `--hop-core-build` 与普通构建一并传入。只额外启用 Core 自有的 `interop-test-hy2-hop`，对端仍使用原版 Hysteria。校验实际 TUN 与进程身份，将同一代连接的客户端路径、原站确认和对照启动前的端口计数关联到至少两个端口。其他窗口使用普通构建。

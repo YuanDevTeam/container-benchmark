@@ -27,7 +27,13 @@ from .mac_container_peer import _process_cleanup
 from .mac_driver import _json as _bounded_json
 from .mac_driver import _save_private, verify_inputs
 from .mac_full_acceptance import assess_window
-from .mac_full_collect import _linux_tun_verified, bind_window, collect, public_record
+from .mac_full_collect import (
+    _linux_tun_verified,
+    _origins,
+    bind_window,
+    collect,
+    public_record,
+)
 from .mac_full_linux_reference import (
     LOAD_GENERATOR_ARTIFACT,
     _json,
@@ -37,13 +43,15 @@ from .mac_full_linux_reference import (
     reference_dns_nonce,
     shared_sources,
 )
-from .mac_full_peer import observe_peer_window
+from .mac_full_peer import observe_native_hop_ports, observe_peer_window
 from .mac_full_plan import (
     HTTP_FAMILIES,
     LINUX_PACKET_PATH,
     OPENWRT_PACKET_PATH,
     digest,
 )
+from .mac_native_hop import PROFILES as HOP_PROFILES
+from .mac_native_hop import verify_native_hop_business
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 from .peer_binary_cache import source_files
 from .port_budget import validate_profile_ports
@@ -227,6 +235,15 @@ def _finalize_window(root, args, record, prepared, manifest, core_sha):
         prepared["acceptanceManifest"], prepared, record["build"], core_sha, record
     )
     record["acceptanceManifest"] = bound
+    if manifest.get("nativeHopAckWitness"):
+        client = guest.get("driver") or {}
+        record["peer"]["hopBusiness"] = verify_native_hop_business(
+            root / "linux-client", record, manifest, bound, *_origins(client, manifest)
+        )
+        client.pop("nativeHopAckWitness", None)
+        ((guest.get("workload") or {}).get("driver") or {}).pop(
+            "nativeHopAckWitness", None
+        )
     record["actualExecutionContext"] = context = bound["actualExecutionContext"]
     linux_reference_pair.attach_reference(record)
     environment = record["environment"]["linuxGuest"]
@@ -426,6 +443,7 @@ def run_window(root, args, profile, mode, *, core, driver, origin):
     router_image = getattr(args, "router_image", None)
     packet_path = OPENWRT_PACKET_PATH if router_image else LINUX_PACKET_PATH
     preflight = getattr(args, "preflight_only", False)
+    hop = bool(router_image and not preflight and profile.name in HOP_PROFILES)
     reference_build = (
         None if preflight else getattr(args, "reference_build_record", None)
     )
@@ -541,6 +559,7 @@ def run_window(root, args, profile, mode, *, core, driver, origin):
                     group_id=getattr(args, "group_id", 1),
                     execution_round=getattr(args, "execution_round", None),
                     preflight_only=preflight,
+                    native_hop_ack_witness=hop,
                 )
                 record["preparation"] = prepared
                 record["workloadVersion"] = prepared["workloadVersion"]
@@ -551,15 +570,13 @@ def run_window(root, args, profile, mode, *, core, driver, origin):
                 job, mount = _stage_client(root, manifest, core_binary, driver_binary)
                 verify_inputs(root / "inputs", prepared)
                 record["inputVerification"]["before"] = True
-                if (
-                    observe_peer_window(peer, manifest, "before", kind="linux")[
-                        "verified"
-                    ]
-                    is not True
-                ):
+                before = observe_peer_window(peer, manifest, "before", kind="linux")
+                if before["verified"] is not True:
                     raise ValueError(
                         "proxy owner identity changed before Vole measurement"
                     )
+                if hop:
+                    observe_native_hop_ports(peer, profile, before)
                 record["networkExecuted"] = True
                 try:
                     guest.python(
@@ -576,6 +593,8 @@ def run_window(root, args, profile, mode, *, core, driver, origin):
                     if report_path.is_file():
                         record["linuxGuest"] = _json(report_path)
                     after = observe_peer_window(peer, manifest, "after", kind="linux")
+                    if hop:
+                        observe_native_hop_ports(peer, profile, after)
                     record["peer"]["identityVerified"] = after["verified"]
                 for item in origins:
                     item.observe("after")
@@ -661,14 +680,14 @@ def run_window(root, args, profile, mode, *, core, driver, origin):
 
 def execute(args, plan, rows, options):
     from .matrix import execute_queue
-    from .openwrt_build import build_musl
+    from .openwrt_build import build_musl, check_hop_build
     from .openwrt_link import probe
 
     router = args.platform == "openwrt-25"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", metavar="vole=PATH", required=True)
     parser.add_argument(
-        "--build", choices=("core", "driver", "origin", "reference", "all")
+        "--build", choices=("core", "hop-core", "driver", "origin", "reference", "all")
     )
     parser.add_argument("--image", required=True)
     parser.add_argument("--router-image")
@@ -678,6 +697,7 @@ def execute(args, plan, rows, options):
     for flag in (
         "assets",
         "core-build",
+        "hop-core-build",
         "driver-build",
         "origin-build",
         "reference-build",
@@ -692,6 +712,8 @@ def execute(args, plan, rows, options):
         parser.error("use --router-image only with OpenWrt")
     if args.check_link and not router:
         parser.error("the LAN probe requires an OpenWrt router")
+    if not router and (args.build == "hop-core" or args.hop_core_build):
+        parser.error("the HY2 witness CLI requires OpenWrt")
     if (
         not args.build
         and not args.check_link
@@ -716,14 +738,19 @@ def execute(args, plan, rows, options):
     os.environ.update(env)
     try:
         if args.build:
-            if args.build in ("core", "all"):
+            if args.build in ("core", "hop-core", "all"):
                 if router:
                     if not args.musl_toolchain:
                         parser.error(
                             "supply an ARM64 rust:1-alpine OCI --musl-toolchain"
                         )
+                    hop = args.build == "hop-core"
                     build_musl(
-                        root / "core", args.image, args.source, args.musl_toolchain
+                        root / ("hop-core" if hop else "core"),
+                        args.image,
+                        args.source,
+                        args.musl_toolchain,
+                        hop=hop,
                     )
                 else:
                     build_core(root / "core", args.image, args.source)
@@ -765,6 +792,7 @@ def execute(args, plan, rows, options):
             != ("openwrt-musl-vole-cli" if router else "linux-compound-vole-cli")
             or core.get("source") != source
             or core.get("image") != args.image
+            or core.get("hy2HopWitnessFeature")
             or driver.get("source") != source
             or driver.get("executionDriver") != "linux-vole"
             or shared_sources(FIXTURE_ROOT / "native_load_generator/src")
@@ -776,6 +804,11 @@ def execute(args, plan, rows, options):
             raise ValueError("Core, driver or origin has changed since the build")
         for record in (core, driver, origin):
             _artifact(record)
+        hop_core = None
+        if args.hop_core_build:
+            hop_core = _json(args.hop_core_build)
+            check_hop_build(core, hop_core)
+            _artifact(hop_core)
         args.reference_build_record = (
             _json(args.reference_build) if args.reference_build else None
         )
@@ -802,6 +835,15 @@ def execute(args, plan, rows, options):
             "reference": (args.reference_build_record or {}).get("binarySHA256"),
         }
 
+        def selected_core(w):
+            if not router or w["profileID"] not in HOP_PROFILES or args.preflight_only:
+                return core
+            if not hop_core:
+                raise ValueError(
+                    "OpenWrt native HY2 hop windows require --hop-core-build"
+                )
+            return hop_core
+
         def bind(w):
             profile = profiles[w["profileID"]]
             peers = (
@@ -812,7 +854,7 @@ def execute(args, plan, rows, options):
             return {
                 "inputs": digest(frozen | {"peers": peers}),
                 "coreCommit": source["commit"],
-                "coreSHA256": core["binarySHA256"],
+                "coreSHA256": selected_core(w)["binarySHA256"],
                 "benchmarkCommit": benchmark["commit"],
             }
 
@@ -824,6 +866,9 @@ def execute(args, plan, rows, options):
                 raise ValueError("frozen sources changed between windows")
             launch = argparse.Namespace(**vars(args))
             launch.preflight_only = preflight
+            selected = selected_core(w)
+            if selected is hop_core:
+                launch.core_build = args.hop_core_build
             launch.group_id = w["groupID"]
             launch.execution_round = w["executionRound"]
             record = run_window(
@@ -831,7 +876,7 @@ def execute(args, plan, rows, options):
                 launch,
                 profiles[w["profileID"]],
                 w["processingMode"],
-                core=core,
+                core=selected,
                 driver=driver,
                 origin=origin,
             )

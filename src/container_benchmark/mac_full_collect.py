@@ -1256,15 +1256,21 @@ def _cpu(usage, wall):
     }
 
 
+def _hop_identity(packet_path):
+    from . import mac_native_hop as hop
+
+    if packet_path == OPENWRT_PACKET_PATH:
+        return hop.ROUTER_SOURCE, hop.ROUTER_COUNTER_BASIS
+    if packet_path == WINDOWS_PACKET_PATH:
+        from .windows_uwp_hysteria_hop import COUNTER_BASIS, SOURCE
+
+        return SOURCE, COUNTER_BASIS
+    return hop.SOURCE, hop.PEER_COUNTER_BASIS
+
+
 def hop_business_evidence(peer, driver_manifest, public_manifest):
     """Use the actual joined application's window proof, keeping UNKNOWN intact."""
-    from .mac_native_hop import CORE_FEATURE, PEER_COUNTER_BASIS, PROFILES, SOURCE
-    from .windows_uwp_hysteria_hop import (
-        COUNTER_BASIS as WINDOWS_COUNTER_BASIS,
-    )
-    from .windows_uwp_hysteria_hop import (
-        SOURCE as WINDOWS_HOP_SOURCE,
-    )
+    from .mac_native_hop import CORE_FEATURE, PROFILES
 
     business = _mapping(peer.get("hopBusiness"))
     if not business or (
@@ -1273,12 +1279,14 @@ def hop_business_evidence(peer, driver_manifest, public_manifest):
     ):
         return None
     source = business.get("source")
-    windows = public_manifest.get("packetPath") == WINDOWS_PACKET_PATH
-    native_source = WINDOWS_HOP_SOURCE if windows else SOURCE
-    native_basis = WINDOWS_COUNTER_BASIS if windows else PEER_COUNTER_BASIS
+    path = public_manifest.get("packetPath")
+    native_source, native_basis = _hop_identity(path)
     if (
         driver_manifest.get("nativeHopAckWitness") is True
-        or (windows and public_manifest.get("profileID") in PROFILES)
+        or (
+            path in (WINDOWS_PACKET_PATH, OPENWRT_PACKET_PATH)
+            and public_manifest.get("profileID") in PROFILES
+        )
     ) and source != native_source:
         return None
     if source == native_source:
@@ -1854,6 +1862,9 @@ def collect(public_manifest, driver_manifest, run_record):
         actual_ports = sorted(
             int(port) for port, count in hop_counts.items() if count > 0
         )
+    if hopping and public_manifest["packetPath"] == OPENWRT_PACKET_PATH:
+        # The terminal peer totals may include a subsequent Mihomo comparison.
+        actual_ports = _mapping(peer.get("hopBusiness")).get("actualTrafficPorts")
     evidence["ports"] = {
         "available": "candidatePorts" in run_record,
         "candidatePorts": deepcopy(run_record.get("candidatePorts")),
@@ -1872,11 +1883,9 @@ def collect(public_manifest, driver_manifest, run_record):
         else None,
     }
     if hopping and driver_manifest.get("nativeHopAckWitness") is True:
-        from .mac_native_hop import SOURCE
-        from .windows_uwp_hysteria_hop import SOURCE as WINDOWS_HOP_SOURCE
-
+        source, _ = _hop_identity(public_manifest["packetPath"])
         proof = _mapping(peer.get("hopBusiness"))
-        if proof.get("source") == (WINDOWS_HOP_SOURCE if windows else SOURCE):
+        if proof.get("source") == source:
             evidence["ports"]["nativeHopWitness"] = _public(deepcopy(proof))
     extension = _mapping(driver.get("networkExtension"))
     memory = evaluate_memory(extension, qualified=False)

@@ -43,12 +43,12 @@ impl Role {
                 receipt["referenceDriverRunID"] = manifest["runID"].clone();
                 receipt["declaredOriginServerRunIDs"] =
                     manifest["declaredOriginServerRunIDs"].clone();
-                receipt["samePlatform"] = json!(false);
+                receipt["samePlatform"] = manifest["samePlatform"].clone();
                 receipt["numerator"] = json!(
                     "actual received application payload; no content verification or JS processing cost"
                 );
                 receipt["representationDifference"] = json!(
-                    "kernel TCP/UDP sockets in isolated Linux namespace, stock Mihomo Mips raw-IP TUN; Mac uses userspace client stack and Darwin frames"
+                    "Kernel TCP and UDP sockets in an isolated Linux network namespace using the stock Mihomo TUN stack"
                 );
             }
             Self::Vole => {

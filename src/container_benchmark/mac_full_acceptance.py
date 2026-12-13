@@ -560,6 +560,13 @@ def automatic_relative_min_candidates(manifest):
 
 
 def _eligible_stage(manifest, stage):
+    if not valid_stage_receipts(manifest, stage):
+        return False
+    return stage["scopeSHA256"] == scope_digest(manifest)
+
+
+def valid_stage_receipts(manifest, stage):
+    """Check the claimed scope and audit before launch, never grant eligibility."""
     if not isinstance(stage, dict) or stage.get("kind") is not None:
         return False
     attempts = stage.get("attempts")
@@ -568,9 +575,9 @@ def _eligible_stage(manifest, stage):
         or not 2 <= len(attempts) <= MAX_PRODUCTION_CANDIDATES
     ):
         return False
-    scope = scope_digest(manifest)
+    scope = stage.get("scopeSHA256")
     if not (
-        stage.get("scopeSHA256") == scope
+        is_sha256(scope)
         and stage.get("windowID") == manifest["windowID"]
         and stage.get("workloadVersion") == WORKLOAD_VERSION
         and stage.get("schemaVersion") == 1

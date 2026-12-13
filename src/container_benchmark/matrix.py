@@ -84,6 +84,11 @@ def _checkpoint(args, plan):
 
         if valid is not True or report.get("preflightOnly") != row["preflight"]:
             raise ValueError("resume requires independently passed evidence")
+        if args.platform == "windows-uwp":
+            from .windows_uwp_compound import report_stage_digest
+
+            if report_stage_digest(report) != row.get("stageSHA256"):
+                raise ValueError("checkpoint candidate stage differs from the report")
     return previous
 
 
@@ -183,6 +188,14 @@ def execute_queue(args, plan, rows, run, bind):
         print(f"{name} starting", flush=True)
         record, path = run(w, name, preflight)
         result = _result(record, path, w, preflight, binding)
+        if args.platform == "windows-uwp":
+            from .windows_uwp_compound import report_stage_digest
+
+            expected = None if preflight else getattr(args, "stage_digest", None)
+            if report_stage_digest(record) != expected:
+                raise ValueError("Windows report differs from the requested stage")
+            if expected is not None:
+                result["stageSHA256"] = expected
         if preflight:
             state["preflight"][str(w["groupID"])] = result
         else:
@@ -214,6 +227,10 @@ def execute_queue(args, plan, rows, run, bind):
         passed = state["windows"].get(key, {})
         if (
             passed.get("passed")
+            and (
+                args.platform != "windows-uwp"
+                or passed.get("stageSHA256") == getattr(args, "stage_digest", None)
+            )
             and (
                 passed.get("binding") == binding
                 or passed.get("impactReview", {}).get("target") == binding
@@ -273,6 +290,23 @@ def main(argv=None):
         parser.error("only macOS has a weak-network scenario")
     plan = build_plan(packet_path=PLATFORMS[args.platform], weak_network=args.weak)
     rows = selected(plan, args)
+    if args.platform == "windows-uwp" and args.stage is not None:
+        if (
+            len(rows) != 1
+            or args.list
+            or args.preflight_only
+            or "--build-generator" in options
+            or "--checkpoint-action" in options
+            or any(
+                r["readiness"] == "platform-unsupported"
+                and rows[0]["windowID"] in r["windowIDs"]
+                for r in plan["rounds"]
+            )
+        ):
+            parser.error("--stage requires one runnable Windows measurement")
+        from .windows_uwp_compound import read_stage
+
+        args.stage_digest = digest(read_stage(args.stage, rows[0]))
     if args.list:
         if options:
             parser.error("unknown list arguments: " + " ".join(options))
@@ -335,6 +369,8 @@ def device(args, plan, rows, options):
         launch += ["--root" if args.platform == "macos" else "--output", str(path)]
         if preflight:
             launch.append("--preflight-only")
+        elif args.platform == "windows-uwp" and args.stage is not None:
+            launch += ["--stage", str(args.stage)]
         if args.platform == "macos":
             run(launch, scheduled=w)
         else:

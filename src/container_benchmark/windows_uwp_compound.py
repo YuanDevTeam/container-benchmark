@@ -21,12 +21,14 @@ from . import windows_uwp_lab as lab
 from .geodata import witnesses
 from .mac_driver import _json
 from .mac_full_collect import _origins, _public
-from .mac_full_plan import WINDOWS_PACKET_PATH, build_plan
+from .mac_full_plan import WINDOWS_PACKET_PATH, build_plan, digest
 from .mac_full_runtime import (
     Origin,
     WindowsRouteObserver,
     finalize_window,
     stage_peer_artifacts,
+    valid_windows_stage,
+    windows_stage_matches,
 )
 from .pressure_catalog import catalogue
 from .windows_caddy_identity import CaddyIdentity
@@ -43,6 +45,34 @@ __all__ = [
 ]
 
 CADDY_MTLS_PROFILE = "vless-caddy-xhttp-h3-mtls"
+
+
+def read_stage(path, window):
+    stage = _json(path)
+    if not valid_windows_stage(window, stage) or _public(stage) != stage:
+        raise ValueError("Windows --stage requires audited, closed window receipts")
+    return stage
+
+
+def report_stage_digest(report):
+    """A checkpoint may reuse only the stage actually audited for this run."""
+    assessment = report.get("acceptance") or {}
+    stage = assessment.get("stage")
+    if stage is None:
+        if assessment.get("status") == "PASS_RELATIVE":
+            raise ValueError("relative Windows acceptance has no candidate receipts")
+        return None
+    bound = report.get("acceptanceManifest") or {}
+    if (
+        report.get("preflightOnly") is not False
+        or (assessment.get("accepted") and report.get("executionStatus") != "MEASURED")
+        or report.get("windowID") != bound.get("windowID")
+        or assessment.get("windowID") != bound.get("windowID")
+        or not windows_stage_matches(bound, stage, report.get("runID"))
+        or assessment.get("scopeSHA256") != stage["scopeSHA256"]
+    ):
+        raise ValueError("candidate stage does not match the Windows report")
+    return digest(stage)
 
 
 def _utc():
@@ -286,12 +316,14 @@ def run_window(args):
             raw_hop, record, manifest, receipts, valid
         )
     device_window.attach_device(root, manifest, record)
-    finalize_window(root, manifest, prepared, record, core_sha)
+    finalize_window(
+        root, manifest, prepared, record, core_sha, stage=getattr(args, "stage", None)
+    )
     return record
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--list", action="store_true")
     action.add_argument("--build-generator", action="store_true")
@@ -314,8 +346,13 @@ def main(argv=None):
     ):
         parser.add_argument("--" + key, type=Path)
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--stage", type=Path)
     args = parser.parse_args(argv)
     plan = build_plan(packet_path=WINDOWS_PACKET_PATH)
+    if args.stage is not None and (
+        args.list or args.build_generator or args.preflight_only
+    ):
+        parser.error("--stage requires a measured Windows window")
     if args.list:
         print(
             json.dumps(
@@ -346,6 +383,8 @@ def main(argv=None):
             r["readiness"] == "platform-unsupported" and identifier in r["windowIDs"]
             for r in plan["rounds"]
         ):
+            if args.stage is not None:
+                parser.error("--stage requires a supported Windows profile")
             print(
                 json.dumps({"windowID": identifier, "status": "PLATFORM_UNSUPPORTED"})
             )
@@ -366,6 +405,11 @@ def main(argv=None):
     ):
         if not getattr(args, field):
             parser.error("missing --" + field.replace("_", "-"))
+    if args.stage is not None:
+        window = next((w for w in plan["windows"] if w["windowID"] == identifier), None)
+        if window is None:
+            parser.error("--stage requires one exact Windows window")
+        args.stage = read_stage(args.stage, window)
     record = run_window(args)
     print(json.dumps(device_window.device_summary(record), indent=2))
     passed = (

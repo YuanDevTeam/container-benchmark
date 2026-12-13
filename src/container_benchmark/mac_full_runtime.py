@@ -35,9 +35,13 @@ from .mac_full_peer import observe_peer_window
 from .mac_full_plan import (
     ANDROID_PACKET_PATH,
     LINUX_PATHS,
+    MAX_PRODUCTION_CANDIDATES,
     WEAK_WORKLOAD_VERSION,
     WINDOWS_PACKET_PATH,
     digest,
+    is_sha256,
+    scope_digest,
+    valid_comparison_context,
 )
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 from .pressure_peers import PeerLab
@@ -1281,7 +1285,53 @@ def _maybe_reference(
         )
 
 
-def finalize_window(root, manifest, prepared, record, core_binary_sha256):
+def valid_windows_stage(window, stage):
+    from .mac_full_acceptance import valid_stage_receipts
+
+    if not valid_stage_receipts(window, stage):
+        return False
+    attempts = stage["attempts"]
+    reports = {a["closedWindow"]["reportSHA256"] for a in attempts}
+    limit = MAX_PRODUCTION_CANDIDATES
+    exhausted = len(attempts) == limit
+    if (
+        len(reports) != len(attempts)
+        or type(stage["optimizationCandidateCount"]) is not int
+        or stage.get("maximumCandidates", limit) != limit
+        or stage.get("limitReached", exhausted) is not exhausted
+    ):
+        return False
+    return all(
+        isinstance(a.get("parentBuildIdentity"), str)
+        and a["parentBuildIdentity"].strip()
+        and a.get("targetWindowID", window["windowID"]) == window["windowID"]
+        and a["candidateID"].strip()
+        and a["candidateBuildIdentity"].strip()
+        and a["closedWindow"]["runID"].strip()
+        for a in attempts
+    )
+
+
+def windows_stage_matches(bound, stage, run_id):
+    """Recompute the scope from the measured inputs, including the host adapter."""
+    context = bound.get("comparisonContext")
+    return (
+        bound.get("packetPath") == WINDOWS_PACKET_PATH
+        and valid_comparison_context(context)
+        and context["tunKind"] == WINDOWS_PACKET_PATH
+        and is_sha256(context["environmentIdentity"])
+        and is_sha256(bound.get("identity", {}).get("inputsSHA256"))
+        and isinstance(run_id, str)
+        and bool(run_id.strip())
+        and valid_windows_stage(bound, stage)
+        and scope_digest(bound) == stage["scopeSHA256"]
+        and all(row["closedWindow"]["runID"] != run_id for row in stage["attempts"])
+    )
+
+
+def finalize_window(
+    root, manifest, prepared, record, core_binary_sha256, *, stage=None
+):
     """Persist public observations before removing this window's private inputs."""
     from .mac_full_acceptance import assess_window
     from .mac_full_collect import bind_window, collect, public_record
@@ -1303,6 +1353,15 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
     )
     record["acceptanceManifest"] = bound
     record["actualExecutionContext"] = bound["actualExecutionContext"]
+    # Scope is not available until the actual device, peer and inputs are bound.
+    # Keep both persistence steps and private cleanup even on a mismatch.
+    reject_stage = stage is not None and (
+        weak
+        or record["preflightOnly"] is not False
+        or not windows_stage_matches(bound, stage, record["runID"])
+        or record.get("environment", {}).get("environmentIdentity")
+        != bound["comparisonContext"]["environmentIdentity"]
+    )
     if weak:
         record["actualExecutionContext"]["weakNetem"] = deepcopy(
             record.get("weakNetem", {})
@@ -1351,8 +1410,13 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
         else:
             record["evidence"] = collect(bound, manifest, record)
             record["acceptance"] = assess_window(
-                bound, record["evidence"], reference=record.get("reference")
+                bound,
+                record["evidence"],
+                reference=record.get("reference"),
+                stage=None if reject_stage else stage,
             )
+        if reject_stage:
+            record["acceptance"].update(accepted=False, status="INVALID_STAGE")
 
     assess()
     persist()
@@ -1414,3 +1478,5 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
         check["passed"] = bool(check["checks"]) and all(check["checks"].values())
         check["status"] = "PASS" if check["passed"] else "FAIL"
     persist()
+    if reject_stage:
+        raise ValueError("candidate stage differs from the measured Windows scope")

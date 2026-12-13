@@ -5,6 +5,9 @@ param(
     [Parameter(Mandatory)][string]$LabRoot,
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version,
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{40}$')][string]$Thumbprint,
+    [switch]$Egress,
+    [switch]$BindingProbe,
+    [string]$CargoTargetDir,
     [switch]$Install
 )
 $ErrorActionPreference = 'Stop'
@@ -19,7 +22,9 @@ $Root = [IO.Path]::GetFullPath($LabRoot)
 $Target = 'x86_64-pc-windows-msvc'
 $Cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$Thumbprint"
 if (!$Cert.HasPrivateKey) { throw 'Select the existing test package signing identity' }
-$Archive = Join-Path $Root "packages\Vole.UwpWslEnv.Dev_$($Version)_x64.msix"
+if ($BindingProbe -and !$Egress) { throw 'Use -BindingProbe only with -Egress' }
+$Identity = if ($BindingProbe) { 'Vole.BindingProbe.Dev' } elseif ($Egress) { 'Vole.Egress.Dev' } else { 'Vole.UwpWslEnv.Dev' }
+$Archive = Join-Path $Root "packages\$($Identity)_$($Version)_x64.msix"
 $Work = Join-Path $Root "staging\$Version"
 $Package = Join-Path $Work 'package'
 if ((Test-Path -LiteralPath $Work) -or (Test-Path -LiteralPath $Archive)) {
@@ -29,7 +34,9 @@ New-Item -ItemType Directory -Path $Package | Out-Null
 [IO.Directory]::CreateDirectory((Split-Path $Archive)) | Out-Null
 $EnvFile = Join-Path $Work 'build.env'
 $Cargo = Join-Path $Root 'target'
-$Binaries = Join-Path $Cargo "$Target\release"
+if ($CargoTargetDir) { $Cargo = [IO.Path]::GetFullPath($CargoTargetDir) }
+$Profile = if ($BindingProbe) { 'ci-release' } else { 'release' }
+$Binaries = Join-Path $Cargo "$Target\$Profile"
 $Before = @{}
 Push-Location $Core
 try {
@@ -43,9 +50,19 @@ try {
         [Environment]::SetEnvironmentVariable($key, $value)
     }
     $Features = 'ffi,windows-uwp,interop-test,interop-test-hy2-hop'
-    Invoke-BuildTool cargo @('build','--locked','--release','--target',$Target,
+    if ($Egress) { $Features = 'ffi,windows-uwp' }
+    $Before.VOLE_UWP_VERIFY_BINDING = $env:VOLE_UWP_VERIFY_BINDING
+    $env:VOLE_UWP_VERIFY_BINDING = $null
+    $Extra = @()
+    if ($BindingProbe) {
+        $Features = 'ffi,windows-uwp,interop-test'
+        $env:VOLE_UWP_VERIFY_BINDING = '1'
+        $Extra = @('--config','profile.ci-release.package.vole.opt-level=0',
+                   '--config','profile.ci-release.package.vole.codegen-units=128')
+    }
+    Invoke-BuildTool cargo (@('build','--locked','--profile',$Profile,'--target',$Target,
         '--target-dir',$Cargo,'--no-default-features','--features',$Features,'--lib',
-        '--bin','vole-windows-vpn-host','--bin','vole-windows-session-host')
+        '--bin','vole-windows-vpn-host','--bin','vole-windows-session-host') + $Extra)
     if ((Invoke-BuildTool git @('rev-parse','HEAD')).Trim() -ne $Revision -or
             (Invoke-BuildTool git @('status','--porcelain'))) {
         throw 'Vole changed while the UWP hosts were being built'
@@ -60,10 +77,19 @@ finally {
 foreach ($file in 'vole.dll','vole-windows-vpn-host.exe','vole-windows-session-host.exe') {
     Copy-Item -LiteralPath (Join-Path $Binaries $file) -Destination $Package
 }
-Invoke-BuildTool cl.exe @('/nologo','/std:c++20','/EHsc','/MD','/O2',"/I$Core\include",
-    "$PSScriptRoot\Matrix.cpp","/Fo$Work\Matrix.obj","/Fe$Package\VoleMatrix.exe",
+$Entry = if ($Egress) { "$PSScriptRoot\..\windows_egress\Egress.cpp" } else { "$PSScriptRoot\Matrix.cpp" }
+$HostName = if ($Egress) { 'VoleEgress' } else { 'VoleMatrix' }
+$Defines = if ($BindingProbe) { '/DBINDING_PROBE=1' } else { '/DBINDING_PROBE=0' }
+Invoke-BuildTool cl.exe @('/nologo','/std:c++20','/EHsc','/MD','/O2',$Defines,"/I$Core\include",
+    $Entry,"/Fo$Work\$HostName.obj","/Fe$Package\$HostName.exe",
     '/link',"$Binaries\vole.dll.lib",'windowsapp.lib')
 $Manifest = [IO.File]::ReadAllText("$PSScriptRoot\AppxManifest.xml.in")
+if ($Egress) {
+    $Manifest = $Manifest.Replace('Vole.UwpWslEnv.Dev',$Identity).Replace('Matrix','Egress').Replace('vole-uwp-benchmark.exe','vole-egress.exe')
+    if ($BindingProbe) {
+        $Manifest = $Manifest.Replace('vole-egress.exe','vole-binding-probe.exe').Replace('Vole Egress Test','Vole Binding Probe')
+    }
+}
 $Publisher = [Security.SecurityElement]::Escape($Cert.Subject)
 $Manifest = $Manifest.Replace('__VERSION__',$Version).Replace('__PUBLISHER__',$Publisher)
 [IO.File]::WriteAllText("$Package\AppxManifest.xml",$Manifest)
@@ -88,6 +114,8 @@ $Receipt = @{
     coreSHA256 = (Get-FileHash "$Package\vole.dll").Hash.ToLowerInvariant()
     packageSHA256 = (Get-FileHash $Archive).Hash.ToLowerInvariant()
     features = $Features
+    profile = $Profile
+    bindingProbe = [bool]$BindingProbe
     target = $Target
 }
 [IO.File]::WriteAllText("$Archive.json", ($Receipt | ConvertTo-Json))

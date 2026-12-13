@@ -13,8 +13,14 @@ from container_benchmark import egress_continuity as continuity
 from container_benchmark.windows_egress import ECHO, OBSERVER
 
 ECHO_REPLY = runpy.run_path(str(OBSERVER.with_name("origin.py")))["reply"]
-ARGS = SimpleNamespace(target="10.253.0.5", tun_ip="198.18.0.2")
 PEER = ("192.168.8.106", 53002)
+ARGS = SimpleNamespace(
+    target="10.253.0.5",
+    tun_ip="198.18.0.2",
+    lab=SimpleNamespace(
+        cards={"ethernet": ("a", PEER[0]), "wifi": ("b", "192.168.8.226")}
+    ),
+)
 NETWORK = {
     "capture": {"index": 42},
     "owners": [{"pid": 1234}],
@@ -231,6 +237,7 @@ class ProbeTests(unittest.TestCase):
         ):
             self.open_socket.assert_not_called()
             live.confirm(NETWORK)
+            self.assertEqual(live.session[2], {PEER[0], "192.168.8.226"})
             live.mark("prefer-b")
             live.confirm(NETWORK)
             raise ValueError("controller failed")
@@ -241,6 +248,23 @@ class ProbeTests(unittest.TestCase):
             self.assertGreaterEqual(summary["verified"], 2)
             self.assertEqual(summary["verified"], summary["sent"])
             self.assertEqual(summary["samples"][0]["coreSocket"]["pid"], 1234)
+
+    def test_recovery_recognizes_wifi_before_the_next_network_snapshot(self):
+        # The previous state has no Wi-Fi address. Check the returned endpoint
+        # against the original lease and owner, not just the previous snapshot.
+        self.host.workers = [Mock(done=lambda: False)]
+        self.host.mark("reconnect")
+        for probe in self.host.probes:
+            probe.ready = Mock()
+        self.host.confirm(NETWORK)
+        self.probe.ready.clear.assert_called_once()
+        self.probe._receive = Mock(return_value={"ip": "192.168.8.226", "port": 53001})
+        self.probe.tick()
+        self.assertEqual(self.probe.samples[-1]["coreSocket"]["pid"], 1234)
+        self.probe._receive.return_value = {"ip": "192.168.8.9", "port": 53001}
+        self.probe.tick()
+        self.assertNotIn("coreSocket", self.probe.samples[-1])
+        self.host.windows.owned.assert_called_once()
 
     def test_monitor_without_verified_phase_does_nothing(self):
         with (

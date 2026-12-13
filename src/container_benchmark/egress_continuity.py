@@ -198,7 +198,7 @@ class _Probe:
             and m.windows.owned(self.kind, pid, peer, ECHO)
         ):
             sample["coreSocket"] = peer | {"pid": pid}
-            if m.session is session and sent >= m.since:
+            if m.session is session:
                 self.ready.set()
 
     def run(self):
@@ -275,7 +275,6 @@ class _Monitor:
             "transitions": [],
         }
         self.start = time.monotonic()
-        self.since = 0
         self.pool = pool
         self.stop = threading.Event()
         self.probes = [_Probe(self, kind) for kind in ("tcp", "udp")]
@@ -291,19 +290,17 @@ class _Monitor:
 
     def mark(self, phase):
         self.check()
-        self.since = self.ms()
-        self.result["transitions"].append({"phase": phase, "startMs": self.since})
-        for probe in self.probes:
-            probe.ready.clear()
+        self.result["transitions"].append({"phase": phase, "startMs": self.ms()})
 
     def confirm(self, network):
         self.check()
-        session = (
+        # The last confirmed snapshot may be Ethernet-only while Wi-Fi is
+        # already back. Both GUID/address pairs are pinned by the lab lease.
+        self.session = (
             network["capture"]["index"],
             network["owners"][0]["pid"],
-            frozenset(ip for nic in network["uplinks"] for ip in nic["addresses"]),
+            frozenset(ip for _, ip in self.args.lab.cards.values()),
         )
-        self.session = session
         if not self.workers:
             self.windows = WindowsTables(self.args)
             self.workers = [self.pool.submit(p.run) for p in self.probes]
@@ -313,6 +310,8 @@ class _Monitor:
                     raise TimeoutError(f"no verified baseline {probe.kind} echo")
         else:
             self.result["transitions"][-1]["confirmedMs"] = self.ms()
+            for probe in self.probes:
+                probe.ready.clear()
             # Leave a short observation interval after a new TUN becomes
             # eligible. An absent diagnostic reply never replaces stage evidence.
             deadline = time.monotonic() + 1.25

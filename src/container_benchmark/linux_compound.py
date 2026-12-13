@@ -674,6 +674,7 @@ def execute(args, plan, rows, options):
     parser.add_argument("--router-image")
     parser.add_argument("--check-link", action="store_true")
     parser.add_argument("--revision")
+    parser.add_argument("--impact-review", type=Path)
     for flag in (
         "assets",
         "core-build",
@@ -793,14 +794,11 @@ def execute(args, plan, rows, options):
         args.conclusions = BENCHMARK_ROOT / "conclusions" / root.name
         args.conclusions.mkdir(mode=0o700, parents=True, exist_ok=False)
         frozen = {
-            "source": source,
-            "core": core["binarySHA256"],
             "driver": driver["binarySHA256"],
             "origin": origin["binarySHA256"],
             "image": args.image,
             "router": args.router_image,
             "revision": args.revision,
-            "benchmark": benchmark["tree"],
             "reference": (args.reference_build_record or {}).get("binarySHA256"),
         }
 
@@ -811,7 +809,12 @@ def execute(args, plan, rows, options):
                 if profile.name != "direct"
                 else {}
             )
-            return digest(frozen | {"peers": peers})
+            return {
+                "inputs": digest(frozen | {"peers": peers}),
+                "coreCommit": source["commit"],
+                "coreSHA256": core["binarySHA256"],
+                "benchmarkCommit": benchmark["commit"],
+            }
 
         def run(w, name, preflight):
             if (

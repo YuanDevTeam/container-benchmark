@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from container_benchmark.inputs import save
+from container_benchmark.inputs import save, sha256
 from container_benchmark.mac_full_acceptance import automatic_relative_min_candidates
 from container_benchmark.mac_full_collect import _linux_tun_verified
 from container_benchmark.mac_full_plan import (
@@ -99,15 +99,45 @@ class RouterMatrix(unittest.TestCase):
                 save(path, report)
                 return report, path
 
+            binding = {"inputs": "base", "coreCommit": "a", "benchmarkCommit": "b"}
+
             def run_next():
                 return execute_queue(
-                    args, self.plan, self.plan["windows"][:2], run, lambda w: "frozen"
+                    args,
+                    self.plan,
+                    self.plan["windows"][:2],
+                    run,
+                    lambda w: binding.copy(),
                 )
 
             self.assertEqual(run_next(), 0)
             args.resume = out / "checkpoint.json"
             self.assertEqual(run_next(), 0)
             self.assertEqual(len(calls), 3)
+            binding["coreCommit"] = "next"
+            key = self.plan["windows"][0]["windowID"]
+            args.impact_review = out / "scope.json"
+            save(
+                args.impact_review,
+                {
+                    "coreCommit": "next",
+                    "benchmarkCommit": "b",
+                    "checkpointSHA256": sha256(args.resume),
+                    "reason": "Only the mixed rule path changed",
+                    "unaffectedWindowIDs": [key],
+                },
+            )
+            binding["inputs"] = "different-peer"
+            with self.assertRaises(ValueError):
+                run_next()
+            binding["inputs"] = "base"
+            self.assertEqual(run_next(), 0)
+            self.assertEqual(
+                [name for name in calls[3:] if not name.endswith("-check")], [calls[2]]
+            )
+            args.impact_review = None
+            self.assertEqual(run_next(), 0)
+            self.assertEqual(len(calls), 5)
             save(out / (calls[-1] + ".json"), {})
             with self.assertRaises(ValueError):
                 _checkpoint(args, self.plan)

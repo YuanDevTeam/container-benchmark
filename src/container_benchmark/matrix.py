@@ -127,9 +127,50 @@ def _result(record, path, window, preflight, binding):
     }
 
 
+def _apply_review(args, plan, state, bind):
+    """Credit only explicitly reviewed, unchanged workloads on a new build."""
+    review = _load(args.impact_review)
+    reason = review.get("reason")
+    ids = review.get("unaffectedWindowIDs")
+    if (
+        not args.resume
+        or review.get("checkpointSHA256") != sha256(args.resume)
+        or not isinstance(reason, str)
+        or not reason.strip()
+        or not isinstance(ids, list)
+        or not ids
+        or not all(isinstance(key, str) for key in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        raise ValueError(
+            "impact review requires an exact checkpoint, reason and windows"
+        )
+    catalogue = {w["windowID"]: w for w in plan["windows"]}
+    for key in ids:
+        row = state["windows"].get(key, {})
+        if key not in catalogue or row.get("id") != key or not row.get("passed"):
+            raise ValueError("only previously accepted windows can be carried forward")
+        current = bind(catalogue[key])
+        original = row["binding"]
+        if (
+            not isinstance(original, dict)
+            or original["inputs"] != current["inputs"]
+            or review.get("coreCommit") != current["coreCommit"]
+            or review.get("benchmarkCommit") != current["benchmarkCommit"]
+        ):
+            raise ValueError("impact review cannot change test inputs, peers or target")
+        row["impactReview"] = {
+            "target": current,
+            "reason": reason,
+            "checkpointSHA256": review["checkpointSHA256"],
+        }
+
+
 def execute_queue(args, plan, rows, run, bind):
     """Run uncredited windows and retain each original receipt."""
     state = _checkpoint(args, plan)
+    if getattr(args, "impact_review", None):
+        _apply_review(args, plan, state, bind)
     checkpoint = args.conclusions / "checkpoint.json"
     seen = set()
 
@@ -173,7 +214,10 @@ def execute_queue(args, plan, rows, run, bind):
         passed = state["windows"].get(key, {})
         if (
             passed.get("passed")
-            and passed.get("binding") == binding
+            and (
+                passed.get("binding") == binding
+                or passed.get("impactReview", {}).get("target") == binding
+            )
             and not args.retest_passed
         ):
             continue

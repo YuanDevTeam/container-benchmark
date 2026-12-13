@@ -31,3 +31,7 @@ uv run --locked container-benchmark matrix --help
 1. 按入口要求提供冻结的构建、镜像、GeoData 和运行目录。先测 `direct` 的 `js`、`mixed` 两窗，再测 `vless-xhttp-reality` 的相同两窗。代理前检需核对实际入口和原站观察到的对端出口。
 2. 有效的四个正式基线窗计入 350 窗。按[统一轮次](mac-full-pressure.md#计划与断点)继续剩余 346 窗。仅在默认性能未达标时触发[同对端 Linux Mihomo 参考](validation-strategy.md)。第 13 轮独立核验实际 MPTCP 协商和 TCP Brutal 业务 socket。
 3. 保留每窗结果、来源及恢复所需记录。中断后通过 `--resume` 核对并跳过仍有效的通过窗。汇总按实际运行的 OpenWrt 窗口统计，单列缺证据、环境受阻与性能未达标。
+
+### 版本变更后的断点
+
+默认仅跳过构建和输入都相同且收据仍可核验的通过窗。局部修改后，可同时传入 `--resume` 和 `--impact-review`。后者是 JSON 文件，包含旧断点文件的 `checkpointSHA256`、新版本的 `coreCommit` 与 `benchmarkCommit`（完整提交 ID）、影响分析 `reason` 和逐项列出的 `unaffectedWindowIDs`。只有已验收且发生器、原站、规则数据版本、对端、镜像及对照产物均保持一致的窗口可以沿用。保留原构建和实测结果，另记适用版本与原因。未列出的受影响窗口按原要求复测。

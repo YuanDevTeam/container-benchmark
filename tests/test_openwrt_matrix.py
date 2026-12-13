@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from container_benchmark import linux_matrix_tcp, tcp_options
+from container_benchmark import linux_matrix_tcp, openwrt_egress, tcp_options
 from container_benchmark.inputs import save, sha256
 from container_benchmark.linux_lan import tun_config
 from container_benchmark.mac_full_acceptance import automatic_relative_min_candidates
@@ -78,6 +78,21 @@ class RouterMatrix(unittest.TestCase):
                 tun | {"fwForwardPackets": [1, 1, 10, 0]}, run, 45, "direct"
             )
         )
+
+    def test_switch_requires_the_new_bound_socket_not_a_prior_flow(self):
+        peer = ("172.31.251.3", 40622)
+        row = {
+            "remote": [openwrt_egress.TARGET, openwrt_egress.PORT],
+            "local": list(peer),
+            "mark": 1,
+            "boundDevice": openwrt_egress.B,
+        }
+        prior = row | {"local": ["172.31.251.2", peer[1]]}
+        verify = openwrt_egress._socket_proof
+        self.assertEqual(verify([prior, row], openwrt_egress.B, peer), row)
+        for wrong in (prior, row | {"mark": 0}, row | {"boundDevice": ""}):
+            with self.assertRaises(ValueError):
+                verify([wrong], openwrt_egress.B, peer)
 
     def test_only_mptcp_uses_mark_only_routing_on_both_cli_clients(self):
         for path in LINUX_PATHS:

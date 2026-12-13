@@ -454,7 +454,19 @@ def observe_socket(pid, node, expected_kind):
                         port and selected_port != port
                     ):
                         continue
-                    rows.append(socket_record(stream))
+                    sample = socket_record(stream)
+                    if node.get("observeEgress"):
+                        sample["boundDevice"] = (
+                            stream.getsockopt(
+                                socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 16
+                            )
+                            .rstrip(b"\0")
+                            .decode()
+                        )
+                        sample["mark"] = stream.getsockopt(
+                            socket.SOL_SOCKET, socket.SO_MARK
+                        )
+                    rows.append(sample)
                     if len(rows) == 16:
                         break
             except OSError as error:

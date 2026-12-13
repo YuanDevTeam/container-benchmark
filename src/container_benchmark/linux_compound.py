@@ -709,6 +709,7 @@ def execute(args, plan, rows, options):
     parser.add_argument("--image", required=True)
     parser.add_argument("--router-image")
     parser.add_argument("--check-link", action="store_true")
+    parser.add_argument("--check-egress", action="store_true")
     parser.add_argument("--revision")
     parser.add_argument("--impact-review", type=Path)
     for flag in (
@@ -729,9 +730,25 @@ def execute(args, plan, rows, options):
         parser.error("use --router-image only with OpenWrt")
     if not router and (args.build == "hop-core" or args.hop_core_build):
         parser.error("the HY2 witness CLI requires OpenWrt")
+    if args.check_egress and (
+        not router
+        or not args.core_build
+        or args.build
+        or args.check_link
+        or args.profile
+        or args.group
+        or args.round
+        or args.all_rounds
+        or args.mode
+        or args.stage
+        or args.resume
+        or args.preflight_only
+    ):
+        parser.error("select only --check-egress with OpenWrt and --core-build")
     if (
         not args.build
         and not args.check_link
+        and not args.check_egress
         and not (args.profile or args.group or args.round or args.all_rounds)
     ):
         parser.error("select a profile, group, round or --all-rounds")
@@ -784,6 +801,27 @@ def execute(args, plan, rows, options):
         if args.check_link:
             rates = probe(root / "lan", args.image, args.router_image)
             print(json.dumps({k: rates[k] for k in ("upMbps", "downMbps")}))
+            return 0
+        if args.check_egress:
+            from .openwrt_egress import check
+
+            core = _json(args.core_build)
+            if (
+                core.get("kind") != "openwrt-musl-vole-cli"
+                or core.get("source") != source
+                or core.get("image") != args.image
+                or core.get("hy2HopWitnessFeature")
+            ):
+                raise ValueError("supply the matching ordinary OpenWrt release")
+            check(
+                root / "egress",
+                args.image,
+                args.router_image,
+                _artifact(core),
+                core,
+                benchmark,
+            )
+            print(root / "egress/result.json")
             return 0
         if not all(
             (

@@ -21,6 +21,26 @@
 
 先确认 LAN 转发余量，再核对 Core PID 所持 TUN fd、接口类型、双向流量计数与 LAN 路由。以原站来源、CN／OTHER 分流及 DIRECT DNS 的实际收据确认路径。发生器和 Core 使用独立进程，分别观测 CPU，记录 Core RSS、VmHWM 和系统可用内存。停止后核对进程退出、TUN 与命名空间回收、路由和转发状态恢复。
 
+### 隔离双出口切换
+
+使用已冻结的普通 OpenWrt CLI 构建和带有 Python 3.14 的路由器镜像。启动前检查来宾的 `os.setns` 能力。此检查只验证网络切换和清理，不计入压力窗口。
+
+```sh
+uv run --locked container-benchmark matrix --platform openwrt-25 --check-egress \
+  --source "vole=$VOLE" --core-build "$CORE_BUILD" \
+  --image "$UBUNTU_IMAGE" --router-image "$ROUTER_IMAGE" --root "$NEW_RUN"
+```
+
+在同一个 OpenWrt 来宾中，保留 `eth0` 到 Ubuntu 原站的直连路由，临时用两对 veth 和两个独立网络命名空间提供默认出口。CLI 只启动一次。LAN 请求经真实 TUN 对同一合成目标逐次新建 TCP 连接。每次切换后等 250 ms，只观察第一次新连接，失败不会重试。
+
+1. 优先 A，降低 B 的 metric。要求新连接选 B，A 上原连接保持双向收发。
+2. 添加与目标无关的路由。新连接仍选 B，A、B 的原有长连接均能回包。
+3. 替换 B 的地址。旧 B 连接退出，新连接使用 B 的新源地址。
+4. 撤销两个默认路由并关闭 A，要求旧 A 连接退出并且没有新连接抵达任一 WAN。
+5. 恢复 A 和默认路由，新连接重新通过 A 完成往返。
+
+每条成功连接核对 WAN 接收端的对端地址、Core PID 持有的实际 TCP 四元组、`SO_BINDTODEVICE` 和非零 mark。WAN 接收端将实测来源和挑战值交给 Ubuntu 原站，响应经同一连接返回 LAN。Ubuntu 侧直接看到的是来宾 `eth0`，出口 A、B 的来源证据来自各自的 WAN 接收端。失效连接须在 LAN 端关闭或复位，Core 不再持有对应的上游连接。各阶段以路由器来宾的单调时钟记录变更起止、新拨号、收包与旧流退出的观测时间，单位纳秒。正常停止后核对 CLI、网络命名空间、路由和来宾回收，结果写入 `egress/result.json`。
+
 ## 按轮执行
 
 ```sh

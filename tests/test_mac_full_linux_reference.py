@@ -65,7 +65,7 @@ class LinuxReferenceTests(unittest.TestCase):
         )
 
     def test_cargo_package_matches_the_staged_load_generator(self):
-        manifest = tomllib.loads((subject.FIXTURE / "Cargo.toml.in").read_text())
+        manifest = tomllib.loads((subject.FIXTURE / "Cargo.toml").read_text())
         name = manifest["package"]["name"]
         self.assertEqual(name, "vole-load-generator")
         self.assertEqual(subject.LOAD_GENERATOR_ARTIFACT, f"artifacts/{name}")

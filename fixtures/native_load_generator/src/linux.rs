@@ -1,48 +1,19 @@
 //! Real-TUN Linux socket adapter for the common full workload.
-#![cfg(target_os = "linux")]
-#![recursion_limit = "512"]
-
-#[path = "../../shared/compound_dns.rs"]
-mod compound_dns;
-#[path = "../../shared/critical_timer.rs"]
-mod critical_timer;
-#[path = "../../shared/full_client.rs"]
-mod full_client;
-#[path = "../../shared/full_control.rs"]
-mod full_control;
-#[path = "../../shared/full_pacer.rs"]
-mod full_pacer;
-#[path = "../../shared/full_udp.rs"]
-mod full_udp;
-#[path = "../../shared/generator_policy_observation.rs"]
-mod generator_policy_observation;
-mod udp_io;
-
-use full_control::ControlDialer;
+use crate::full_control::ControlDialer;
+use crate::{BoxIo, Dialer, full_client, generator_policy_observation, udp_io};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    future::Future,
     io,
     net::{Ipv4Addr, SocketAddr},
     os::fd::RawFd,
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
-    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-};
+use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
-
-trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
-type BoxIo = Box<dyn AsyncReadWrite>;
-type Dialer =
-    Arc<dyn Fn(usize) -> Pin<Box<dyn Future<Output = io::Result<BoxIo>> + Send>> + Send + Sync>;
 
 const CLIENT: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 const TCP_RECEIPT_LIMIT: usize = 64;
@@ -59,7 +30,7 @@ impl Role {
             "schemaVersion": 1,
             "processingMode": manifest["mode"],
             "udpApplicable": manifest["fullWorkload"]["udpApplicable"],
-            "packetPath": "linux-real-tun",
+            "packetPath": manifest["path"],
             "fixtureClientIPv4": CLIENT.to_string(),
         });
         match self {
@@ -239,45 +210,11 @@ async fn native_origin_socket(fd: RawFd, destination: SocketAddr) -> io::Result<
 }
 
 async fn execute(manifest: &Value, role: Role) -> io::Result<Value> {
-    let flows = manifest["fullFlows"]
-        .as_array()
-        .filter(|rows| rows.len() == 64)
-        .ok_or_else(|| io::Error::other("ordered 64 flows required"))?;
-    let targets = manifest["targets"]
-        .as_array()
-        .filter(|rows| rows.len() == 6)
-        .ok_or_else(|| io::Error::other("six branch targets required"))?;
-    let mut destinations = Vec::new();
-    let mut udp_ports = Vec::new();
-    for (index, flow) in flows.iter().enumerate() {
-        if flow["flow"].as_u64() != Some(index as u64) {
-            return Err(io::Error::other("flow order changed"));
-        }
-        if flow["family"] == "udp" {
-            destinations.push(None);
-            udp_ports.push(54000 + index as u16);
-            continue;
-        }
-        let target = targets
-            .get(
-                flow["targetIndex"]
-                    .as_u64()
-                    .ok_or_else(|| io::Error::other("target index missing"))?
-                    as usize,
-            )
-            .ok_or_else(|| io::Error::other("target index outside plan"))?;
-        let ip: Ipv4Addr = target["ipv4"]
-            .as_str()
-            .unwrap_or("")
-            .parse()
-            .map_err(|_| io::Error::other("target IP invalid"))?;
-        let port = u16::try_from(target["port"].as_u64().unwrap_or(0))
-            .map_err(|_| io::Error::other("target port invalid"))?;
-        destinations.push(Some(SocketAddr::from((ip, port))));
-    }
+    let plan = full_client::native_socket_plan(manifest)?;
+    let udp_ports: Vec<_> = plan.udp.keys().map(SocketAddr::port).collect();
+    let destinations = Arc::new(plan.tcp);
     let control_dialer = origin_control(manifest, role)?;
     let mut report = role.receipt(manifest);
-    let destinations = Arc::new(destinations);
     let tcp_records = Arc::new(Mutex::new(TcpReceipts::default()));
     let records = tcp_records.clone();
     let dialer: Dialer = Arc::new(move |flow| {
@@ -338,6 +275,7 @@ async fn execute(manifest: &Value, role: Role) -> io::Result<Value> {
         Some(dns),
         business,
         control_dialer,
+        None,
     )
     .await;
     stop.cancel();
@@ -393,25 +331,16 @@ async fn execute(manifest: &Value, role: Role) -> io::Result<Value> {
     Ok(report)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("BENCHMARK_ISOLATED").as_deref() != Ok("1") {
         return Err("requires an owned Linux guest".into());
     }
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if arguments.len() != 2 {
-        return Err(concat!("usage: ", env!("CARGO_BIN_NAME"), " MANIFEST OUTPUT").into());
+        return Err(concat!("usage: ", env!("CARGO_PKG_NAME"), " MANIFEST OUTPUT").into());
     }
     let (manifest, role) = input(&PathBuf::from(&arguments[0]))?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .on_thread_start(|| {
-            generator_policy_observation::owned_thread_start(
-                generator_policy_observation::FreshOwnedThreadRole::TokioStartIncludingBlocking,
-                generator_policy_observation::ThreadPolicy::Inherit,
-            )
-        })
-        .build()?;
+    let runtime = crate::runtime()?;
     let result = runtime.block_on(execute(&manifest, role));
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
     let mut value = result?;

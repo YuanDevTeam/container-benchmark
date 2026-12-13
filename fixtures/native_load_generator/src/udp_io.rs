@@ -456,7 +456,7 @@ impl Owner {
         Self::bind_with(client, ports, raw_measurement, None, UdpSocket::bind).await
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "android", windows))]
     pub(crate) async fn bind_scoped(
         client: Ipv4Addr,
         destinations: BoundDestinations,

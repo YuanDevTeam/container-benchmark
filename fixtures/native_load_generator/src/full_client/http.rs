@@ -1715,7 +1715,6 @@ mod tests {
             flows: vec![flow.clone()],
             origins: vec![],
             udp: false,
-            udp_base: 28300,
             udp_source_base: crate::full_udp::LEGACY_SOURCE_BASE,
             preflight: false,
             reference: false,

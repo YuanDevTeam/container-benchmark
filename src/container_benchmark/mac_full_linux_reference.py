@@ -22,7 +22,6 @@ import stat
 import subprocess
 import sys
 import time
-import tomllib
 import uuid
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
@@ -33,20 +32,19 @@ from .mac_driver import _save_private
 from .mac_full_acceptance import ACTUAL_IO_QUALIFICATION, RAW_DELIVERY_POLICY
 from .mac_full_plan import WORKLOAD_VERSION, digest, planned_udp_packets, workload
 from .mac_http_h2_source import h2_source, is_registry_h2
-from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
+from .native_load_generator_build import (
+    COMMON,
+    FIXTURE,
+    shared_sources,
+    stage_generator,
+    validate_lock,
+)
+from .native_load_generator_build import (
+    PACKAGE as LOAD_GENERATOR_NAME,
+)
+from .paths import BENCHMARK_ROOT
 from .port_budget import validate_case_ports
 
-SHARED_TOPLEVEL = (
-    "full_client.rs",
-    "full_control.rs",
-    "full_pacer.rs",
-    "full_udp.rs",
-    "compound_dns.rs",
-    "critical_timer.rs",
-    "generator_policy_observation.rs",
-)
-FIXTURE = FIXTURE_ROOT / "mac_full_reference"
-LOAD_GENERATOR_NAME = "vole-load-generator"
 LOAD_GENERATOR_ARTIFACT = f"artifacts/{LOAD_GENERATOR_NAME}"
 CLIENT_ADDRESS = "198.18.0.2"
 CONTROLLER = "127.0.0.1:29090"
@@ -114,36 +112,6 @@ def _private_address(value):
     return value
 
 
-def shared_sources(directory):
-    """Freeze the actual common modules, including their nested implementations."""
-    directory = Path(directory).resolve(strict=True)
-    paths = [directory / name for name in SHARED_TOPLEVEL]
-    paths += sorted((directory / "full_client").rglob("*.rs"))
-    if not (directory / "full_client/report.rs").is_file():
-        raise ValueError("common full client source tree is incomplete")
-    result = {}
-    for path in paths:
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("common reference source is missing or is a symlink")
-        result[path.relative_to(directory).as_posix()] = sha256(path)
-    return result
-
-
-def _validate_reference_lock(original_path, resolved_path):
-    def identities(path):
-        return {
-            (row["name"], row["version"], row.get("source"), row.get("checksum"))
-            for row in tomllib.loads(Path(path).read_text())["package"]
-        }
-
-    if identities(resolved_path) - identities(original_path) != {
-        (LOAD_GENERATOR_NAME, "0.1.0", None, None)
-    }:
-        raise ValueError(
-            "reference resolution changed approved Core/Mac dependency identities"
-        )
-
-
 def _validate_reference_h2_graph(metadata, selection):
     if not is_registry_h2(selection):
         raise ValueError("reference requires the locked registry h2")
@@ -207,15 +175,12 @@ def build_reference(
         driver_feature == "linux-vole" and mac_build_record is not None
     ):
         raise ValueError("select the raw reference or strict Vole client build")
-    shared_source = Path(shared_source or FIXTURE_ROOT / "mac_http/src").resolve(
-        strict=True
-    )
-    source_files = shared_sources(shared_source)
+    shared_source = Path(shared_source or COMMON).resolve(strict=True)
     source = Path(source).resolve(strict=True)
     core_source = source_identity(source)
     selected_h2 = h2_source(source)
     benchmark = source_identity(BENCHMARK_ROOT)
-    if benchmark.get("dirty") is not False or core_source.get("dirty") is not False:
+    if core_source["dirty"] or subprocess.check_output(["git", "status", "--porcelain", "--", str(FIXTURE)], cwd=BENCHMARK_ROOT):
         raise ValueError(
             "commit Core and benchmark common sources before the reference build"
         )
@@ -223,16 +188,8 @@ def build_reference(
     if root.exists():
         raise ValueError("reference build requires a fresh owned root")
     root.mkdir(mode=0o700, parents=True)
-    (root / "shared").mkdir(mode=0o700)
-    for relative, expected in source_files.items():
-        target = root / "shared" / relative
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        shutil.copyfile(shared_source / relative, target)
-        if sha256(target) != expected:
-            raise ValueError("common workload source changed while staging")
     crate = root / "reference"
-    shutil.copytree(FIXTURE / "src", crate / "src")
-    shutil.copyfile(FIXTURE / "Cargo.toml.in", crate / "Cargo.toml")
+    source_files = stage_generator(crate, shared_source)
     original_lock = Path(lockfile) if lockfile is not None else source / "Cargo.lock"
     seed = sha256(original_lock)
     shutil.copyfile(original_lock, crate / "Cargo.lock")
@@ -253,7 +210,7 @@ def build_reference(
             root / "lock.log",
             timeout=120,
         )
-        _validate_reference_lock(original_lock, crate / "Cargo.lock")
+        validate_lock(original_lock, crate / "Cargo.lock")
         builder.execute(
             [
                 "/bin/sh",
@@ -304,7 +261,7 @@ def build_reference(
         raise RuntimeError("reference builder did not join")
     if (
         shared_sources(shared_source) != source_files
-        or source_identity(BENCHMARK_ROOT) != benchmark
+        or sha256(FIXTURE / "Cargo.toml") != sha256(crate / "Cargo.toml")
         or source_identity(source) != core_source
     ):
         raise RuntimeError("common workload sources changed during the reference build")

@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 const BODY_BYTES: usize = 65536;
 const FINITE_LATENCY_WARNING: Duration = Duration::from_millis(750);
-const WINDOWS_FINITE_CELL_TIMEOUT: Duration = Duration::from_secs(2);
+const FINITE_CELL_TIMEOUT: Duration = Duration::from_secs(2);
 const FINITE_HTTP_CELLS: u32 = 12;
 pub(crate) const RAW_REFERENCE_POLICY: &str = "mihomo-raw-delivery-v1";
 pub(crate) const WORKLOAD_VERSION: &str = "mac-compound-http-https-udp-1000-mitm-js-ne-v1";
@@ -45,6 +45,8 @@ pub(crate) const WEAK_WORKLOAD_VERSION: &str = "apple-ne-weak-mitm-js-v1";
 const WEAK_ACTIVE_SECONDS: u64 = 110;
 const MAC_TUN_PATH: &str = "macos-ne-utun";
 const LINUX_TUN_PATH: &str = "linux-real-tun";
+const OPENWRT_TUN_PATH: &str = "openwrt-25-lan-tun";
+const ANDROID_TUN_PATH: &str = "android-vpnservice-real-tun";
 const WINDOWS_TUN_PATH: &str = "windows-uwp";
 
 #[cfg(target_os = "linux")]
@@ -52,7 +54,10 @@ pub(crate) fn linux_vole_manifest(value: &Value) -> bool {
     cfg!(feature = "linux-vole")
         && value["executionDriver"] == "linux-vole"
         && matches!(value["mode"].as_str(), Some("js" | "mixed"))
-        && value["path"] == LINUX_TUN_PATH
+        && matches!(
+            value["path"].as_str(),
+            Some(LINUX_TUN_PATH | OPENWRT_TUN_PATH)
+        )
         && value["fixtureClientIPv4"] == "198.18.0.2"
         && value["generatorThreadPolicy"] == "inherit"
         && value["generatorTimerBackend"] == "ordinary"
@@ -82,7 +87,9 @@ pub(super) fn fixture_client_ipv4(manifest: &Value) -> io::Result<Ipv4Addr> {
     let [first, second, _, _] = address.octets();
     let allowed = match manifest["path"].as_str() {
         Some(MAC_TUN_PATH) => first == 198 && matches!(second, 18 | 19),
-        Some(LINUX_TUN_PATH | WINDOWS_TUN_PATH) => address == Ipv4Addr::new(198, 18, 0, 2),
+        Some(LINUX_TUN_PATH | OPENWRT_TUN_PATH | ANDROID_TUN_PATH | WINDOWS_TUN_PATH) => {
+            address == Ipv4Addr::new(198, 18, 0, 2)
+        }
         _ => false,
     };
     if !allowed {
@@ -141,6 +148,7 @@ struct Flow {
     destinations: u16,
 }
 struct Origin {
+    udp_base: u16,
     branch: String,
     ipv4: Ipv4Addr,
     expected_source_ipv4: Ipv4Addr,
@@ -161,7 +169,6 @@ struct Config {
     flows: Vec<Flow>,
     origins: Vec<Origin>,
     udp: bool,
-    udp_base: u16,
     udp_source_base: u16,
     preflight: bool,
     reference: bool,
@@ -224,8 +231,7 @@ impl Config {
         let native_hop_ack_witness = match value.get("nativeHopAckWitness") {
             None => false,
             Some(Value::Bool(true))
-                if cfg!(any(target_os = "macos", windows))
-                    && !preflight
+                if !preflight
                     && !reference
                     && matches!(
                         value["profileID"].as_str(),
@@ -241,11 +247,15 @@ impl Config {
             }
         };
         let client_ipv4 = fixture_client_ipv4(value)?;
-        let path_valid = if reference || linux_vole_manifest(value) {
+        let path_valid = if reference {
             value["path"] == LINUX_TUN_PATH
+        } else if linux_vole_manifest(value) {
+            true
         } else {
             let native_path = if cfg!(windows) {
                 WINDOWS_TUN_PATH
+            } else if cfg!(target_os = "android") {
+                ANDROID_TUN_PATH
             } else {
                 MAC_TUN_PATH
             };
@@ -312,12 +322,22 @@ impl Config {
             });
         }
         let mut origins = Vec::new();
+        let branch_ports = value.get("originPortsByBranch").is_some();
         for row in value["origins"]
             .as_array()
             .filter(|rows| rows.len() == 2)
             .ok_or_else(|| error("two independent branch origins required"))?
         {
+            let udp_base = u16::try_from(number(
+                if branch_ports { row } else { value },
+                "udpBasePort",
+            )?)
+            .map_err(|_| error("UDP base port invalid"))?;
+            if !(1024..=u16::MAX - 63).contains(&udp_base) {
+                return Err(error("UDP destination range invalid"));
+            }
             origins.push(Origin {
+                udp_base,
                 branch: text(row, "cnBranch")?,
                 ipv4: text(row, "ipv4")?
                     .parse()
@@ -332,11 +352,23 @@ impl Config {
             });
         }
         if origins[0].ipv4 == origins[1].ipv4
-            || origins
-                .iter()
-                .map(|row| row.branch.as_str())
-                .collect::<BTreeSet<_>>()
-                != BTreeSet::from(["hit", "miss"])
+            && (!branch_ports
+                || origins[0].control_address == origins[1].control_address
+                || origins[0].udp_base.abs_diff(origins[1].udp_base) < 64
+                || targets
+                    .iter()
+                    .map(|row| row.port)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    != targets.len())
+        {
+            return Err(error("shared origin IP requires independent branch ports"));
+        }
+        if origins
+            .iter()
+            .map(|row| row.branch.as_str())
+            .collect::<BTreeSet<_>>()
+            != BTreeSet::from(["hit", "miss"])
             || origins.iter().any(|row| {
                 !row.ipv4.is_private()
                     || row.control_address.ip() != std::net::IpAddr::V4(row.ipv4)
@@ -434,11 +466,6 @@ impl Config {
                 }
             }
         }
-        let udp_base = u16::try_from(number(value, "udpBasePort")?)
-            .map_err(|_| error("UDP base port invalid"))?;
-        if udp_base < 1024 || udp_base > 65535 - 63 {
-            return Err(error("UDP destination range invalid"));
-        }
         let udp_source_base = if value["path"] == WINDOWS_TUN_PATH {
             full_udp::WINDOWS_SOURCE_BASE
         } else {
@@ -478,7 +505,6 @@ impl Config {
             flows,
             origins,
             udp,
-            udp_base,
             udp_source_base,
             preflight,
             reference,
@@ -491,8 +517,8 @@ impl Config {
         })
     }
 
-    fn windows_finite_cells(&self) -> bool {
-        cfg!(windows) && self.preflight && !self.reference && !self.weak
+    fn finite_per_cell(&self) -> bool {
+        self.preflight && !self.reference && !self.weak
     }
 
     fn active_seconds(&self) -> u64 {
@@ -524,26 +550,27 @@ impl Config {
         self.flows
             .iter()
             .filter(|row| row.family == "udp")
-            .map(|row| full_udp::Flow {
-                flow: row.flow,
-                branch: row.branch.clone(),
-                direction: row.direction.clone(),
-                client_ipv4: self.client_ipv4,
-                source_base_port: self.udp_source_base,
-                origin: self
+            .map(|row| {
+                let origin = self
                     .origins
                     .iter()
                     .find(|origin| origin.branch == row.branch)
-                    .unwrap()
-                    .ipv4,
-                base_port: self.udp_base,
-                destinations: row.destinations,
+                    .expect("validated CN branch");
+                full_udp::Flow {
+                    flow: row.flow,
+                    branch: row.branch.clone(),
+                    direction: row.direction.clone(),
+                    client_ipv4: self.client_ipv4,
+                    source_base_port: self.udp_source_base,
+                    origin: origin.ipv4,
+                    base_port: origin.udp_base,
+                    destinations: row.destinations,
+                }
             })
             .collect()
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
 pub(crate) struct NativeSocketPlan {
     pub(crate) client: Ipv4Addr,
     pub(crate) origins: BTreeSet<Ipv4Addr>,
@@ -553,7 +580,6 @@ pub(crate) struct NativeSocketPlan {
     pub(crate) udp: crate::udp_io::BoundDestinations,
 }
 
-#[cfg(any(target_os = "macos", windows))]
 pub(crate) fn native_socket_plan(manifest: &Value) -> io::Result<NativeSocketPlan> {
     use std::net::SocketAddr;
 
@@ -563,14 +589,15 @@ pub(crate) fn native_socket_plan(manifest: &Value) -> io::Result<NativeSocketPla
     } else {
         "native-linux-vm"
     };
-    if config.reference
-        || manifest["schemaVersion"] != 1
-        || manifest["serverBackend"] != server_backend
-        || manifest["fixtureClientIPv4"] != "198.18.0.2"
-        || manifest["generatorThreadPolicy"] != "inherit"
-        || manifest["generatorTimerBackend"] != "ordinary"
-        || !manifest["preflightOnly"].is_boolean()
-        || manifest["diagnostic"] != manifest["preflightOnly"]
+    if !cfg!(target_os = "linux")
+        && (config.reference
+            || manifest["schemaVersion"] != 1
+            || manifest["serverBackend"] != server_backend
+            || manifest["fixtureClientIPv4"] != "198.18.0.2"
+            || manifest["generatorThreadPolicy"] != "inherit"
+            || manifest["generatorTimerBackend"] != "ordinary"
+            || !manifest["preflightOnly"].is_boolean()
+            || manifest["diagnostic"] != manifest["preflightOnly"])
     {
         return Err(error(
             "native workload requires the exact isolated fixture manifest",
@@ -726,9 +753,8 @@ async fn http_flow(
         } else {
             None
         };
-        let request_end = if config.windows_finite_cells() {
-            (start + Duration::from_nanos(slot.scheduled_ns) + WINDOWS_FINITE_CELL_TIMEOUT)
-                .min(drain_end)
+        let request_end = if config.finite_per_cell() {
+            (start + Duration::from_nanos(slot.scheduled_ns) + FINITE_CELL_TIMEOUT).min(drain_end)
         } else {
             drain_end
         };
@@ -1016,10 +1042,8 @@ pub async fn run(
     mut dns: Option<UdpIo>,
     mut business: Option<UdpIo>,
     control_dialer: Option<ControlDialer>,
-    #[cfg(any(target_os = "macos", windows))] clock_boundaries: Option<ClockBoundaryEndpoints>,
+    clock_boundaries: Option<ClockBoundaryEndpoints>,
 ) -> io::Result<Value> {
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let clock_boundaries: Option<ClockBoundaryEndpoints> = None;
     let config = Arc::new(Config::parse(manifest)?);
     if !config.reference && control_dialer.is_none() {
         return Err(error(
@@ -1308,10 +1332,10 @@ pub async fn run(
         }
     };
     let mut receivers: Vec<_> = receivers.into_iter().map(Some).collect();
-    let windows_finite = config.windows_finite_cells();
-    let observed_end = if windows_finite {
+    let per_cell = config.finite_per_cell();
+    let observed_end = if per_cell {
         // One bound per serial HTTP cell, then one bound for the UDP proof.
-        start + WINDOWS_FINITE_CELL_TIMEOUT * (FINITE_HTTP_CELLS + 1)
+        start + FINITE_CELL_TIMEOUT * (FINITE_HTTP_CELLS + 1)
     } else if config.preflight {
         start + FINITE_LATENCY_WARNING
     } else {
@@ -1319,7 +1343,7 @@ pub async fn run(
     };
     let mut udp_receiver = None;
     let mut udp_senders = None;
-    let (udp_deadline_tx, udp_deadline_rx) = (windows_finite && config.udp)
+    let (udp_deadline_tx, udp_deadline_rx) = (per_cell && config.udp)
         .then(tokio::sync::oneshot::channel)
         .unzip();
     if config.udp {
@@ -1423,8 +1447,8 @@ pub async fn run(
             if selected {
                 let http = flow.family != "udp";
                 let released_at = Instant::now();
-                let deadline = if windows_finite && http {
-                    (released_at + WINDOWS_FINITE_CELL_TIMEOUT).min(observed_end)
+                let deadline = if per_cell && http {
+                    (released_at + FINITE_CELL_TIMEOUT).min(observed_end)
                 } else {
                     observed_end
                 };
@@ -1435,7 +1459,7 @@ pub async fn run(
                 if diagnostic_senders[flow.flow]
                     .try_send(Slot {
                         sequence: 0,
-                        scheduled_ns: if windows_finite && http {
+                        scheduled_ns: if per_cell && http {
                             released_at.saturating_duration_since(start).as_nanos() as u64
                         } else {
                             0
@@ -1451,14 +1475,10 @@ pub async fn run(
                     // This is a finite functional check, not a pressure burst.
                     // Prove one cell before admitting the next into the shared
                     // body workspace. Timed windows still use the exact pacer.
-                    let (finished, wait_error) = wait_finite_http(
-                        &admissions[flow.flow],
-                        deadline,
-                        &owned_stop,
-                        windows_finite,
-                    )
-                    .await;
-                    if windows_finite {
+                    let (finished, wait_error) =
+                        wait_finite_http(&admissions[flow.flow], deadline, &owned_stop, per_cell)
+                            .await;
+                    if per_cell {
                         http_elapsed = finished.saturating_duration_since(start);
                         timings.push(json!({"flow":flow.flow,"family":flow.family,"cnBranch":flow.branch,
                             "direction":flow.direction,"startedOffsetNS":released_at.saturating_duration_since(start).as_nanos() as u64,
@@ -1476,15 +1496,15 @@ pub async fn run(
         preparation["diagnosticAdmission"] = json!({"serialHTTPCells":true,
             "releasedHTTPCells":released_http,"errors":errors,
             "formalPacerUsed":false,"sustainedRateQualified":false});
-        if windows_finite {
+        if per_cell {
             preparation["diagnosticAdmission"]["timing"] = json!({
-                "policy":"windows-finite-cell-timing-v2","cellTimeoutMS":WINDOWS_FINITE_CELL_TIMEOUT.as_millis() as u64,
+                "policy":"finite-cell-timing-v2","cellTimeoutMS":FINITE_CELL_TIMEOUT.as_millis() as u64,
                 "warningThresholdMS":FINITE_LATENCY_WARNING.as_millis() as u64,"cells":timings,
                 "totalElapsedNS":http_elapsed.as_nanos() as u64,"latencyWarning":http_elapsed > FINITE_LATENCY_WARNING});
         }
         drop(diagnostic_senders);
         if let Some(tx) = udp_deadline_tx {
-            let _ = tx.send(Instant::now() + WINDOWS_FINITE_CELL_TIMEOUT);
+            let _ = tx.send(Instant::now() + FINITE_CELL_TIMEOUT);
         }
     }
     let mut http_rows = Vec::new();
@@ -1654,6 +1674,12 @@ pub async fn run(
             "Linux real-TUN raw protocol reference; explicit platform/stack/scheduler differences"
         }else if manifest["path"] == LINUX_TUN_PATH {
             "Linux real-TUN Vole strict rewrite workload; finite preflight is diagnostic"
+        }else if manifest["path"] == OPENWRT_TUN_PATH {
+            "OpenWrt 25 LAN through Vole real TUN; finite preflight is diagnostic"
+        }else if manifest["path"] == WINDOWS_TUN_PATH {
+            "Windows UWP VPN; finite preflight is diagnostic"
+        }else if manifest["path"] == ANDROID_TUN_PATH {
+            "Android VpnService TUN; finite preflight is diagnostic"
         }else{"macOS NE real-TUN workload; finite preflight is diagnostic"}});
     if config.weak {
         result["weakNetwork"] = manifest["weakNetwork"].clone();
@@ -1745,6 +1771,8 @@ mod tests {
             let config = Config::parse(&value).unwrap();
             assert!(!config.reference && !config.raw_reference);
             assert_eq!(config.mode, "js");
+            value["path"] = json!(OPENWRT_TUN_PATH);
+            assert!(!Config::parse(&value).unwrap().reference);
         } else {
             assert!(Config::parse(&value).is_err());
         }
@@ -1804,6 +1832,24 @@ mod tests {
                 {"cnBranch":"miss","ipv4":"10.23.2.2","expectedSourceIPv4":"10.23.0.3","controlAddress":"10.23.2.2:28200","controlToken":"f".repeat(64)}]})
     }
     #[test]
+    fn shared_host_keeps_branch_udp_ranges_separate() {
+        let mut value = manifest(true);
+        value["originPortsByBranch"] = json!({"hit": {}, "miss": {}});
+        value["origins"][0]["udpBasePort"] = json!(25000);
+        value["origins"][1]["udpBasePort"] = json!(25100);
+        value["origins"][1]["ipv4"] = json!("10.23.1.2");
+        value["origins"][1]["controlAddress"] = json!("10.23.1.2:28201");
+        for row in value["targets"].as_array_mut().unwrap() {
+            row["ipv4"] = json!("10.23.1.2");
+        }
+        let flows = Config::parse(&value).unwrap().udp_flows();
+        assert_eq!(flows[0].base_port, 25000);
+        assert_eq!(flows[4].base_port, 25100);
+        value["origins"][1]["udpBasePort"] = json!(25063);
+        assert!(Config::parse(&value).is_err());
+    }
+
+    #[test]
     fn exact_full_profile_parsing_preserves_tcp_only_and_all_udp_destinations() {
         for udp in [false, true] {
             let config = Config::parse(&manifest(udp)).unwrap();
@@ -1829,7 +1875,6 @@ mod tests {
         assert!(Config::parse(&changed).is_err());
     }
 
-    #[cfg(windows)]
     #[tokio::test(start_paused = true)]
     async fn slow_serial_cells_keep_their_own_deadlines() {
         let stop = CancellationToken::new();
@@ -1847,7 +1892,7 @@ mod tests {
             });
             let (_, error) = wait_finite_http(
                 &admission,
-                Instant::now() + WINDOWS_FINITE_CELL_TIMEOUT,
+                Instant::now() + FINITE_CELL_TIMEOUT,
                 &stop,
                 true,
             )
@@ -1857,14 +1902,14 @@ mod tests {
         }
         assert!(Instant::now() - start > FINITE_LATENCY_WARNING);
         admission.ready.store(false, Ordering::Release);
-        let deadline = Instant::now() + WINDOWS_FINITE_CELL_TIMEOUT;
+        let deadline = Instant::now() + FINITE_CELL_TIMEOUT;
         let (finished, error) = wait_finite_http(&admission, deadline, &stop, true).await;
         assert!(finished >= deadline);
         assert_eq!(error, Some("finite HTTP deadline expired"));
         stop.cancel();
         let (_, error) = wait_finite_http(
             &admission,
-            Instant::now() + WINDOWS_FINITE_CELL_TIMEOUT,
+            Instant::now() + FINITE_CELL_TIMEOUT,
             &stop,
             true,
         )

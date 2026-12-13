@@ -164,9 +164,9 @@ def _transition(phase):
     elif phase == "no-default":
         for lane in (A, B):
             _ip("route", "del", "default", "dev", lane)
-        _ip("link", "set", A, "down")
+        # Losing the default must also revoke remote flows when the link
+        # and source address are still up.
     elif phase == "recover-a":
-        _ip("link", "set", A, "up")
         _default(A, 100)
 
 
@@ -230,7 +230,8 @@ def _fresh(stack, pid, listeners, origin, lane, source):
             raise ValueError("Core connected despite missing WAN routes")
         return None, {"offline": True, "clientResult": offline_result}
     if len(available) != 1 or listeners[available[0]] != lane:
-        raise ValueError("new connection did not select the expected WAN")
+        selected = [listeners[sock] for sock in available]
+        raise ValueError(f"expected new connection on {lane}, observed {selected}")
     upstream, peer = available[0].accept()
     stack.enter_context(upstream)
     upstream.settimeout(3)

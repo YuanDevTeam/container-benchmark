@@ -77,7 +77,9 @@ class NativeProxyQueueTests(unittest.TestCase):
         self.assertEqual({row[2] for row in queue}, {"mixed"})
         self.assertEqual({row[4] for row in queue}, {2})
         self.assertTrue(all(row[0] for row in queue))
-        self.assertEqual(len(queue), 5)
+        self.assertEqual(
+            [row[3] for row in queue], build_plan()["rounds"][1]["groupIDs"]
+        )
         with self.assertRaisesRegex(ValueError, "--round"):
             direct._planned_proxy_queue(("js",), 0, preflight_only=False)
 

@@ -81,8 +81,8 @@ class MacFullRoundsTests(unittest.TestCase):
         ledger.checkpoint()
         self.assertEqual(ledger.start_next_round(), 2)
         self.record(ledger, future)
-        # Finish the round on the same build while retaining only one new
-        # passing mode. Its failed sibling must still enter shared regression.
+        # Only the passing mode needs regression. The failed sibling remains
+        # an optimization target.
         for manifest in plan["windows"]:
             if manifest["executionRound"] == 2 and manifest != future:
                 self.record(ledger, manifest, passed=False)
@@ -95,10 +95,7 @@ class MacFullRoundsTests(unittest.TestCase):
         )
         required = set(record["requiredRegression"])
         first_round = set(plan["rounds"][0]["windowIDs"])
-        self.assertTrue(first_round <= required)
-        self.assertIn(future["windowID"], required)
-        paired = future["profileID"] + "::mixed"
-        self.assertIn(paired, required)
+        self.assertEqual(required, first_round | {future["windowID"]})
         self.assertEqual(len(ledger.snapshot()["historicalPasses"]), before)
         self.assertEqual(ledger.snapshot()["currentPasses"], {})
         self.assertEqual(ledger.close_round()["status"], "REGRESSION_REQUIRED")

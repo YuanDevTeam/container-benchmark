@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, Mock, call, patch, sentinel
 
 from container_benchmark import mac_full_runtime as subject
 from container_benchmark import windows_uwp_compound
+from container_benchmark.mac_full_plan import LINUX_PACKET_PATH
 
 
 class StopAfterOneSample:
@@ -407,6 +408,7 @@ class ReferenceGuestCleanupTests(unittest.TestCase):
                 guest.__enter__.side_effect = ValueError("preflight rejected")
                 record = {"build": {"record": {}}}
                 manifest = {
+                    "path": LINUX_PACKET_PATH,
                     "origins": [{"cnBranch": "hit", "ipv4": "192.0.2.1"}],
                     "compound": {"dnsServerPort": 24004},
                 }

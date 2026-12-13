@@ -1,6 +1,7 @@
 import unittest
 from copy import deepcopy
 from functools import partial
+from itertools import product
 from types import SimpleNamespace
 
 from container_benchmark.mac_full_acceptance import (
@@ -17,6 +18,7 @@ from container_benchmark.mac_full_plan import (
     HTTP_FAMILIES,
     LINUX_PACKET_PATH,
     MEMORY_LIMIT_BYTES,
+    OPENWRT_PACKET_PATH,
     PACKET_PATH,
     WINDOWS_PACKET_PATH,
     WORKLOAD_VERSION,
@@ -352,20 +354,23 @@ class MacFullAcceptanceTests(unittest.TestCase):
                     )["accepted"]
                 )
 
-    def test_tenth_closed_candidate_enables_throughput_only_on_uwp_and_android(self):
+    def test_tenth_closed_candidate_uses_one_policy_for_all_clients(self):
         from container_benchmark.mac_full_plan import ANDROID_PACKET_PATH
 
-        for path, mode in (
-            (WINDOWS_PACKET_PATH, "js"),
-            (WINDOWS_PACKET_PATH, "mixed"),
-            (ANDROID_PACKET_PATH, "js"),
-            (ANDROID_PACKET_PATH, "mixed"),
-        ):
+        platforms = {
+            PACKET_PATH: "Darwin",
+            LINUX_PACKET_PATH: "Linux",
+            OPENWRT_PACKET_PATH: "OpenWrt",
+            WINDOWS_PACKET_PATH: "Windows",
+            ANDROID_PACKET_PATH: "Android",
+        }
+        for path, mode in product(platforms, ("js", "mixed")):
             with self.subTest(mode=mode, path=path):
                 manifest = example_manifest(mode, packet_path=path)
                 evidence = closed_evidence(manifest, http_cell_bytes=140625000)
                 evidence["identity"].update(
-                    platform="Android" if path == ANDROID_PACKET_PATH else "Windows",
+                    platform=platforms[path],
+                    freshLinuxProcess=True,
                     packetPath=path,
                     freshVPNProcess=True,
                     freshProvider=True,
@@ -408,8 +413,7 @@ class MacFullAcceptanceTests(unittest.TestCase):
                 self.assertEqual(result["status"], "PASS_RELATIVE")
                 self.assertEqual(
                     result["reference"]["relativePolicy"],
-                    ("android" if path == ANDROID_PACKET_PATH else "windows")
-                    + "-10-throughput-only-v1",
+                    "matrix-10-throughput-only-v1",
                 )
                 self.assertEqual(
                     result["performance"]["relative"]["minimumEffectiveMbps"], 325
@@ -437,27 +441,6 @@ class MacFullAcceptanceTests(unittest.TestCase):
                 cell["verifiedFinalActiveBytes"] += 1
                 evidence["udpCells"][0]["sourceValid"] = False
                 self.assertFalse(assess(stage=full)["accepted"])
-
-    def test_non_windows_ten_candidates_do_not_automatically_close_the_stage(self):
-        for packet_path in (PACKET_PATH, LINUX_PACKET_PATH):
-            with self.subTest(packet_path=packet_path):
-                manifest = example_manifest(packet_path=packet_path)
-                stage = closed_relative_stage(manifest, 10, close_early=False)
-                self.assertFalse(stage["eligible"])
-                self.assertFalse(stage["strictStageEnded"])
-
-    def test_mac_keeps_udp_relative_gate_after_twenty_candidates(self):
-        manifest = example_manifest()
-        result = assess_window(
-            manifest,
-            closed_evidence(manifest),
-            reference=reference_for(manifest),
-            stage=closed_relative_stage(manifest, 20),
-        )
-        self.assertEqual(result["reference"]["relativeMinimumMbps"], 390)
-        self.assertEqual(
-            result["performance"]["relative"]["maximumWeightedUDPLoss"], 0.028
-        )
 
     def test_forty_percent_loss_is_proportional_with_an_inclusive_boundary(self):
         for mode in ("js", "mixed"):

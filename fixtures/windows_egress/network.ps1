@@ -372,6 +372,26 @@ function Restore-EgressNetwork($State) {
     $State.started = $false
 }
 
+function Get-EgressInternetAdapter {
+    $api = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+    return $api::GetInternetConnectionProfile().NetworkAdapter.NetworkAdapterId
+}
+
+function Wait-EgressWifiTransport($State) {
+    # WinRT may lag behind IPv4 route changes. Never force or pin an anchor.
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $previous = ''
+    do {
+        $id = Get-EgressInternetAdapter
+        $current = if ($id -eq $State.b.guid) { 'wifi' } elseif ($id -eq $State.a.guid) { 'ethernet' } else { 'unknown' }
+        if ($previous -ne $current) { Add-EgressEvent $State "winrt-$current" }
+        elseif ($current -eq 'wifi') { return }
+        $previous = $current
+        Start-Sleep -Milliseconds 300
+    } while ($timer.Elapsed.TotalSeconds -lt 15)
+    # The signed Provider remains authoritative when the shell disagrees.
+}
+
 function Invoke-EgressRequest($State, $Request) {
     $State.events = @()
     if ($Request.action -isnot [string] -or ($State.offline -and $Request.action -notin 'restore','reconnect')) {
@@ -381,7 +401,10 @@ function Invoke-EgressRequest($State, $Request) {
     switch ($Request.action) {
         'init' { Start-EgressNetwork $State $Request }
         'prefer-a' { Set-EgressPriority $State $false }
-        'prefer-b' { Set-EgressPriority $State $true }
+        'prefer-b' {
+            Set-EgressPriority $State $true
+            if ($Request.awaitWifiTransport) { Wait-EgressWifiTransport $State }
+        }
         { $_ -in 'disconnect','disable','rapid' } {
             $rapid = $Request.action -eq 'rapid'
             if ($rapid -and $Request.seconds -notin 1,3) { throw 'Expected 1 or 3 seconds' }

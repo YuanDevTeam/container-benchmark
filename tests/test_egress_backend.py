@@ -173,6 +173,21 @@ class BackendTest(unittest.TestCase):
             self.begin(vpn, A)
         self.assertEqual(self.calls.count("stop"), 1)
 
+    def test_wrong_anchor_with_a_draining_binding_does_not_hide_wrong_pid(self):
+        with (
+            self.assertRaises(b.AnchorUnavailable),
+            b.backend(self.args, self.report) as vpn,
+        ):
+            self.append(
+                self.session, [*START, binding(A), binding(B, 10, "draining", 2)]
+            )
+            self.append(self.provider, [*QUEUE, approval(A)])
+            with self.assertRaisesRegex(ValueError, "active flow"):
+                vpn.verify(sample(B, 11))
+            vpn.verify(sample(B))
+        self.assertEqual(self.report["backendEvidence"]["initialAnchor"], A)
+        self.assertEqual(self.calls.count("stop"), 1)
+
     def test_rapid_survival_needs_new_approval(self):
         self.args.scenario = "rapid-1"
         with b.backend(self.args, self.report) as vpn:

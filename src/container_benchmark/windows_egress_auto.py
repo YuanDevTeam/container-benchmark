@@ -49,7 +49,7 @@ def plan():
     ]
 
 
-def _switch(control, action):
+def _switch(control, action, *, await_wifi=False):
     if action.startswith("rapid-"):
         seconds = int(action[-1])
         response = control("rapid", seconds=seconds)
@@ -65,7 +65,10 @@ def _switch(control, action):
         if times != sorted(times) or times[2] - times[1] < seconds * 1000:
             raise ValueError("invalid rapid switch timing")
         return "prefer-b"
-    control(action)
+    if await_wifi:
+        control(action, awaitWifiTransport=True)
+    else:
+        control(action)
     if action in ("disconnect", "disable"):
         return "a-only"
     return "prefer-b" if action == "reconnect" else action
@@ -90,7 +93,7 @@ def measure(args, report):
         report["pending"] = "pre-VPN connectivity"
         direct_checks(args, report)
         report["pending"] = sequence[0]
-        first = _switch(control, sequence[0])
+        first = _switch(control, sequence[0], await_wifi=args.anchor == "b")
         with (
             backend(args, report) as vpn,
             ExitStack() as streams,

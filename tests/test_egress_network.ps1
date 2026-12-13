@@ -79,6 +79,10 @@ function Wait-EgressRapid($State,$Seconds) {
     if ($Seconds -notin 1,3) { throw 'Unexpected wait' }
     $lab.delay = $Seconds
 }
+function Get-EgressInternetAdapter {
+    if (!$lab.transports -or !$lab.transports.Count) { throw 'Unexpected WinRT query' }
+    $lab.transports.Dequeue()
+}
 function Send-MockRequest($Action, $Seconds) {
     $req = if ($Action -eq 'init') { $lab.req } else { @{ action=$Action; seconds=$Seconds } }
     Invoke-EgressRequest $lab.state $req
@@ -123,6 +127,15 @@ foreach ($delay in 1,3) {
     Assert-Condition ($lab.delay -eq $delay -and ($rapid.events.event -join ',') -eq 'disconnect-request,offline,reconnect-request,online') 'Missing rapid event evidence'
 }
 $lab.routes = @($lab.routes | Where-Object { $_.InterfaceIndex -ne 99 })
+$null = Send-MockRequest restore
+Assert-Restored
+
+New-Fixture
+$null = Send-MockRequest init
+$lab.transports = [Collections.Queue]::new()
+foreach ($id in $lab.a.InterfaceGuid, $lab.b.InterfaceGuid, $lab.b.InterfaceGuid) { $lab.transports.Enqueue($id) }
+$waited = Invoke-EgressRequest $lab.state @{ action='prefer-b'; awaitWifiTransport=$true }
+Assert-Condition (!$lab.transports.Count -and ($waited.events.event -join ',') -eq 'winrt-ethernet,winrt-wifi') 'No stable Wi-Fi observation'
 $null = Send-MockRequest restore
 Assert-Restored
 

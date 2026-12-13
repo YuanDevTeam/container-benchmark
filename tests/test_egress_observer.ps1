@@ -24,6 +24,7 @@ function Get-NetIPAddress {
 function Get-NetRoute($AddressFamily,$PolicyStore) {
     if ($PolicyStore -ne 'ActiveStore') { throw 'Expected active routes' }
     if ($AddressFamily -eq 'IPv6') {
+        if ($extraV6) { [pscustomobject]@{ InterfaceIndex=39; DestinationPrefix='fd00:1::/64' } }
         if ($includeSplit) { [pscustomobject]@{ InterfaceIndex=39; DestinationPrefix='8000::/1' } }
         return
     }
@@ -49,7 +50,9 @@ function Find-NetRoute($RemoteIPAddress,$InterfaceIndex) {
         $_.InterfaceIndex -eq $InterfaceIndex -and $_.DestinationPrefix -like '10.253.*'
     }
 }
-function Get-DnsClientServerAddress { }
+function Get-DnsClientServerAddress {
+    if ($resolvers) { [pscustomobject]@{ InterfaceIndex=39; ServerAddresses=$resolvers } }
+}
 function Get-CimInstance { [pscustomobject]@{ Manufacturer='lab' } }
 function Get-Process {
     [pscustomobject]@{ Id=17; Path='lab.exe'; StartTime=[datetime]::UtcNow }
@@ -67,6 +70,7 @@ try {
         managed=$true; indices=@(51,13); family='IPv4'; target='10.253.0.5'
         core='lab.exe'; tun='198.18.0.1'; via='10.10.1.200'; port=28091
     } | ConvertTo-Json -Compress
+    $resolvers = @()
     foreach ($includeSplit in $false,$true) {
         $data = & "$PSScriptRoot\..\fixtures\windows_egress\observe.ps1" | ConvertFrom-Json
         if (!$data.wintun -or $data.capture.index -ne 39 -or $data.capture.prefix -ne '10.253.0.5/32' -or
@@ -78,6 +82,19 @@ try {
             throw "Unexpected observer evidence $($data | ConvertTo-Json -Depth 6)"
         }
     }
+    $includeSplit = $false
+    $resolvers = @('fec0:0:0:ffff::1','fec0:0:0:ffff::2','fec0:0:0:ffff::3')
+    $data = & "$PSScriptRoot\..\fixtures\windows_egress\observe.ps1" | ConvertFrom-Json
+    if ($data.dns.Count -or $data.ipv6FallbackDns.Count -ne 3) { throw 'Lost Wintun fallback evidence' }
+    $extraV6 = $true
+    $data = & "$PSScriptRoot\..\fixtures\windows_egress\observe.ps1" | ConvertFrom-Json
+    if ($data.dns.Count -ne 3 -or $data.ipv6FallbackDns.Count -or $data.unexpectedCapture -ne 1) {
+        throw 'Ignored extra IPv6 tunnel route with fallback resolvers'
+    }
+    $extraV6 = $false
+    $resolvers += '198.18.0.2'
+    $data = & "$PSScriptRoot\..\fixtures\windows_egress\observe.ps1" | ConvertFrom-Json
+    if ($data.dns.Count -ne 4 -or $data.ipv6FallbackDns.Count) { throw 'Ignored unexpected resolver' }
 } finally {
     $env:VOLE_EGRESS_OBSERVE = $old
 }

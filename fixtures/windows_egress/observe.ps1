@@ -29,6 +29,7 @@ $routes = @(Get-NetRoute -AddressFamily $family -PolicyStore ActiveStore -ErrorA
 $defaults = @($routes | Where-Object DestinationPrefix -eq $zero)
 $dns = if ($plan.managed) { @(Get-DnsClientServerAddress) } else { @(Get-DnsClientServerAddress -AddressFamily $family) }
 $unexpected = @()
+$v6TunnelRoutes = @()
 if ($plan.managed -and $tunnel.Count) {
     # Reject accidental broad capture even when the test /32 also wins.
     $allowed = @('10.253.0.5/32', '198.18.0.0/30', '198.18.0.1/32', '198.18.0.2/32',
@@ -36,8 +37,11 @@ if ($plan.managed -and $tunnel.Count) {
     $unexpected = @($routes | Where-Object {
         $_.InterfaceIndex -in $tunnel.InterfaceIndex -and $_.DestinationPrefix -notin $allowed
     })
-    $unexpected += @(Get-NetRoute -AddressFamily IPv6 -PolicyStore ActiveStore | Where-Object {
-        $_.InterfaceIndex -in $tunnel.InterfaceIndex -and $_.DestinationPrefix -in '::/0','::/1','8000::/1'
+    $v6TunnelRoutes = @(Get-NetRoute -AddressFamily IPv6 -PolicyStore ActiveStore | Where-Object {
+        $_.InterfaceIndex -in $tunnel.InterfaceIndex
+    })
+    $unexpected += @($v6TunnelRoutes | Where-Object {
+        $_.DestinationPrefix -notmatch '^(ff00::/8|fe80::/64|fe80::[a-f0-9:]+/128)$'
     })
 }
 $hostModel = Get-CimInstance Win32_ComputerSystem -Property Manufacturer, Model
@@ -153,10 +157,21 @@ $wintun = if (!$plan.profile -and $capture) {
     }).Count -eq 1
 }
 
+$tunDns = @($dns | Where-Object { $_.InterfaceIndex -in $tunnel.InterfaceIndex } |
+    ForEach-Object { $_.ServerAddresses } | Where-Object { $_ })
+$fallbackDns = @()
+# An unconfigured IPv6 stack on the fresh Wintun adapter can report these
+# three site-local defaults. Retain evidence and require link-local routes only.
+if ($plan.managed -and $wintun -and $tunnel.Count -eq 1 -and
+    $capture.index -eq $tunnel[0].InterfaceIndex -and !$unexpected.Count -and
+    ($tunDns -join ',') -eq 'fec0:0:0:ffff::1,fec0:0:0:ffff::2,fec0:0:0:ffff::3') {
+    $fallbackDns = $tunDns
+    $tunDns = @()
+}
 [ordered]@{
     tunnel = @($tunnel | ForEach-Object { [int]$_.InterfaceIndex })
-    dns = @($dns | Where-Object { $_.InterfaceIndex -in $tunnel.InterfaceIndex } |
-        ForEach-Object { $_.ServerAddresses })
+    dns = $tunDns
+    ipv6FallbackDns = $fallbackDns
     capture = $capture
     bypass = $bypass
     conflicts = $conflicts

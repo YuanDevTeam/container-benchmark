@@ -147,6 +147,13 @@ class Lab:
 
 
 class WindowsEgressTests(unittest.TestCase):
+    def test_windows_powershell_uses_its_own_modules(self):
+        with patch.dict(e.os.environ, PSModulePath="pwsh7-only"):
+            env = e.powershell_env(VOLE_EGRESS_OBSERVE="test")
+            self.assertNotIn("PSMODULEPATH", {k.upper() for k in env})
+            self.assertEqual(env["VOLE_EGRESS_OBSERVE"], "test")
+            self.assertEqual(e.os.environ["PSModulePath"], "pwsh7-only")
+
     def test_list_never_starts_probes_or_advertises_a_pass(self):
         with (
             patch.object(e.socket, "socket") as sock,

@@ -141,6 +141,7 @@ def network(args, report):
     script = e.OBSERVER.with_name("network.ps1")
     proc = subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script)],
+        env=e.powershell_env(),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         encoding="utf-8",

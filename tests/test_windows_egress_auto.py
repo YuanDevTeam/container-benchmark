@@ -155,6 +155,24 @@ class AutomationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "next hop"):
             e._select(args, "prefer-a", data, {})
 
+    def test_only_confirmed_capture_can_classify_wintun_dns(self):
+        args = managed()
+        data = physical(snapshot("prefer-b")) | {"dns": ["10.10.1.1"]}
+        with self.assertRaises(e.Pending):
+            e._select(args, "prefer-b", data | {"wintun": False}, {})
+        with self.assertRaisesRegex(ValueError, "DNS"):
+            e._select(args, "prefer-b", data, {})
+        data.update(wintun=False, unexpectedCapture=1)
+        with self.assertRaisesRegex(ValueError, "capture"):
+            e._select(args, "prefer-b", data, {})
+
+    def test_only_wifi_anchor_start_requests_winrt_observation(self):
+        control = MagicMock()
+        auto._switch(control, "prefer-b", await_wifi=True)
+        control.assert_called_once_with("prefer-b", awaitWifiTransport=True)
+        auto._switch(control, "prefer-b")
+        control.assert_called_with("prefer-b")
+
     def test_reenumeration_requires_matching_guid_ip_and_capture(self):
         args = managed()
         args.lab.update(receipt(wifi=26))

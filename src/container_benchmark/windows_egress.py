@@ -47,6 +47,12 @@ def _target(value):
     return str(address)
 
 
+def powershell_env(**values):
+    # PowerShell 7 can export its own module directory ahead of Windows
+    # PowerShell's. Let powershell.exe resolve its inbox security and CIM modules.
+    return {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"} | values
+
+
 def _observe(args, remaining):
     query = {
         "indices": [args.uplink_a, args.uplink_b],
@@ -71,7 +77,7 @@ def _observe(args, remaining):
                 "-Command",
                 OBSERVER.read_text(encoding="utf-8"),
             ],
-            env=os.environ | {"VOLE_EGRESS_OBSERVE": json.dumps(query)},
+            env=powershell_env(VOLE_EGRESS_OBSERVE=json.dumps(query)),
             stderr=subprocess.PIPE,
             timeout=min(remaining, 20),
             encoding="utf-8",
@@ -144,8 +150,8 @@ def _uplink(args, phase, snap, identities):
 
 
 def _select(args, phase, snap, identities):
-    if hasattr(args, "lab") and (snap["unexpectedCapture"] or snap["dns"]):
-        raise ValueError("unexpected VPN capture or DNS assignment")
+    if hasattr(args, "lab") and snap["unexpectedCapture"]:
+        raise ValueError("unexpected VPN capture outside the lab prefixes")
     choice = _uplink(args, phase, snap, identities)
     if choice is None:
         return None
@@ -161,8 +167,13 @@ def _select(args, phase, snap, identities):
         or (args.backend == "wintun" and not snap["wintun"])
     ):
         raise Pending("waiting for a unique Core owner and active VPN capture")
-    if hasattr(args, "lab") and route["prefix"] != args.target + "/32":
-        raise ValueError("expected narrow VPN capture without a system resolver")
+    if hasattr(args, "lab"):
+        # Capture can predate adapter enumeration in a startup snapshot.
+        # Only interpret resolver evidence for a confirmed tunnel.
+        if snap["dns"]:
+            raise ValueError("unexpected VPN DNS assignment")
+        if route["prefix"] != args.target + "/32":
+            raise ValueError("expected narrow VPN capture without a system resolver")
     if args.bypass:
         bypass = snap["bypass"]
         if (

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .inputs import sha256
 from .paths import FIXTURE_ROOT
+from .windows_egress import powershell_env
 
 STATE = FIXTURE_ROOT / "windows_egress" / "backend-state.ps1"
 WINTUN_X64 = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
@@ -36,7 +37,7 @@ def _state(args):
                 "-Command",
                 STATE.read_text(encoding="utf-8"),
             ],
-            env=os.environ | {"VOLE_EGRESS_BACKEND": query},
+            env=powershell_env(VOLE_EGRESS_BACKEND=query),
             timeout=20,
             encoding="utf-8",
         )
@@ -322,17 +323,23 @@ class _Uwp:
             int(pid) != owner["pid"]
             or int(index) != result["selected"]
             or ip != result["flows"]["tcp"]["coreSocket"]["ip"]
-            or (not self.owner and old != "none")
-            or (self.owner and not rebuilt and only_a and old != "revoked")
-            or (self.args.scenario == "priority" and self.owner and old != "draining")
         ):
             raise ValueError("latest diagnostic binding does not match the active flow")
         if self.owner is None:
             self.evidence["initialAnchor"] = anchor
             if wanted and anchor != wanted:
+                # The first approved binding can follow the actual transport
+                # before the desired business leg is approved. This case never
+                # exercised the requested transport, regardless of its old leg.
                 raise AnchorUnavailable(
                     "requested initial WinRT transport not assigned"
                 )
+        if (
+            (not self.owner and old != "none")
+            or (self.owner and not rebuilt and only_a and old != "revoked")
+            or (self.args.scenario == "priority" and self.owner and old != "draining")
+        ):
+            raise ValueError("unexpected previous binding state")
         self.owner, self.anchor = owner, anchor
         self.approval_revision, self.sessions = int(approval[3]), sessions
         result["lifecycle"] = {

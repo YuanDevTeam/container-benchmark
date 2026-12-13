@@ -11,7 +11,7 @@ import math
 from copy import deepcopy
 from fractions import Fraction
 
-from . import openwrt_tcp
+from . import linux_matrix_tcp
 from .mac_full_plan import (
     ACTIVE_SECONDS,
     ANDROID_PACKET_PATH,
@@ -703,11 +703,11 @@ def assess_window(
         evidence.get("peerHealth"),
         ("healthy", "ownedTarget", "identityVerified"),
     )
-    option = openwrt_tcp.option_for(manifest["packetPath"], manifest["profileID"])
+    option = linux_matrix_tcp.option_for(manifest["packetPath"], manifest["profileID"])
     if option:
         proof = manifest.get("actualExecutionContext", {}).get("tcpOptions")
         gates["tcpOptions"] = _axis(
-            {"negotiatedOnBothEnds": openwrt_tcp.verified(proof, option)}
+            {"negotiatedOnBothEnds": linux_matrix_tcp.verified(proof, option)}
         )
     gates["ports"] = _ports(manifest, evidence)
     identity = evidence.get("identity", {})

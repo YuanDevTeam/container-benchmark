@@ -13,11 +13,11 @@ from pathlib import Path
 
 from . import (
     core_vole_adapter,
+    linux_matrix_tcp,
     linux_reference_pair,
     mac_full_inputs,
     mac_full_runtime,
     macos_ne_proxy,
-    openwrt_tcp,
     ownership,
 )
 from .guest_architecture import architecture, rust_target
@@ -287,7 +287,13 @@ def _finalize_window(root, args, record, prepared, manifest, core_sha):
                 "verification",
                 "lan",
                 "lanRoutes",
+                "routerPID",
+                "tunFDs",
                 "tunFlags",
+                "autoRoute",
+                "autoDetectInterface",
+                "queueLengths",
+                "nftSHA256",
                 "fw4SHA256",
                 "fwForwardPackets",
             )
@@ -302,9 +308,9 @@ def _finalize_window(root, args, record, prepared, manifest, core_sha):
     )
     if "systemMemory" in guest:
         context["systemMemory"] = guest["systemMemory"]
-    option = openwrt_tcp.option_for(manifest["path"], manifest["profileID"])
+    option = linux_matrix_tcp.option_for(manifest["path"], manifest["profileID"])
     if option:
-        context["tcpOptions"] = openwrt_tcp.collect(manifest, record)
+        context["tcpOptions"] = linux_matrix_tcp.collect(manifest, record)
     if guest.get("errorKind"):
         context["guestError"] = {
             "kind": guest["errorKind"],
@@ -356,7 +362,10 @@ def _finalize_window(root, args, record, prepared, manifest, core_sha):
             "dnsCarrierActualDirect": dns["directSelected"] and dns["throughCore"],
             "nativeTunVerified": execution.get("packetPath") == manifest["path"]
             and _linux_tun_verified(
-                tun, execution, (guest.get("memory") or {}).get("pid")
+                tun,
+                execution,
+                (guest.get("memory") or {}).get("pid"),
+                manifest["profileID"],
             )
             is True,
             "sourceInputsVerified": record["inputVerification"]
@@ -379,7 +388,7 @@ def _finalize_window(root, args, record, prepared, manifest, core_sha):
             "windowClosed": all(cleanup.values()),
         }
         if option:
-            checks["negotiatedTCPOptions"] = openwrt_tcp.verified(
+            checks["negotiatedTCPOptions"] = linux_matrix_tcp.verified(
                 context["tcpOptions"], option
             )
         passed = all(checks.values())
@@ -612,7 +621,7 @@ def run_window(root, args, profile, mode, *, core, driver, origin):
                 "hostIdentity": digest(platform.node()),
                 "image": guest.image,
                 "queueIdentity": {
-                    "client": "isolated-lan" if router_image else "kernel-sockets",
+                    "client": "isolated-lan",
                     "mtu": guest.record.get("mtu"),
                     "txqueuelen": 4096,
                 },
@@ -687,9 +696,9 @@ def run_window(root, args, profile, mode, *, core, driver, origin):
 
 
 def execute(args, plan, rows, options):
+    from .linux_lan_probe import probe
     from .matrix import execute_queue
     from .openwrt_build import build_musl, check_hop_build
-    from .openwrt_link import probe
 
     router = args.platform == "openwrt-25"
     parser = argparse.ArgumentParser(description=__doc__)
@@ -718,8 +727,6 @@ def execute(args, plan, rows, options):
         parser.error("supply --source vole=PATH and --root")
     if bool(args.router_image) != router and not (router and args.build):
         parser.error("use --router-image only with OpenWrt")
-    if args.check_link and not router:
-        parser.error("the LAN probe requires an OpenWrt router")
     if not router and (args.build == "hop-core" or args.hop_core_build):
         parser.error("the HY2 witness CLI requires OpenWrt")
     if (

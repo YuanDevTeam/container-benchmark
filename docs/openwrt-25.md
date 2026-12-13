@@ -17,7 +17,7 @@
   → Core WAN 出站 → DIRECT 或本窗协议对端 → CN／OTHER 原站
 ```
 
-[LAN 适配器](../src/container_benchmark/openwrt_lan.py)只在当窗路由器容器内设置转发、接口和规则。只接管 LAN 业务输入，允许精确的原站控制连接和 Core 自身上游绕行，禁止业务直接从 LAN 到 WAN。保持 Mac 默认网络、现存 VPN、系统 DNS、防火墙和 ChatGPT 流量不变。
+[Linux 和 OpenWrt 共用的 LAN 适配器](../src/container_benchmark/linux_lan.py)只在当窗路由器容器内设置转发、接口和规则。只接管 LAN 业务输入，允许精确的原站控制连接和 Core 自身上游绕行，禁止业务直接从 LAN 到 WAN。保持 Mac 默认网络、现存 VPN、系统 DNS、防火墙和 ChatGPT 流量不变。
 
 先确认 LAN 转发余量，再核对 Core PID 所持 TUN fd、接口类型、双向流量计数与 LAN 路由。以原站来源、CN／OTHER 分流及 DIRECT DNS 的实际收据确认路径。发生器和 Core 使用独立进程，分别观测 CPU，记录 Core RSS、VmHWM 和系统可用内存。停止后核对进程退出、TUN 与命名空间回收、路由和转发状态恢复。
 

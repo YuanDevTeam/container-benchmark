@@ -13,7 +13,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
 from .inputs import save
-from .openwrt_lan import NS, RouterLAN
+from .linux_lan import NS, RouterLAN
+from .mac_full_linux_reference import _private_address
+from .mac_full_plan import LINUX_PACKET_PATH, OPENWRT_PACKET_PATH
 
 PORT = 24003
 STREAMS = 8
@@ -64,7 +66,7 @@ def _server(address, router):
             conn, endpoint = listener.accept()
             stack.enter_context(conn)
             if endpoint[0] != router:
-                raise ValueError("control transfer escaped the isolated OpenWrt router")
+                raise ValueError("control transfer escaped the isolated LAN gateway")
             conn.settimeout(12)
             sockets.append(conn)
         sockets[0].sendall(b"!")
@@ -101,9 +103,9 @@ def _client(address):
         )
 
 
-def _router(address):
-    origin = {"ipv4": address, "controlAddress": f"{address}:{PORT}"}
-    with RouterLAN({"origins": [origin]}) as lan:
+def _router(address, packet_path):
+    origin = {"ipv4": _private_address(address), "tcpPort": PORT}
+    with RouterLAN(packet_path, [origin]) as lan:
         data = subprocess.check_output(
             [
                 "ip",
@@ -127,7 +129,11 @@ def probe(root, image, router_image):
     root.mkdir(mode=0o700, parents=True)
     with (
         LinuxGuest(root, image, role="full-origin") as sink,
-        LinuxGuest(root, router_image, role="openwrt-client") as router,
+        LinuxGuest(
+            root,
+            router_image or image,
+            role="openwrt-client" if router_image else "full-vole-compound",
+        ) as router,
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         pending = pool.submit(
@@ -140,7 +146,12 @@ def probe(root, image, router_image):
             timeout=45,
         )
         router.python(
-            "router", sink.ipv4, root / "link.log", module=__name__, timeout=45
+            "router",
+            sink.ipv4,
+            root / "link.log",
+            OPENWRT_PACKET_PATH if router_image else LINUX_PACKET_PATH,
+            module=__name__,
+            timeout=45,
         )
         pending.result()
     result = json.loads((root / "link.log").read_text().splitlines()[-1])
@@ -154,7 +165,7 @@ def probe(root, image, router_image):
             min(result["upMbps"], result["downMbps"]) >= 1000,
         )
     ):
-        raise ValueError("insufficient OpenWrt LAN headroom or incomplete cleanup")
+        raise ValueError("insufficient LAN headroom or incomplete cleanup")
     return result
 
 

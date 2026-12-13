@@ -1584,7 +1584,7 @@ def _serve(root):
                     index = child_index
                     process.ensure_alive()
                     if index in pending:
-                        from .openwrt_tcp import start_peer
+                        from .linux_matrix_tcp import start_peer
 
                         if start_peer(stack, pending[index], records[index]):
                             del pending[index]

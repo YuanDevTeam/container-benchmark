@@ -18,7 +18,6 @@ from .mac_full_plan import (
     COMPARISON_CONTEXT_FIELDS,
     DRAIN_SECONDS,
     HTTP_FAMILIES,
-    LINUX_PACKET_PATH,
     LINUX_PATHS,
     OPENWRT_PACKET_PATH,
     PACKET_PATH,
@@ -30,6 +29,7 @@ from .mac_full_plan import (
     validate_manifest,
 )
 from .mac_memory import evaluate as evaluate_memory
+from .tcp_options import MPTCP_PROFILE
 
 _CLOCK_EDGES = (
     ("start", "activeStartNS", "start_mono_ns"),
@@ -93,20 +93,24 @@ def native_tun_verified(tun, extension_pid):
     )
 
 
-def _linux_tun_verified(tun, execution, pid):
+def _linux_tun_verified(tun, execution, pid, profile):
     if not tun:
         return None
-    flags = _mapping(tun.get("fd_before")).get("iff_flags_actual")
+    path = execution.get("packetPath")
+    router = _mapping(execution.get("routerTun"))
     counters = _mapping(tun.get("packet_deltas"))
-    if execution.get("packetPath") == OPENWRT_PACKET_PATH:
-        router = _mapping(execution.get("routerTun"))
-        flags = tun.get("tunFlags")
-        fds, counts = tun.get("tunFDs"), tun.get("fwForwardPackets")
-        owner = [
-            _eq(tun.get("kind"), OPENWRT_PACKET_PATH),
+    flags = tun.get("tunFlags")
+    fds, counts = tun.get("tunFDs"), tun.get("fwForwardPackets")
+    return _all(
+        [
+            path in LINUX_PATHS,
+            _eq(tun.get("kind"), path),
+            _flag(tun.get("autoRoute")),
+            _eq(tun.get("autoDetectInterface"), profile != MPTCP_PROFILE),
             _flag(execution.get("routerTunVerified")),
             _flag(router.get("verified")),
             _flag(tun.get("verification")),
+            _positive_count(pid),
             _eq(tun.get("routerPID"), pid),
             _eq(router.get("pid"), pid),
             _eq(router.get("fds"), fds),
@@ -116,20 +120,6 @@ def _linux_tun_verified(tun, execution, pid):
             isinstance(counts, list)
             and len(counts) == 4
             and all(_positive_count(v) for v in counts),
-        ]
-    else:
-        borrowed = _mapping(execution.get("borrowedTunFD"))
-        fd = borrowed.get("fd")
-        owner = [
-            _eq(tun.get("kind"), LINUX_PACKET_PATH),
-            _flag(execution.get("borrowedTunFDVerified")),
-            _flag(borrowed.get("verified")),
-            _eq(borrowed.get("pid"), pid),
-            _count(fd) and fd > 2 if fd is not None else None,
-        ]
-    return _all(
-        [
-            *owner,
             _flag(tun.get("host_tun_preserved")),
             _flag(tun.get("routes_preserved")),
             _flag(tun.get("traffic_seen")),
@@ -2153,7 +2143,9 @@ def collect(public_manifest, driver_manifest, run_record):
             ]
         )
     elif linux:
-        native_tun = _linux_tun_verified(tun, execution, process.get("pid"))
+        native_tun = _linux_tun_verified(
+            tun, execution, process.get("pid"), public_manifest["profileID"]
+        )
     else:
         native_tun = native_tun_verified(tun, extension.get("pid"))
     evidence["identity"] = {

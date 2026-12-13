@@ -1,4 +1,4 @@
-"""Paired TCP option observations on the OpenWrt WAN and its owned listener."""
+"""Paired TCP option observations on the Linux CLI WAN and its owned listener."""
 
 from __future__ import annotations
 
@@ -8,10 +8,10 @@ from pathlib import Path
 
 from . import tcp_options
 from .inputs import save
-from .mac_full_plan import ACTIVE_SECONDS, OPENWRT_PACKET_PATH
+from .mac_full_plan import ACTIVE_SECONDS, LINUX_PATHS
 
 # Both clients and peer supervisors see this single-use window mount.
-TRIGGER = Path("/run/benchmark/linux-client/openwrt-tcp.json")
+TRIGGER = Path("/run/benchmark/linux-client/tcp-options.json")
 OPTIONS = {
     tcp_options.MPTCP_PROFILE: "mptcp",
     tcp_options.BRUTAL_PROFILE: "brutal",
@@ -19,7 +19,7 @@ OPTIONS = {
 
 
 def option_for(path, profile):
-    return OPTIONS.get(profile) if path == OPENWRT_PACKET_PATH else None
+    return OPTIONS.get(profile) if path in LINUX_PATHS else None
 
 
 def _start(stack, pid, node, request):
@@ -42,7 +42,7 @@ def start_client(stack, manifest, core_input, report, barrier=None):
         tcp_options.kind(node) != option
         or manifest["serverBackend"] != "apple-container"
     ):
-        raise ValueError("OpenWrt TCP profile differs from its staged node or peer")
+        raise ValueError("Linux TCP profile differs from its staged node or peer")
     if barrier is not None:
         # The generator is a separate process. Leave its schedule untouched
         # and sample business sockets only after preparation has finished.

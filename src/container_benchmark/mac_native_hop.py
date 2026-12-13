@@ -259,7 +259,10 @@ def _router_owner(record, scope):
         and owner.get("pid") == pid
         and image
         and owner.get("executableDeviceInode") == image
-        and _linux_tun_verified(_map(guest.get("tun")), execution, pid) is True
+        and _linux_tun_verified(
+            _map(guest.get("tun")), execution, pid, scope["profileID"]
+        )
+        is True
         and all(
             _map(guest.get("cleanup")).get(key) is True for key in CLEANUP_REQUIREMENTS
         ),

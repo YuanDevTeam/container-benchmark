@@ -16,6 +16,7 @@ import uuid
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 
+from . import linux_lan
 from .bench_tls import _read_private, stage_tls
 from .geodata import contains_ip, selection_statistics, witnesses
 from .inputs import save, sha256, source_identity
@@ -849,7 +850,9 @@ def prepare(
                 },
             },
         },
-        "tun": {
+        "tun": linux_lan.tun_config(profile.name)
+        if linux
+        else {
             "enable": True,
             "mtu": 1400 if windows else 9000 if android else 1500,
             "auto-route": False,
@@ -870,6 +873,9 @@ def prepare(
             "MATCH,REJECT",
         ],
     }
+    if linux:
+        # Keep the CLI's interface subnet separate from LAN and hijacked DNS.
+        config["dns"]["fake-ip-range"] = linux_lan.FAKE_IP_RANGE
     if proxy_node is not None:
         config["proxies"] = [deepcopy(proxy_node)]
         manifest["proxyNodeName"] = node_name
@@ -932,7 +938,7 @@ def prepare(
         if android
         else "OpenWrt LAN with Core-owned TUN and Apple Container endpoints"
         if packet_path == OPENWRT_PACKET_PATH
-        else "Linux Vole CLI with real TUN and Apple Container endpoints"
+        else "Linux LAN with CLI-owned TUN and Apple Container endpoints"
         if packet_path in LINUX_PATHS
         else SCOPE,
         "workloadVersion": public["workloadVersion"],

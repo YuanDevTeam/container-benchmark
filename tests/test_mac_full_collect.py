@@ -664,7 +664,7 @@ class MacFullCollectTests(unittest.TestCase):
         self.assertNotIn("peakBytes", invalid["memory"])
         self.assertFalse(invalid["identity"]["nativeTunVerified"])
 
-    def test_linux_receipts_require_borrowed_tun_and_strict_vole_execution(self):
+    def test_linux_receipts_require_cli_owned_tun_and_strict_vole_execution(self):
         _, manifest, record, _ = fixture()
         profile = Profile("direct", "direct", modes=("tcp",))
         public = manifest_for_profile(profile, "js", packet_path=LINUX_PACKET_PATH)
@@ -690,14 +690,20 @@ class MacFullCollectTests(unittest.TestCase):
                 "driverSHA256": generator_sha,
                 "inputsVerified": True,
                 "ready": True,
-                "borrowedTunFDVerified": True,
-                "borrowedTunFD": {"fd": 3, "pid": 4242, "verified": True},
+                "routerTunVerified": True,
+                "routerTun": {"fds": [7], "pid": 4242, "verified": True},
                 "coreProcess": {"pid": 4242, "executableDeviceInode": "7:12"},
                 "driverProcess": {"pid": 4321, "executableDeviceInode": "7:13"},
             },
             "tun": {
                 "kind": LINUX_PACKET_PATH,
-                "fd_before": {"iff_flags_actual": 0x1001},
+                "tunFlags": 0x1001,
+                "routerPID": 4242,
+                "tunFDs": [7],
+                "verification": True,
+                "autoRoute": True,
+                "autoDetectInterface": True,
+                "fwForwardPackets": [4, 4, 6, 6],
                 "packet_deltas": dict.fromkeys(
                     ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes"), 1
                 ),
@@ -722,11 +728,11 @@ class MacFullCollectTests(unittest.TestCase):
         self.assertTrue(evidence["identity"]["freshLinuxProcess"])
         self.assertEqual(evidence["memory"]["scope"], "linux-core-process")
         self.assertEqual(evidence["memory"]["peakBytes"], 100 * 1024**2)
-        guest["execution"]["borrowedTunFDVerified"] = False
+        guest["tun"]["autoDetectInterface"] = False
         forged = collect(public, manifest, record)
         self.assertFalse(forged["identity"]["nativeTunVerified"])
         self.assertNotIn("packetPath", forged["identity"])
-        guest["execution"]["borrowedTunFDVerified"] = True
+        guest["tun"]["autoDetectInterface"] = True
         client["referenceClient"] = wrapper["driver"]["referenceClient"] = "mihomo"
         forged = collect(public, manifest, record)
         self.assertFalse(forged["identity"]["nativeExecutionVerified"])

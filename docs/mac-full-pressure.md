@@ -13,6 +13,14 @@ uv run --locked container-benchmark matrix --help
 
 运行时显式指定 Vole 源码与工作目录。根据平台准备并核验 Core、发生器、原站、协议对端和规则文件的来源与摘要。真实客户端路径、构建身份与收据必须归属同一窗口。 [OpenWrt 25](openwrt-25.md) · [macOS 测试宿主](../fixtures/macos_ne/README.md) · [Windows 容器](windows-docker.md)
 
+## Linux 和 OpenWrt 客户端
+
+两个平台使用[同一 LAN 适配器](../src/container_benchmark/linux_lan.py)和生产版 Vole CLI。发生器在容器内独立网络命名空间运行，经过 veth 和策略路由进入 Core 创建的 `vole0`。CLI 自行打开 `/dev/net/tun`，启动参数和配置均不接收外部 TUN fd。两端使用相同的 MTU、DNS 劫持地址和 LAN 输入范围。
+
+- 两端均可用 `--check-link` 单独确认 LAN 转发余量。普通窗口开启 `auto-route` 和 `auto-detect-interface`。仅 `vless-tcp-plain-mptcp` 两窗关闭自动选卡，保留自动路由与 SO_MARK，避免物理接口绑定导致 TCP 回退。第 13 轮的 MPTCP 和 TCP Brutal 均需核对客户端和对端的业务 socket。
+- Ubuntu 使用 nftables，OpenWrt 使用 fw4 和 nftables。仅允许发生器访问指定的两个原站控制端口时绕过 TUN。业务流量必须经过 TUN，Core 自身的出站走 WAN。所有网络设置都限定在当前客户端容器。
+- 记录 CLI 持有的 TUN、LAN 路由、双向接口及转发计数、实际队列长度和退出后的清理结果。旧 Linux 传入 fd 的检查点与当前 Linux 矩阵分开，OpenWrt 维持独立的检查点。官方 Linux Mihomo 容量对照保持自己的真实 TUN 路径。
+
 ## 负载与指标
 
 每个组合先运行纯 JS（`js`），再运行 JS＋内置规则（`mixed`）。两窗均启用 MITM，保持 4 MiB 共享正文预算。每窗共 64 流、1 Gbps 综合供给、60 秒活动和 10 秒排空。HTTP 业务正文 64 KiB，UDP 业务载荷 1,200 B。各族在上／下行和 CN／OTHER 两个分支间等分。

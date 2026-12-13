@@ -7,7 +7,6 @@ import http.client
 import os
 import re
 import shutil
-import stat
 import sys
 import time
 from contextlib import ExitStack
@@ -16,6 +15,8 @@ from pathlib import Path
 
 from .inputs import sha256
 from .interop.processes import OwnedProcess
+from .linux_lan import FAKE_IP_RANGE, RouterLAN, tun_config
+from .linux_matrix_tcp import start_client
 from .mac_driver import _save_private
 from .mac_full_linux_reference import (
     CLIENT_ADDRESS,
@@ -36,9 +37,6 @@ from .mac_full_linux_reference import (
 from .mac_full_plan import LINUX_PATHS, OPENWRT_PACKET_PATH, WORKLOAD_VERSION
 from .mac_native_hop import PATH_RECEIPT, PROFILES
 from .native_process import NativeProcess
-from .openwrt_lan import RouterLAN
-from .openwrt_tcp import start_client
-from .tun_workload import RealTunWorkload
 
 GUEST_ROOT = Path("/run/benchmark")
 EXECUTION_DRIVER = "linux-vole"
@@ -162,12 +160,11 @@ def _authorization(manifest, config):
     return "Bearer " + token
 
 
-def _stage_core(root, manifest, core_input, tun):
+def _stage_core(root, manifest, core_input):
     config, context = (
         _mapping(core_input.get("config")),
         _mapping(core_input.get("httpContext")),
     )
-    tun_config = _mapping(config.get("tun"))
     plugin = core_input.get("httpPluginYaml")
     if (
         not isinstance(plugin, str)
@@ -175,11 +172,11 @@ def _stage_core(root, manifest, core_input, tun):
         or context.get("mitmEnabled") is not True
         or context.get("rewriteEnabled") is not True
         or set(context) != {"mitmEnabled", "rewriteEnabled", "ca"}
-        or tun_config.get("auto-route") is not False
-        or tun_config.get("auto-detect-interface") is not False
+        or config.get("tun") != tun_config(manifest["profileID"])
+        or _mapping(config.get("dns")).get("fake-ip-range") != FAKE_IP_RANGE
     ):
         raise ValueError(
-            "Linux compound requires the exact plugin and neutral TUN template"
+            "Linux compound requires the exact plugin and Core-owned LAN TUN"
         )
     authorization = _authorization(manifest, config)
     ca = {
@@ -196,7 +193,7 @@ def _stage_core(root, manifest, core_input, tun):
     for name in ("geosite.dat", "geoip.dat"):
         shutil.copyfile(root / "geodata" / name, data / "geodata" / name)
     config_path = work / "config.json"
-    _save_private(config_path, tun.configure(config))
+    _save_private(config_path, config)
     ca_path = work / "ca.json"
     _save_private(ca_path, ca)
     plugin_path = work / "plugin.yaml"
@@ -233,7 +230,7 @@ def _private_file(path, flags):
     return os.open(path, flags | os.O_NOFOLLOW, 0o600)
 
 
-def _management_bypass(tun, manifest):
+def _management_bypass(manifest):
     business = {target["port"] for target in manifest["targets"]}
     udp_base = manifest["udpBasePort"]
     business.update(range(udp_base, udp_base + manifest["udpDestinations"]))
@@ -250,38 +247,8 @@ def _management_bypass(tun, manifest):
         ):
             raise ValueError("Linux compound management bypass overlaps business")
         management.add((_private_address(host), port))
-    # Replace the generic fixture control-plane bypass with the exact
-    # IPv4 origin control tuples declared for this workload.
-    for family in ("-4", "-6"):
-        tun.tun._client(
-            family,
-            "rule",
-            "del",
-            "priority",
-            "100",
-            "ipproto",
-            "tcp",
-            "dport",
-            "24003",
-            "lookup",
-            "100",
-        )
-    for address, port in sorted(management):
-        tun.tun._client(
-            "-4",
-            "rule",
-            "add",
-            "priority",
-            "99",
-            "to",
-            address + "/32",
-            "ipproto",
-            "tcp",
-            "dport",
-            str(port),
-            "lookup",
-            "100",
-        )
+    if len(management) != 2:
+        raise ValueError("two distinct origin control endpoints required")
     return [{"ipv4": address, "tcpPort": port} for address, port in sorted(management)]
 
 
@@ -297,38 +264,6 @@ def _controller_ready(process, fetch_connections):
             continue
         return {"status": "PASS", "probe": "GET /connections", "businessTraffic": False}
     raise TimeoutError("Linux Vole Controller readiness deadline expired")
-
-
-def _borrowed_tun(tun, pid):
-    fd = tun.pass_fds[0]
-    host = os.fstat(fd)
-    proc = Path("/proc") / str(pid)
-    child = (proc / "fd" / str(fd)).stat()
-    host_fdinfo = (Path("/proc/self/fdinfo") / str(fd)).read_text()
-    child_fdinfo = (proc / "fdinfo" / str(fd)).read_text()
-
-    def interface(text):
-        return next(
-            (line[4:].strip() for line in text.splitlines() if line.startswith("iff:")),
-            None,
-        )
-
-    device = tun.tun.device
-    host_interface, child_interface = interface(host_fdinfo), interface(child_fdinfo)
-    verified = (
-        stat.S_ISCHR(host.st_mode)
-        and stat.S_ISCHR(child.st_mode)
-        and (host.st_dev, host.st_ino, host.st_rdev)
-        == (child.st_dev, child.st_ino, child.st_rdev)
-        and (host_interface, child_interface) in ((device, device), (None, None))
-    )
-    return {
-        "verified": verified,
-        "pid": pid,
-        "fd": fd,
-        "interface": device,
-        "fdinfoInterfaceObserved": child_interface == device,
-    }
 
 
 def _process_image(pid, expected):
@@ -355,22 +290,13 @@ def _driver_identity(process, executable):
     raise RuntimeError("Linux workload PID did not execute the selected driver")
 
 
-def _tun_verified(execution):
-    key = (
-        "routerTunVerified"
-        if execution.get("packetPath") == OPENWRT_PACKET_PATH
-        else "borrowedTunFDVerified"
-    )
-    return execution.get(key) is True
-
-
 def _normal_runtime(report, manifest):
     driver = _mapping(report.get("driver"))
     expected_status = "PREFLIGHT_PASSED" if manifest["preflightOnly"] else "MEASURED"
     return (
         driver.get("status") == expected_status
         and report["execution"].get("inputsVerified") is True
-        and _tun_verified(report["execution"])
+        and report["execution"].get("routerTunVerified") is True
         and report["execution"].get("ready") is True
         and report.get("tun", {}).get("traffic_seen") is True
         and all(report["cleanup"].get(key) is True for key in CLEANUP_REQUIREMENTS)
@@ -409,7 +335,6 @@ def run_guest(root):
         manifest = _json(root / INPUTS["manifestSHA256"])
         _validate_manifest(root, manifest)
         execution["packetPath"] = manifest["path"]
-        router = manifest["path"] == OPENWRT_PACKET_PATH
         report.update(
             runID=manifest["runID"],
             windowID=manifest["windowID"],
@@ -419,13 +344,12 @@ def run_guest(root):
         stage = "prepare-tun"
         owner = _prepare_native_directory(manifest)
         report["nativePreparation"] = owner
-        tun = RouterLAN(manifest) if router else RealTunWorkload()
+        tun = RouterLAN(manifest["path"], _management_bypass(manifest))
+        stage = "stage-core"
+        prepared = _stage_core(root, manifest, core_input)
+        stage = "prepare-lan"
         with tun:
-            report["managementBypass"] = (
-                tun.management if router else _management_bypass(tun, manifest)
-            )
-            stage = "stage-core"
-            prepared = _stage_core(root, manifest, core_input, tun)
+            report["managementBypass"] = tun.management
             execution.update(
                 pluginSHA256=prepared["pluginSHA256"],
                 directDNSConfigured=prepared["directDNSConfigured"],
@@ -434,7 +358,7 @@ def run_guest(root):
                 _controller_connections, authorization=prepared["authorization"]
             )
             stage = "start-core"
-            if router:
+            if manifest["path"] == OPENWRT_PACKET_PATH:
                 report["systemMemory"] = {
                     "samples": 0,
                     "missing": 0,
@@ -451,7 +375,6 @@ def run_guest(root):
                 prepared["argv"],
                 root / "vole-process",
                 env=env,
-                pass_fds=tun.pass_fds,
                 system_memory=report.get("systemMemory"),
             )
             report["memory"] = core.record
@@ -464,16 +387,14 @@ def run_guest(root):
                 if not execution["coreProcess"]:
                     raise RuntimeError("Linux Vole did not execute the selected Core")
                 execution["ready"] = True
-                if router:
-                    execution["routerTun"] = tun.ready(core.child.pid)
-                    execution["routerTunVerified"] = execution["routerTun"]["verified"]
-                else:
-                    execution["borrowedTunFD"] = _borrowed_tun(tun, core.child.pid)
-                    execution["borrowedTunFDVerified"] = execution["borrowedTunFD"][
-                        "verified"
-                    ]
-                if not _tun_verified(execution):
-                    raise ValueError("Core did not own the expected raw-IP TUN")
+                execution["routerTun"] = tun.ready(core.child.pid)
+                execution["routerTunVerified"] = execution["routerTun"]["verified"]
+                tun.final.update(
+                    autoRoute=core_input["config"]["tun"]["auto-route"],
+                    autoDetectInterface=core_input["config"]["tun"][
+                        "auto-detect-interface"
+                    ],
+                )
                 schedule["readinessFinishedMonotonicNS"] = time.monotonic_ns()
                 schedule["readinessFinishedUnixNS"] = time.time_ns()
                 executable = root / INPUTS["driverSHA256"]
@@ -483,7 +404,7 @@ def run_guest(root):
                         "ip",
                         "netns",
                         "exec",
-                        tun.name if router else tun.tun.name,
+                        tun.name,
                         str(executable),
                         str(root / INPUTS["manifestSHA256"]),
                         manifest["outputFile"],
@@ -496,7 +417,7 @@ def run_guest(root):
                 schedule["clientLaunchMonotonicNS"] = launch
                 schedule["clientLaunchUnixNS"] = time.time_ns()
                 with client, ExitStack() as observers:
-                    if router and manifest["preflightOnly"]:
+                    if manifest["preflightOnly"]:
                         start_client(observers, manifest, core_input, report)
                     report["client"]["pid"] = client.process.pid
                     execution["driverProcess"] = _driver_identity(
@@ -512,7 +433,7 @@ def run_guest(root):
                     if barrier is not None:
                         schedule["measurementBarrierFileWritten"] = True
                         owner["files"]["prepared.json"] = barrier["fileIdentity"]
-                        if router and not manifest["preflightOnly"]:
+                        if not manifest["preflightOnly"]:
                             start_client(
                                 observers, manifest, core_input, report, barrier
                             )
@@ -540,8 +461,7 @@ def run_guest(root):
                 execution["inputsVerified"] = True
             finally:
                 try:
-                    if router:
-                        tun.seal()
+                    tun.seal()
                 finally:
                     report["memory"] = core.close()
             if (
@@ -609,7 +529,7 @@ def _finish(root, report, manifest, tun, core, client, owner):
     report["dnsRouteObservation"] = {
         "throughCore": prepared_dns.get("prepared") is True
         and report.get("tun", {}).get("traffic_seen") is True
-        and _tun_verified(report["execution"]),
+        and report["execution"].get("routerTunVerified") is True,
         "directConfigured": report["execution"].get("directDNSConfigured") is True,
     }
     if "errorKind" not in report and _normal_runtime(report, manifest):

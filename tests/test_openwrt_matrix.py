@@ -5,11 +5,13 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from container_benchmark import openwrt_tcp, tcp_options
+from container_benchmark import linux_matrix_tcp, tcp_options
 from container_benchmark.inputs import save, sha256
+from container_benchmark.linux_lan import tun_config
 from container_benchmark.mac_full_acceptance import automatic_relative_min_candidates
 from container_benchmark.mac_full_collect import _linux_tun_verified
 from container_benchmark.mac_full_plan import (
+    LINUX_PATHS,
     OPENWRT_PACKET_PATH,
     build_plan,
     validate_manifest,
@@ -51,6 +53,8 @@ class RouterMatrix(unittest.TestCase):
         tun = dict(
             kind=OPENWRT_PACKET_PATH,
             tunFlags=0x1001,
+            autoRoute=True,
+            autoDetectInterface=True,
             tunFDs=[7],
             routerPID=45,
             verification=True,
@@ -67,11 +71,29 @@ class RouterMatrix(unittest.TestCase):
             routerTunVerified=True,
             routerTun=dict(verified=True, fds=[7], pid=45),
         )
-        self.assertTrue(_linux_tun_verified(tun, run, 45))
-        self.assertFalse(_linux_tun_verified(tun, run, 46))
+        self.assertTrue(_linux_tun_verified(tun, run, 45, "direct"))
+        self.assertFalse(_linux_tun_verified(tun, run, 46, "direct"))
         self.assertFalse(
-            _linux_tun_verified(tun | {"fwForwardPackets": [1, 1, 10, 0]}, run, 45)
+            _linux_tun_verified(
+                tun | {"fwForwardPackets": [1, 1, 10, 0]}, run, 45, "direct"
+            )
         )
+
+    def test_only_mptcp_uses_mark_only_routing_on_both_cli_clients(self):
+        for path in LINUX_PATHS:
+            for profile in catalogue():
+                tun = tun_config(profile)
+                self.assertTrue(tun["auto-route"])
+                if profile == tcp_options.MPTCP_PROFILE:
+                    self.assertFalse(tun["auto-detect-interface"])
+                    self.assertEqual(
+                        linux_matrix_tcp.option_for(path, profile), "mptcp"
+                    )
+                else:
+                    self.assertTrue(tun["auto-detect-interface"])
+            self.assertEqual(
+                linux_matrix_tcp.option_for(path, tcp_options.BRUTAL_PROFILE), "brutal"
+            )
 
     def test_tcp_proof_correlates_the_owned_wan_socket_with_the_accepted_fd(self):
         for option, readback in (
@@ -111,15 +133,15 @@ class RouterMatrix(unittest.TestCase):
                 incoming=observed
                 | dict(sample={"status": "PASS", "sockets": [incoming]}),
             )
-            self.assertTrue(openwrt_tcp.verified(proof, option))
+            self.assertTrue(linux_matrix_tcp.verified(proof, option))
             incoming["remote"][1] += 1
-            self.assertFalse(openwrt_tcp.verified(proof, option))
+            self.assertFalse(linux_matrix_tcp.verified(proof, option))
             incoming["remote"][1] -= 1
             if option == "mptcp":
                 incoming["fallback"] = True
             else:
                 incoming["tcp_info"] = {"bytes_sent": 0}
-            self.assertFalse(openwrt_tcp.verified(proof, option))
+            self.assertFalse(linux_matrix_tcp.verified(proof, option))
 
     def test_resume_only_keeps_unmodified_passed_evidence(self):
         with tempfile.TemporaryDirectory() as directory:

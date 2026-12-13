@@ -9,7 +9,7 @@
 | 客户端 | 业务路径 | 内存指标 |
 | --- | --- | --- |
 | [OpenWrt 25](docs/openwrt-25.md) | Apple Container 内的隔离 LAN 经 OpenWrt 转发至 Core 自建 TUN | Core RSS、VmHWM、系统可用内存，仅记录 |
-| Linux | 隔离命名空间内的 CLI 借用真实 raw-IP TUN fd | Core RSS、VmHWM，仅记录 |
+| Linux | Ubuntu 容器内的隔离 LAN 经 Vole CLI 自建 TUN，动态探测出口 | Core RSS、VmHWM，仅记录 |
 | macOS | 签名测试 App、独立 Network Extension 和真实 utun | NE 生命周期 `phys_footprint` 峰值 ≤45 MiB |
 | Android | 真机测试 App 和独立 `:vpn` 进程的 VpnService TUN | VPN 进程 PSS、RSS，仅记录 |
 | [Windows UWP](docs/windows-docker.md) | 签名 Provider 和 Session Host，经真实 WinRT VPN | 两个进程的工作集和峰值，分别记录 |
@@ -31,6 +31,7 @@ uv run --locked container-benchmark interop --list
 
 ## 环境
 
+- Linux 和 OpenWrt 25 共用 [CLI 自建 TUN 与隔离 LAN](docs/mac-full-pressure.md#linux-和-openwrt-客户端)。仅 MPTCP 两窗关闭自动选卡，保留自动路由并核验实际协商。
 - 原站、DNS 和协议对端均运行在[自有容器](docs/server-containers.md)。使用合成数据和测试身份，保持宿主已有 VPN、默认路由、系统 DNS、防火墙及 ChatGPT 等无关流量不变。 [隔离与授权](AGENTS.md)
 - Apple Silicon 使用 Apple Container，Windows 使用 Docker Desktop 本地 Linux 引擎。通用编译、服务端和 Linux 客户端使用[预制 Ubuntu LTS](docs/prepared-image.md)。OpenWrt 被测客户端使用专用 ARM64 镜像。专用编译容器分配 5 CPU／16 GiB，运行容器分配 5 CPU／4 GiB。编译容器退出后再启动负载。
 - 自有容器使用最新维护中的 Linux 7.3 stable，验证 MPTCP、匹配的可信 TCP Brutal 模块和默认 BBR。相应场景须核对业务 socket 的协商或算法。Linux 真实 TUN 客户端与 Linux Mihomo 均将 TUN／eth0 的 `txqueuelen` 设为 4096 并记录实际读数。 [内核环境](docs/kernel-environment.md)
@@ -64,7 +65,7 @@ uv run --locked ruff format --check .
 
 ## MITM＋JS 压测结论（2026-12-02）
 
-Linux DIRECT 与 macOS 弱网专项均使用 Core `228f823`、Linux 来宾 `7.3.7-vole-kata430` 和同一版完整 GeoData（`a2d2ba3b`）。Linux 两窗走真实 TUN，供给为 1 Gbps。
+Linux DIRECT 与 macOS 弱网专项均使用 Core `228f823`、Linux 来宾 `7.3.7-vole-kata430` 和同一版完整 GeoData（`a2d2ba3b`）。Linux 两窗为旧版宿主传入 TUN fd 的历史结果，供给为 1 Gbps。CLI 自建 TUN 的结果独立记录。
 
 | Linux DIRECT | 有效吞吐 | UDP 丢包 | DNS 成功 | 峰值 RSS（参考） |
 | --- | ---: | ---: | ---: | ---: |

@@ -30,7 +30,7 @@ ACCEPTANCE_SCOPE = "macOS Network Extension with real utun"
 LINUX_PACKET_PATH = "linux-real-tun"
 OPENWRT_PACKET_PATH = "openwrt-25-lan-tun"
 LINUX_PATHS = (LINUX_PACKET_PATH, OPENWRT_PACKET_PATH)
-LINUX_ACCEPTANCE_SCOPE = "linux-real-tun-mitm-js-v1"
+LINUX_ACCEPTANCE_SCOPE = "linux-cli-lan-tun-mitm-js-v2"
 ANDROID_PACKET_PATH = "android-vpnservice-real-tun"
 ANDROID_ACCEPTANCE_SCOPE = (
     "Android physical VpnService with a protected Ethernet underlay"

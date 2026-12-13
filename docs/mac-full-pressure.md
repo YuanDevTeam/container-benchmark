@@ -13,6 +13,8 @@ uv run --locked container-benchmark matrix --help
 
 运行时显式指定 Vole 源码与工作目录。根据平台准备并核验 Core、发生器、原站、协议对端和规则文件的来源与摘要。真实客户端路径、构建身份与收据必须归属同一窗口。 [OpenWrt 25](openwrt-25.md) · [macOS 测试宿主](../fixtures/macos_ne/README.md) · [Windows 容器](windows-docker.md)
 
+Windows 普通矩阵使用 `matrix --platform windows-uwp` 和[固定出口签名宿主](../fixtures/windows_uwp/README.md)。[Windows 自动路由与动态选卡](windows-docker.md#自动路由与动态选卡专项)覆盖 Wintun 及签名 UWP，需独立取证。现有 WSL 直连结果仅适用于固定出口。
+
 ## Linux 和 OpenWrt 客户端
 
 两个平台使用[同一 LAN 适配器](../src/container_benchmark/linux_lan.py)和生产版 Vole CLI。发生器在容器内独立网络命名空间运行，经过 veth 和策略路由进入 Core 创建的 `vole0`。CLI 自行打开 `/dev/net/tun`，启动参数和配置均不接收外部 TUN fd。两端使用相同的 MTU、DNS 劫持地址和 LAN 输入范围。
@@ -65,6 +67,8 @@ Apple Container 的原生 HY2 跳跃正式窗可启用 `--hy2-hop-witness`，签
 组首先做有限前检。DIRECT 和 `vless-xhttp-reality` 的两种改写模式构成启动基线，合格的正式结果计入 350 窗。前检、容量对照和同版本复测不增加正式窗口数。轮内先跑基线，轮末再集中处理未通过的窗口。断流复测、候选计数及公共改动复验见[复测与优化](validation-strategy.md#复测与优化)。
 
 用 `--resume` 从上次保存的剩余精确窗口继续。核对平台、场景、判定版本、窗口身份、构建和对端后，只复用仍有效的通过结果。平台、普通矩阵和弱网分别记账。成功后先确认进程、路由和资源均已回收，再清理临时产物，保留结论与恢复所需记录。
+
+自动捕获、切网、故障注入及恢复诊断单独记录，不计入 350 个正式窗、生产候选次数或 Linux Mihomo 容量对照。Windows 固定出口和动态出口的收据与断点分开保存。仅在普通性能窗未达默认门槛时运行同窗对照。
 
 ## 主机隔离
 

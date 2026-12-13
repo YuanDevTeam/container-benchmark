@@ -14,7 +14,9 @@
 | Android | 真机测试 App 和独立 `:vpn` 进程的 VpnService TUN | VPN 进程 PSS、RSS，仅记录 |
 | [Windows UWP](docs/windows-docker.md) | 签名 Provider 和 Session Host，经真实 WinRT VPN | 两个进程的工作集和峰值，分别记录 |
 
-Windows 第 13 轮的 4 窗保留编号，标为平台不支持。macOS 另有同一目录的 [350 窗弱网内存专项](docs/mac-full-pressure.md#macos-弱网内存专项)。本次验证范围仅为 **OpenWrt 25**，其余平台只统一代码，iOS 和 tvOS 暂不接入。下方历史结果保留各自的版本及验收口径。
+Windows UWP 第 13 轮的 4 窗保留编号，标为平台不支持。macOS 另有同一目录的 [350 窗弱网内存专项](docs/mac-full-pressure.md#macos-弱网内存专项)。iOS 和 tvOS 暂不接入。下方历史结果保留各自的版本及验收口径。
+
+本次出口与复用改动已在 **OpenWrt 25** 完成定向实测。下一步按 [Windows 交接计划](docs/2026-12-13-vole-egress-and-reuse.md) 补齐 Wintun 和签名 UWP 的自动路由、双网卡切换与自动恢复验证。[现有 UWP 矩阵](docs/windows-docker.md)使用固定出口，历史通过结果只适用于原场景。全量矩阵保持暂停。
 
 ## 运行入口
 
@@ -22,6 +24,7 @@ Windows 第 13 轮的 4 窗保留编号，标为平台不支持。macOS 另有�
 
 ```sh
 uv run --locked container-benchmark matrix --platform openwrt-25 --list
+uv run --locked container-benchmark matrix --platform windows-uwp --list
 uv run --locked container-benchmark matrix --help
 uv run --locked container-benchmark interop --list
 ```

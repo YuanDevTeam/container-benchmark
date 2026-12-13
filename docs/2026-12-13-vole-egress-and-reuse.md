@@ -1,15 +1,15 @@
 # Vole 统一出口网络管理与连接复用计划 · Windows 验证交接
 
-2026-12-13 · 临时交接文件。P0–P6 已有实现。**下一步只在专用 Windows 环境补验 Wintun 与签名 UWP**。Windows 原生链接、COM、真实双网卡切换、热替换及受控重建均为 `NOT RUN`。全量压力矩阵保持暂停。
+2026-12-13 · **下一步在 Windows 完成自动路由、双网卡动态选卡和复用验证。** Wintun 已接入公共选卡器。UWP 仍需实现 YAML 网段合并、发布版跨卡批准和可重复的自动恢复。P5、P6 当前只有测试探针。本分支 Windows 原生链接、UWP COM、真实切网、热替换及重建均为 `NOT RUN`。全量压力矩阵保持暂停。
 
 ## Windows 从这里开始
 
 | 仓库 | 分支 | 交接基线 |
 |---|---|---|
 | Vole | `feat/openwrt-optimization` | [ca8932fb8759a5c110b9b6750a419b1e86e1890e](https://github.com/YuanDevTeam/Vole/commit/ca8932fb8759a5c110b9b6750a419b1e86e1890e) |
-| container-benchmark | `feat/unified-stress-openwrt-25` | [0703ebf50d02ab476ddbb3c406945f66392736a5](https://github.com/YuanDevTeam/container-benchmark/commit/0703ebf50d02ab476ddbb3c406945f66392736a5) 加本次文档提交 |
+| container-benchmark | `feat/unified-stress-openwrt-25` | 运行代码 [0703ebf](https://github.com/YuanDevTeam/container-benchmark/commit/0703ebf50d02ab476ddbb3c406945f66392736a5)，首次交接 [a6a6c4f](https://github.com/YuanDevTeam/container-benchmark/commit/a6a6c4f60a16d0e10fd774c3a9fa29a4cb7fabb1) |
 
-先核对两边的分支和 `git rev-parse HEAD`。记录实测提交、目标架构、构建特性和签名包版本。使用受控双网卡和可从原站辨别来源的两条路径，保存切换前后的路由、接口、DNS 及会话状态。保持管理连接独立，避免影响其他应用。只向自有测试原站和协议对端发流，结束后核对本次的网络设置已恢复。
+先核对两边的分支和 `git rev-parse HEAD`。记录实测提交、目标架构、构建特性和签名包版本。使用受控的有线与 Wi-Fi 两条路径，保存切换前后的路由、接口、DNS 及会话状态。保持管理连接独立，避免影响其他应用。只向自有容器中的测试原站、DNS 和协议对端发流，结束后核对本次的网络设置已恢复。
 
 1. **原生构建与 COM**。在对应架构的 Windows 开发环境中，从 Vole 根目录运行下列命令。使用与目标一致的 `x64` 或 `arm64` 路径。先检查普通构建，再单独验证签名测试包。构建入口见 [Vole Windows 构建](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/scripts/src/vole_scripts/builds.py) 和 [测试说明](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/tests/README.md)。
 
@@ -20,9 +20,11 @@
    python scripts/check_windows_com.py --dll "dist/windows/$arch/uwp/vole.dll"
    ```
 
-2. **P2 Wintun**。由宿主在可执行文件目录提供同架构的官方 `wintun.dll`。覆盖两个开关均省略及四种开关组合。默认宿主管理，只有 `auto-route` 开启而自动选卡关闭时要求显式全局 `interface-name`。核对真实接口 GUID、物理源地址、接口索引、双栈路由和 DNS。验证权限不足、重名、地址冲突、半途失败及停止回滚。
-3. **P3 UWP 和 P4 复用**。按[签名测试宿主说明](../fixtures/windows_uwp/README.md)与 [Windows 容器说明](windows-docker.md)准备环境。[现有矩阵入口](../src/container_benchmark/windows_uwp_host.py)限定 x64、固定 `policy.testIpv4Egress` 且关闭 `allowLocalNetwork`，可作固定路径对照。动态切网须在独立验证配置中移除固定出口，启用 `tun.auto-detect-interface`，使用 `interop-test` 签名包。跨网卡正例开启 `allowLocalNetwork`、无显式 CIDR 排除，先保持主传输 A 有效，再验证业务切到 B。覆盖排除策略、禁止局域网和固定绑定的负例。现有 x64 包不能证明 ARM64 结果，缺少对应宿主时单列为 `NOT RUN`。
-4. **P5 和 P6 分开验证**。两项开关均在编译时读取。在独立的测试构建中分别设置 `VOLE_UWP_VERIFY_REPLACEMENT=1` 或 `VOLE_UWP_VERIFY_REBUILD=1`，每次使用新包版本，记录构建开关并在完成后清除。P5 先验证同一物理地址上的替换及双向唤醒。P6 从前台主动启动、非 AlwaysOn 会话开始，检查受控断开后至多一次重建，以及主动停止、崩溃、超时均不重启。详见 [UWP 签名测试包约束](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/docs/windows-vpn.md#签名测试包的切网验证)。生产默认绑定和验证开关保持原样。
+2. **先补独立的验证入口。** [现有 UWP 宿主](../fixtures/windows_uwp/README.md)只覆盖 x64 固定出口，要求 WSL 直连、限定目标及接口不变。保留原有隔离检查。另建 Wintun 宿主和动态签名 UWP 宿主，记录每次切换前后的实际出口与会话。详见 [Windows 环境和证据](windows-docker.md#自动路由与动态选卡专项)。先做离线路由计算、共享 UDP 新目标准入与反复切换状态测试。
+3. **P2 Wintun。** 由宿主在可执行文件目录提供同架构的官方 `wintun.dll`。覆盖开关省略及四种组合。仅开启自动路由时须显式指定全局 `interface-name`。核对双栈捕获、DNS、源地址和出接口。验证权限不足、重名、地址冲突、半途失败及停止回滚。区分无网冷启动和运行中断网。
+4. **P3 UWP 与 P6 恢复。** 先单卡核实下文的路由合并规则，再测双卡优先级反转、原卡断开、双断后恢复。允许 LAN、禁止 LAN、显式排除均须满足原策略。现有 `interop-test` 包只能诊断机制。最终用关闭测试特性和探针的签名发布功能集验收，省略 `testIpv4Egress`。用户停止始终优先。
+5. **P4 复用。** 在同一物理卡、同包、同策略和负载下逐个切换开关，先测 DIRECT、DNS 和共享代理 UDP，再测 HTTP/H2、XHTTP H3 和 mux。稳定期性能与故障注入分开。只对正式普通窗的基础性能缺口运行同窗 Linux Mihomo。
+6. **可选探针。** 在单独的测试构建中分别设置编译期开关 `VOLE_UWP_VERIFY_REPLACEMENT=1` 或 `VOLE_UWP_VERIFY_REBUILD=1`，每次使用新包版本，记录并在完成后清除开关。P5 当前只测同地址换端口及双向唤醒。P6 探针仅限前台启动、非 Always On 的一次受控重建。两者均不能证明发布包完成反复切网。详见 [原探针约束](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/docs/windows-vpn.md#签名测试包的切网验证)。
 
 逐项记录 `PASS`、`FAIL` 或 `NOT RUN`，附首跳来源、事件顺序、复用情况、中断时长、残留资源与安全回滚结果。对 x64 和 ARM64、Wintun 和 UWP 分开出结论。仅保留脱敏证据，禁止提交证书私钥、签名包、原始日志和抓包。
 
@@ -58,13 +60,36 @@ Linux 与 OpenWrt 使用 [CLI 自建 TUN 契约](mac-full-pressure.md#linux-和-
 | Linux / OpenWrt 自建 TUN | `auto-route` 默认 true，保留策略表、原有非零 mark、私有防环 mark 和清理 | `auto-detect-interface` 默认 true，关闭后按显式接口或系统路由 |
 | Linux 借用 fd | 宿主 | 保留原有宿主契约，不注入自建 TUN 策略 |
 | Windows Wintun | 支持 `auto-route` 显式启用，关闭时宿主管理 | 支持自动选卡，关闭时按显式接口或宿主路由。自动捕获前必须证明物理出站能绕过自身 |
-| Windows UWP | Provider 始终应用 Windows VPN 必需的路由和 DNS，保留两条 /1 及局域网、CIDR 排除策略 | 自动模式跟踪物理出口，关闭时固定本会话初始物理绑定。两种模式都要求源 IP 和接口索引 |
+| Windows UWP | Provider 负责系统路由和 DNS。计划在 `auto-route` 开启时合并 YAML 网段和宿主策略 | 自动模式需支持业务新流双向跨卡，关闭时固定本会话初始物理绑定。两种模式都要求源 IP 和接口索引 |
 
-Wintun 两键默认关闭。UWP 默认固定绑定，显式开启自动选卡时，发布构建仍只接受主传输所在 GUID 上、经 Provider 批准的物理来源。UWP 的 `auto-route: false` 不取消系统 VPN 必需的路由和 DNS。
+Windows 两个开关均默认关闭。基线 `ca8932f` 的 UWP 接受 `auto-route: true`，但目前只按 Profile 生成路由。开启自动选卡时，发布构建仍只接受主传输所在 GUID 上、经 Provider 批准的物理来源。以下 Windows 验收目标包含待实现的功能。
 
 1. 区分 TUN 捕获范围与物理出站。保留回环例外、指定 DNS 来源与接口约束、节点覆盖全局、Linux mark、链式代理真实首跳。显式接口不可用或与强制绑定冲突时拒绝该次拨号，禁止自动退回其他网卡。
 2. 自动模式按目标地址族依次检查本机地址、直连前缀和默认路由。校验候选接口在线、源地址可用、路由可达，排除本会话 TUN 和捕获路由。重叠前缀按最长匹配、系统路由优先级和稳定次序消歧。Linux 保留分族主表最低 metric，尊重现有策略路由和 mark 语义。Windows 比较路由与接口的合计 metric，以指定接口复核目标路由和源地址。
 3. 在没有可用出口时，暂停对应路径的新拨号或返回明确的网络不可达错误。其他仍有效的地址族和显式路径继续工作。现有 MPTCP 约束、正文预算、TUN 队列及协议超时保持不变。
+
+### Windows 自动路由验收目标
+
+主场景使用下列 TUN 片段。UWP 仍由宿主提供 `networkSettings` 和 `policy`，`file-descriptor` 省略或为 0。逐项关闭开关以分离捕获范围与业务首跳，也要验证省略时的默认行为。
+
+```yaml
+tun:
+  enable: true
+  mtu: 1400
+  auto-route: true
+  auto-detect-interface: true
+```
+
+| 场景 | UWP 预期行为 |
+|---|---|
+| 省略或关闭自动路由 | 保留现有 Profile 路由和 DNS。自动选卡仍可独立启用 |
+| 开启自动路由，无自定义网段 | 与原捕获策略等效。每个启用地址族的完整默认捕获拆成两条 `/1`，顶层 `ipv6: false` 时无 IPv6 分配 |
+| 设置 `tun.route-address` 和 `tun.route-exclude-address` | 按启用的地址族分别求包含集，未列的族默认全捕获。合并 YAML 和 `policy.excludedCidrs` 的排除项，避免更具体的包含路由把排除段收回 |
+| LAN 和 VPN DNS | 拟保留 `allowLocalNetwork` 的宿主约束。允许 LAN 时保留本地排除。禁止 LAN 直出时补足受保护的直连网段，扣除宿主明确排除项。窄包含遗漏 VPN DNS 时补精确主机路由 |
+| 策略冲突和超限 | YAML 排除必需的 LAN 或 VPN DNS、有效路由展开超限时，在启动前明确拒绝。验证无残留，禁止静默放宽策略 |
+| 原卡仍在线但 B 更优 | 对比切换前后的有效路由、DNS 和唤醒条件。分配仍适用时保留系统通道，需重配时自动重建。覆盖宿主排除列表为空、只有 YAML 指定排除的情况 |
+
+独立观察默认捕获、指定包含、范围外、重叠排除、同网段与不同网段切换。启动、审批、网络复验和重建需使用一致的路由计算。参考 [物理捕获范围计算](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/src/platform/capture_routes.rs) 与 [Provider 现有策略](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/src/windows/vpn.rs)。
 
 ### 出口快照与生命周期
 
@@ -78,11 +103,11 @@ Wintun 两键默认关闭。UWP 默认固定绑定，显式开启自动选卡时
 
 ## 阶段与依赖
 
-P0 是共同前置。P1 和 P2 可并行，P2 后做 P3，P4 按公共机制一次接入并分平台验收。OpenWrt 可以在 P1 和 P4 的 Linux 路径完成后独立验证。P5、P6 在 Windows 机器上验证，受控重建不能依赖热替换一定成功。
+P0 是共同前置。P1 和 P2 可并行，P2 后做 P3，P4 按公共机制一次接入并分平台验收。OpenWrt 可以在 P1 和 P4 的 Linux 路径完成后独立验证。Windows 发布验收要求 P3 和 P6 联动，P5 热替换可选。
 
 ### P0　固定契约并建立公共层
 
-1. 盘点 [Linux 现有策略](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/src/platform/linux_network/native.rs)、[Windows 路由监听](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/src/windows/route_epoch.rs)、[绑定复用](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/src/outbound/bound_route.rs)、DIRECT UDP、DNS、HTTP 各层及代理载体。输出每类连接的持有者、当前复用条件、失效事件和受影响窗口。按仓库要求核对参考实现与实测瓶颈。
+1. 盘点 [Linux 现有策略](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/src/platform/linux_network/native.rs)、[Windows 公共网络监听](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/src/windows_network/monitor.rs)、[WinRT 固定出口监听](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/src/windows/route_epoch.rs)、[绑定复用](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/src/outbound/bound_route.rs)、DIRECT UDP、DNS、HTTP 各层及代理载体。输出每类连接的持有者、当前复用条件、失效事件和受影响窗口。按仓库要求核对参考实现与实测瓶颈。
 2. 在运行时引入统一出口选择、快照发布、绑定复验、停止新分配与强制撤销。先适配现有固定绑定和 Linux 现有选择器，保持线上行为，不同时改路由、协议参数或负载。
 3. 用可控制事件序列验证双栈、并发拨号跨切换、乱序通知、旧连接归池、A→B→A、无路由恢复、Stop 竞争和无 TUN 构建边界。只检查对外行为及真实故障。
 
@@ -108,9 +133,9 @@ P0 是共同前置。P1 和 P2 可并行，P2 后做 P3，P4 按公共机制一�
 | 全信任 Session Host | 唯一业务选卡决策者。运行 Windows 网络后端、Core、DNS、连接池和受管进程。提出系统通道需求，协调恢复 |
 | AppContainer Provider | 持有 VpnChannel、提交路由和系统 DNS、管理主传输、WinRT 缓冲区与包通道。校验系统约束并报告实际状态，无逐流选卡或转发决策 |
 
-1. 将 [当前 IPC](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/src/windows/packet_channel.rs) 中的一次性物理绑定拆为系统通道所需的绑定和业务出口快照。Provider 仍由系统激活并启动 Session Host。先完成身份和 token 校验，再由 Session Host 提交主传输候选与路由所需信息，Provider 校验并应用。保留共享包队列，控制消息带会话身份和递增序号。双方确认同一状态才允许相关新流，过期确认无效。新握手只调整包内协议，不改公开 Invoke。
-2. 保留非回环的配对 UDP 唤醒、系统缓冲归还规则、超时和停止屏障。普通业务 socket 使用 Session Host 的源地址和接口绑定。发布包不开放测试专用字段，测试版双卡能力仅用于构造验证夹具。
-3. 先验证主传输在 A、业务在 B，A 仍有效。比较当前和候选的实际系统路由、局域网前缀、CIDR 排除落点和 DNS。策略仍满足且双向唤醒可用时，仅发布业务新出口。无法确认则保留仍安全的旧路径或停止受影响路径并进入重建流程。
+1. 扩展[已有的出口提议与批准](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/src/windows/packet_channel.rs)。Session Host 分开保留完整物理候选、期望首跳和当前批准结果。原主传输消失时撤销旧通道的批准，仍向恢复流程提供可用的 B。Provider 核对身份、通道和序号。启动时快照变化导致批准过期，在原期限内重新提议。
+2. 保留非回环配对 UDP 唤醒、系统缓冲归还、超时和停止屏障。双向唤醒证据较晚到达时能重新评估 B，覆盖空闲和首笔业务。发布包不开放测试字段。
+3. 先验证主传输在 A、业务在 B，A 仍有效。比较当前和候选的实际系统路由、局域网前缀、CIDR 排除落点和 DNS。策略仍满足且双向唤醒可用时，仅发布业务新出口。若系统分配需要变更或主传输失效，停止受影响路径并转 P6。
 
 完成条件为签名 MSIX 中的双网卡切换有真实出口、双向回包、局域网和排除策略证据。必须覆盖经网关的受控目标、IPv6、前台退出和两种 `allowLocalNetwork`。现有 [私网 IPv4 测试入口](../src/container_benchmark/windows_uwp_host.py) 只能证明限定目标的固定分离。
 
@@ -126,7 +151,7 @@ P0 是共同前置。P1 和 P2 可并行，P2 后做 P3，P4 按公共机制一�
 | DIRECT UDP、代理 UDP 和 DNS | 按实际路径隔离 socket、关联、应答来源、请求 ID、连接池和并发查询 | 晚到包不命中新关联，无重复应答、错误合并或无界积累 |
 | 代理链、动态 Provider、探测与下载 | 使用真实首跳，不跨路由、用户凭据、代理组选择或资源代次误用 | 选组、更新与切网并发时仍保持旧请求语义 |
 
-先测 DIRECT、VLESS XHTTP REALITY、历史失败的 H3 StreamUp、SMux/H2Mux，再按目录补其他实际受影响机制。记录物理建链、握手、复用命中与退出原因、CPU、吞吐、丢包及内存。稳定期验证与主动断网的故障注入分开，诊断数据不计作正式通过。JS 静态执行计划独立于物理出口，不扩展本次脚本范围。
+稳定期先测 DIRECT、VLESS XHTTP REALITY、H3 StreamUp、SMux/H2Mux，再按目录补其他实际受影响机制。对比固定与动态选卡时保持同包、同主网卡、同捕获范围、同负载，均不设置 `testIpv4Egress`。记录物理建链、握手、复用命中与退出原因、CPU、吞吐、丢包及内存。稳定期验证与主动断网的故障注入分开，诊断数据不计作正式通过。JS 静态执行计划独立于物理出口，不扩展本次脚本范围。
 
 ### P5　验证 UWP 主传输热替换
 
@@ -136,25 +161,30 @@ P0 是共同前置。P1 和 P2 可并行，P2 后做 P3，P4 按公共机制一�
 
 ### P6　UWP 受控重建
 
-只对明确的网络重建事件尝试。先验证全信任 Session Host 能否在原 Provider 退出后短暂存活并协调同包重新激活。按用户、包和活动 Profile 保证单实例，处理系统已自动重连的竞争，不引入常驻服务。
+只对确认的网络丢失或分配变更尝试。区分原网卡移除、唤醒 I/O 先失败、查询异常和用户停止，复核网络原因后再决定恢复。先验证全信任 Session Host 能否在原 Provider 退出后协调同包重新激活。按用户、包和活动 Profile 保证单实例，处理系统已自动重连的竞争，不引入常驻服务。
 
 1. 记录仅本次有效的重建意图。销毁旧数据通道、流量关联、运行时和受管进程，等待系统确认 Disconnected。停止中、已连接时不得反复调用启动接口。
 2. 核对用户意图、Profile 和配置身份，限次、有截止时间地请求 [连接原 Profile](https://learn.microsoft.com/en-us/uwp/api/windows.networking.vpn.vpnmanagementagent.connectprofileasync?view=winrt-26100)。新 Provider 重新认证并创建新的 IPC、队列、绑定和系统路由，验证完成后才报告在线。不得将旧包、旧凭据或私钥带入新会话。
 3. 用户主动停止永远优先。未知 EOF、崩溃、身份不符、受管进程异常退出及超时禁止自行拉起。跨进程存活或权限不可用时，回到明确的断开状态，由系统或宿主按用户意图恢复。
 
-完成条件包括无人值守与用户取消两条路径、无重复宿主或孤儿进程、无旧队列回灌和路由残留。必须记录重建耗时、流量中断和系统绕行风险。重建期间无法证明持续接管时，不承诺无缝或全局断网保护。
+发布版须在同一次用户启动后支持反复 A→B→A。双断期间等待可用网络事件，恢复后无需手动重连。每次重建使用独立有效意图，避免一次性探针在第一次恢复后失效。分别记录前台退出、普通会话和 Always On 由谁恢复。若只能手动重连，自动恢复未通过。检查重复宿主、孤儿进程、旧队列回灌和路由残留。记录重建耗时、流量中断和系统绕行风险。重建期间无法证明持续接管时，不承诺无缝或全局断网保护。
 
 ## 切网专项验收
 
-在 benchmark 固定双出口 A/B、两个可观测的上游来源和一条持续业务流。分别记录系统事件、出口发布、物理拨号、旧池最后一次分配、原站来源和首个成功回包的时间。用持续流与新流并行区分排空和重建。先保留时间分布，不添加毫秒级门槛。
+用有线 A 和 Wi-Fi B 分别访问同一受控的非直连目标，再让两张卡同时在线。先用未绑接口的探测流核对系统捕获与旁路，再用持续流和新流区分排空与重建。分别记录系统事件、路由和 DNS、批准与发布、物理拨号、旧池最后一次分配、原站来源和首个成功回包的时间。即使两卡共用网关或 NAT，也要把请求关联到 NAT 前的出接口、源地址和回包。代理业务取客户端到代理的物理首跳，UWP 主传输单列。保留时间分布，不添加毫秒级门槛。
 
 | 注入变化 | 必须看到的行为 |
 |---|---|
 | 无关路由增删、VPN 自身装路由、重复事件 | 稳定路径继续复用，无重复重连 |
-| A 在线，B 优先级升高 | 自动模式新流按有效路径走 B，固定绑定仍走 A。原路径可用的活动流允许完成 |
-| A 被拔除、原 IP 消失、相同索引被重新使用 | 失效绑定立即退出分配。明确固定 A 的普通业务不偷偷走 B。UWP 独立核对主传输和路由 |
+| 仅 A 或 B 可用，另一张卡残留地址和默认路由 | 过滤断链、无有效源地址的接口。分别验证单卡启动 |
+| 双卡在线反转优先级后恢复，或仅撤掉首选默认路由 | 自动模式经网关的新流按有效路径走 A→B→A，固定绑定仍走指定卡。原路径可用的活动流允许完成 |
+| 共享代理 UDP，同一源端口已有目标 X，切换后增加目标 Y | 启用和关闭连接追踪分别验证。新目标 Y 不复用 A 上已退役的代理连接。硬断时检查等待发送的批次和迟到回包 |
+| A 被拔除、原 IP 消失、相同索引被重新使用 | 失效绑定立即退出分配。自动模式由 B 接替。显式绑定 A 时不得越界回退。UWP 独立核对主传输和路由 |
+| 双栈切至仅 IPv4，代理域名的 AAAA 排在 A 记录之前 | 在配置允许 IPv4 时检查 H3/TUIC 能否使用可达地址，显式限定地址族时遵守约束 |
 | 只有 IPv6 路由变化、DNS 变化、A→B→A | 只失效相关路径。旧请求和旧 DNS 应答不能污染新代次 |
-| 所有出口消失再恢复、切换期间用户停止 | 无回灌或错误旁路。有效网络恢复后可重新复用，用户停止后不得重启 |
+| 所有出口消失再恢复、切换期间用户停止 | 无回灌或错误旁路。有效网络恢复后自动恢复业务，用户停止后不得重启 |
+
+按后端、架构、构建特性、有效策略和拓扑分开保存专项证据。保留[历史 195 矩阵](../README.md#windows-uwp-全量矩阵2026-12-10)的固定出口结论。切网专项另建记录，不与普通矩阵互认通过结果。Windows UWP 普通矩阵沿用 350 窗编号及第 13 轮四个不支持项。恢复正式优化前核对 [Windows 调度与阶段判定](windows-docker.md#uwp-综合压测)。
 
 ## OpenWrt 矩阵恢复边界
 
@@ -168,7 +198,7 @@ P0 是共同前置。P1 和 P2 可并行，P2 后做 P3，P4 按公共机制一�
 
 ## 交付与文档
 
-每阶段按实际范围做格式、静态检查、显式纯内存回归及适用目标构建。涉及系统网络的证据必须来自隔离真实 TUN，切网实验只动测试环境的虚拟链路或专用 Windows 测试机，不改变开发 Mac 和其他应用的网络。Windows Wintun 与签名 UWP 独立取证，分别覆盖 x64、ARM64、COM、启动失败、停止和资源释放。未执行的平台标记为 NOT RUN，不拿其他平台结果替代。
+每阶段按实际范围做格式、静态检查、显式纯内存回归及适用目标构建。涉及系统网络的证据必须来自隔离真实 TUN，切网实验只动测试环境的虚拟链路或专用 Windows 测试机，保持其他应用的网络不变。Windows Wintun 与签名 UWP 独立取证，分别覆盖 x64、ARM64、启动失败、停止和资源释放。UWP 另验 COM、控制管道和签名激活。缺少对应宿主或未执行的平台标记为 `NOT RUN`。
 
 随实现同步修订 [网络职责约束](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/AGENTS.md)、[术语](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/CONTEXT.md)、[TUN 契约](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/docs/tun-platform.md)、[Windows VPN](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/docs/windows-vpn.md)、配置和测试说明。P2 修订 [ADR 0008](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/docs/adr/0008-support-windows-wintun-beside-winrt-vpn.md) 的首版宿主管理约束。P3、P6 记录对 [ADR 0007](https://github.com/YuanDevTeam/Vole/blob/ca8932fb8759a5c110b9b6750a419b1e86e1890e/docs/adr/0007-activate-windows-session-host-from-vpn-provider.md) 激活顺序及每会话进程寿命的调整，保留 ADR 0004 的受管进程清理和 ADR 0010 的私密材料边界。仅把已落地行为写入仓库。
 

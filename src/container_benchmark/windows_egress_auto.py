@@ -15,6 +15,8 @@ from .device_window import core_source
 from .egress_backend import PROFILE, AnchorUnavailable, backend, preflight
 from .egress_continuity import monitor
 from .egress_network import PREFIX, TARGET, direct_checks, network
+from .egress_observer import observer
+from .egress_timing import describe_handover
 from .inputs import sha256, source_identity
 
 OUTAGES = ("wifi-disconnect", "wifi-disable", "rapid-1", "rapid-3")
@@ -74,8 +76,7 @@ def _switch(control, action, *, await_wifi=False):
     return "prefer-b" if action == "reconnect" else action
 
 
-def _observe(args, timeout):
-    snap = e._observe(args, timeout)
+def _validate_links(args, snap):
     online = {c["index"] for c in snap["uplinks"] if e._eligible(c)}
     if args.uplink_a not in online:
         raise ValueError("Ethernet must remain available")
@@ -89,9 +90,13 @@ def measure(args, report):
     report["pending"] = "check backend"
     preflight(args)
     report["pending"] = "network setup"
-    with network(args, report) as control:
+    with network(args, report) as control, observer(args) as snapshot:
+
+        def observe(options, timeout):
+            return _validate_links(options, snapshot(options, timeout))
+
         report["pending"] = "pre-VPN connectivity"
-        direct_checks(args, report)
+        direct_checks(args, report, snapshot)
         report["pending"] = sequence[0]
         manual = getattr(args, "manual_cable", False)
         first = _switch(
@@ -109,7 +114,7 @@ def measure(args, report):
             if manual:
                 # Establish the actual wake transport before requesting Ethernet.
                 # Keep these startup probes separate from outage acceptance.
-                startup, _ = e._phase(args, "b-only", {}, streams, None, e._observe)
+                startup, _ = e._phase(args, "b-only", {}, streams, None, snapshot)
                 report["wifiStartup"] = startup
                 startup["status"] = "FAIL"
                 vpn.verify(startup)
@@ -127,8 +132,18 @@ def measure(args, report):
                 lost = bool(pos) and (phase == "a-only" or action.startswith("rapid-"))
                 # The lab validates the original GUID and address on every sample.
                 # Re-enumeration may change the Wi-Fi index between phases.
+                sample = {"action": action, "attempts": []}
+                report.setdefault("sampling", []).append(sample)
                 result, held = e._phase(
-                    args, phase, {}, streams, held, _observe, roll=True, lost=lost
+                    args,
+                    phase,
+                    {},
+                    streams,
+                    held,
+                    observe,
+                    roll=True,
+                    lost=lost,
+                    trace=sample["attempts"],
                 )
                 result["action"] = action
                 try:
@@ -139,6 +154,7 @@ def measure(args, report):
                     )
                     report["phases"].append(result)
                     raise
+                sample["verifiedNs"] = time.time_ns()
                 report["phases"].append(result)
                 timing.confirm(result["network"])
                 print(json.dumps({"completed": action}), flush=True)
@@ -147,6 +163,8 @@ def measure(args, report):
         raise ValueError("missing network rollback receipt")
     if args.scenario in ("wifi-disconnect", "wifi-disable"):
         report["automaticRecovery"] = "PASS"
+    if args.scenario in OUTAGES and "continuity" in report:
+        report["handover"] = describe_handover(report)
     report.pop("pending")
     report["status"] = "PASS"
 

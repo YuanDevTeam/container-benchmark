@@ -4,7 +4,7 @@ import io
 import json
 import struct
 import unittest
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -281,6 +281,7 @@ class AutomationTests(unittest.TestCase):
             with (
                 patch.object(auto, "preflight"),
                 patch.object(auto, "direct_checks"),
+                patch.object(auto, "observer", return_value=nullcontext(None)),
                 patch.object(auto, "backend") as vpn,
                 patch.object(auto, "monitor") as timing,
                 patch.object(e, "_phase", side_effect=error),
@@ -391,7 +392,7 @@ class AutomationTests(unittest.TestCase):
             patch.object(auto, "direct_checks"),
             patch.object(auto, "backend") as vpn,
             patch.object(auto, "monitor") as timing,
-            patch.object(e, "_observe", side_effect=observe),
+            patch.object(auto, "observer", return_value=nullcontext(observe)),
             patch.object(e.subprocess, "Popen", return_value=proc),
             patch.object(e.socket, "socket", side_effect=lab.socket),
             redirect_stdout(io.StringIO()),
@@ -400,6 +401,11 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(report["status"], "PASS")
         self.assertTrue(report["networkRestored"])
         self.assertEqual([p["action"] for p in report["phases"]], case["actions"])
+        for entry in report["sampling"]:
+            attempt = entry["attempts"][-1]
+            times = [attempt[k] for k in ("startedNs", "snapshotNs", "attributedNs")]
+            self.assertEqual(times, sorted(times))
+            self.assertLessEqual(times[-1], entry["verifiedNs"])
         if manual:
             self.assertEqual(report["wifiStartup"]["selected"], 13)
             self.assertEqual(report["wifiStartup"]["status"], "PASS")

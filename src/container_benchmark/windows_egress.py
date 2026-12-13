@@ -53,8 +53,8 @@ def powershell_env(**values):
     return {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"} | values
 
 
-def _observe(args, remaining):
-    query = {
+def observation_query(args):
+    return {
         "indices": [args.uplink_a, args.uplink_b],
         "topology": args.topology,
         "core": str(args.core_exe),
@@ -67,6 +67,10 @@ def _observe(args, remaining):
         "managed": hasattr(args, "lab"),
         "via": getattr(args, "via", None),
     }
+
+
+def _observe(args, remaining):
+    query = observation_query(args)
     # Keep untrusted option values out of the script text.
     return json.loads(
         subprocess.check_output(
@@ -229,6 +233,7 @@ def _exchange(stream, kind, source, deadline):
     nonce = secrets.token_hex(16).encode("ascii")
     request = _query(kind, nonce)
     stream.settimeout(min(3, _remaining(deadline)))
+    request_ns = time.time_ns()
     stream.sendall(request)
     reply = bytearray()
     while len(reply) < 256:
@@ -243,6 +248,7 @@ def _exchange(stream, kind, source, deadline):
         "id": nonce.decode(),
         "client": {"ip": ip, "port": port},
         "peerSaw": _decode(kind, request, bytes(reply)),
+        "requestTimeNs": request_ns,
         "responseTimeNs": time.time_ns(),
     }
 
@@ -348,7 +354,18 @@ def _verify(
     return after, samples, (stream, after["owners"], tcp)
 
 
-def _phase(args, phase, identities, session, held, observe, *, roll=False, lost=False):
+def _phase(
+    args,
+    phase,
+    identities,
+    session,
+    held,
+    observe,
+    *,
+    roll=False,
+    lost=False,
+    trace=None,
+):
     print(json.dumps({"waitingFor": phase}), flush=True)
     start = time.monotonic()
     deadline = start + args.phase_timeout
@@ -356,8 +373,13 @@ def _phase(args, phase, identities, session, held, observe, *, roll=False, lost=
     attempts = 0
     observed = None
     while time.monotonic() < deadline:
+        if trace is not None:
+            attempt = {"startedNs": time.time_ns()}
+            trace.append(attempt)
         try:
             before = observe(args, _remaining(deadline))
+            if trace is not None:
+                attempt["snapshotNs"] = time.time_ns()
             nic = _select(args, phase, before, identities)
             if observed is None:
                 observed = time.monotonic()
@@ -390,6 +412,8 @@ def _phase(args, phase, identities, session, held, observe, *, roll=False, lost=
                         session.callback(stack.pop_all().close)
                         held = new
             elapsed = time.monotonic() - start
+            if trace is not None:
+                attempt["attributedNs"] = time.time_ns()
             return {
                 "phase": phase,
                 "status": "PASS",
@@ -402,6 +426,11 @@ def _phase(args, phase, identities, session, held, observe, *, roll=False, lost=
             }, held
         except (Pending, OSError) as error:
             waiting = str(error)
+            if trace is not None:
+                attempt["retryNs"] = time.time_ns()
+                attempt["retry"] = (
+                    waiting if isinstance(error, Pending) else type(error).__name__
+                )
             time.sleep(max(0, min(0.5, deadline - time.monotonic())))
     raise TimeoutError(waiting)
 

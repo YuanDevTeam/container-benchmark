@@ -1,6 +1,7 @@
 """Low-rate IPv4 echo timing during a Windows switch, separate from phase acceptance."""
 
 import ctypes
+import ntpath
 import secrets
 import socket
 import struct
@@ -12,6 +13,7 @@ from itertools import pairwise
 
 _PERIOD = 0.25
 _TIMEOUT = 0.5
+_UNIX_EPOCH_FILETIME = 116444736000000000
 
 
 class _Address(ctypes.Structure):
@@ -36,6 +38,10 @@ class _Route(ctypes.Structure):
     ]
 
 
+class _RouteTable(ctypes.Structure):
+    _fields_ = [("count", ctypes.c_uint32), ("rows", _Route * 1)]
+
+
 class WindowsTables:
     """Read-only IP Helper queries, without spawning PowerShell for every packet."""
 
@@ -46,10 +52,22 @@ class WindowsTables:
         self.api = ctypes.WinDLL("iphlpapi")
         ptr, uint = ctypes.c_void_p, ctypes.c_uint32
         self.api.GetBestRoute2.argtypes = [ptr, uint, ptr, ptr, uint, ptr, ptr]
+        self.api.GetIpForwardTable2.argtypes = [ctypes.c_uint16, ptr]
+        self.api.FreeMibTable.argtypes = [ptr]
+        self.api.FreeMibTable.restype = None
         for table in (self.api.GetExtendedTcpTable, self.api.GetExtendedUdpTable):
             table.argtypes = [ptr, ptr, uint, uint, uint, uint]
+        if getattr(args, "backend", None) == "uwp":
+            # observe.ps1 already checked this exact path under the signed package.
+            self.image = ntpath.normcase(args.core_exe)
+            self.kernel = ctypes.WinDLL("kernel32")
+            self.kernel.OpenProcess.argtypes = [uint, uint, uint]
+            self.kernel.OpenProcess.restype = ptr
+            self.kernel.QueryFullProcessImageNameW.argtypes = [ptr, uint, ptr, ptr]
+            self.kernel.GetProcessTimes.argtypes = [ptr] * 5
+            self.kernel.CloseHandle.argtypes = [ptr]
 
-    def captured(self, index):
+    def _best_route(self):
         route, source = _Route(), _Address()
         error = self.api.GetBestRoute2(
             None,
@@ -60,16 +78,49 @@ class WindowsTables:
             ctypes.byref(route),
             ctypes.byref(source),
         )
-        return (
+        if (
             not error
-            and route.index == index
+            and route.index
             and route.length == 32
             and route.prefix.family == source.family == socket.AF_INET
             and bytes(route.prefix.ip) == bytes(self.destination.ip)
             and bytes(source.ip) == self.source
-        )
+        ):
+            return route
+
+    def captured(self, index):
+        route = self._best_route()
+        return route is not None and route.index == index
+
+    def capture_route(self):
+        """Track replacement TUNs without accepting an ambiguous host route."""
+        best = self._best_route()
+        if best is None:
+            return None
+        table = ctypes.POINTER(_RouteTable)()
+        if (
+            self.api.GetIpForwardTable2(socket.AF_INET, ctypes.byref(table))
+            or not table
+        ):
+            return None
+        try:
+            rows = ctypes.cast(table.contents.rows, ctypes.POINTER(_Route))
+            matches = [
+                (row.index, row.luid)
+                for row in rows[: table.contents.count]
+                if row.prefix.family == socket.AF_INET
+                and row.length == 32
+                and bytes(row.prefix.ip) == bytes(self.destination.ip)
+            ]
+            if matches == [(best.index, best.luid)]:
+                return matches[0]
+        finally:
+            self.api.FreeMibTable(table)
 
     def owned(self, kind, pid, peer, port):
+        return self._endpoint_pid(kind, peer, port) == pid
+
+    def _endpoint_pid(self, kind, peer, port):
         # TCP_TABLE_OWNER_PID_CONNECTIONS / UDP_TABLE_OWNER_PID. Match only
         # the echoed endpoint. Never serialize the machine's socket tables.
         if kind == "tcp":
@@ -81,12 +132,11 @@ class WindowsTables:
                 socket.htons(peer["port"]),
                 bytes(self.destination.ip),
                 socket.htons(port),
-                pid,
             )
         else:
             read, variant = self.api.GetExtendedUdpTable, 1
             row = struct.Struct("<4sH2xI")
-            match = (socket.inet_aton(peer["ip"]), socket.htons(peer["port"]), pid)
+            match = (socket.inet_aton(peer["ip"]), socket.htons(peer["port"]))
         size = ctypes.c_uint32(16384)
         for _ in range(3):
             table = ctypes.create_string_buffer(size.value)
@@ -94,11 +144,45 @@ class WindowsTables:
             if error == 122:  # ERROR_INSUFFICIENT_BUFFER
                 continue
             if error:
-                raise ValueError(f"cannot attribute {kind} echo, IP Helper {error}")
+                raise OSError(error, f"cannot attribute {kind} echo, IP Helper")
             count = struct.unpack_from("<I", table)[0]
             records = memoryview(table).cast("B")[4 : 4 + count * row.size]
-            return sum(item == match for item in row.iter_unpack(records)) == 1
-        return False
+            pids = [item[-1] for item in row.iter_unpack(records) if item[:-1] == match]
+            return pids[0] if len(pids) == 1 else None
+
+    def session_owner(self, kind, peer, port):
+        """Only inspect the owner of the exact echoed tuple. Pin it across a recheck."""
+        pid = self._endpoint_pid(kind, peer, port)
+        if not pid:
+            return None
+        # PROCESS_QUERY_LIMITED_INFORMATION
+        handle = self.kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            path = ctypes.create_unicode_buffer(32768)
+            size = ctypes.c_uint32(len(path))
+            if (
+                not self.kernel.QueryFullProcessImageNameW(
+                    handle, 0, path, ctypes.byref(size)
+                )
+                or ntpath.normcase(path.value) != self.image
+            ):
+                return None
+            if not self.owned(kind, pid, peer, port):
+                return None
+            created, exited, kernel, user = (ctypes.c_uint64() for _ in range(4))
+            if (
+                self.kernel.GetProcessTimes(
+                    handle, *(ctypes.byref(t) for t in (created, exited, kernel, user))
+                )
+                and created.value
+                and not exited.value
+            ):
+                # FILETIME, matching StartTime.ToFileTimeUtc() in observe.ps1.
+                return pid, str(created.value)
+        finally:
+            self.kernel.CloseHandle(handle)
 
 
 class _Probe:
@@ -110,6 +194,7 @@ class _Probe:
         self.duplicate = self.late = self.unsent = 0
         self.tag = secrets.token_hex(12)
         self.stream = None
+        self.route = None
         self.ready = threading.Event()
 
     def _close(self):
@@ -163,8 +248,23 @@ class _Probe:
         m = self.monitor
         session = m.session
         index, pid, addresses = session
+        if m.uwp:
+            route = m.windows.capture_route()
+            if not route:
+                return self._pause()
+            captured_at = m.ms()
+            index = route[0]
+            if self.route != route:
+                self._close()
+                self.route = route
+
+        def captured():
+            if m.uwp:
+                return m.windows.capture_route() == self.route
+            return m.windows.captured(index)
+
         if self.stream is None:
-            if not m.windows.captured(index):
+            if not m.uwp and not captured():
                 return self._pause()
             stype = socket.SOCK_STREAM if self.kind == "tcp" else socket.SOCK_DGRAM
             self.stream = socket.socket(socket.AF_INET, stype)
@@ -172,7 +272,7 @@ class _Probe:
             self.stream.connect((m.args.target, ECHO))
         # No client binding. Even a connected UDP socket can outlive its TUN.
         ip, port = self.stream.getsockname()
-        if ip != m.args.tun_ip or not m.windows.captured(index):
+        if ip != m.args.tun_ip or not captured():
             return self._pause()
         if self.pauses and "endMs" not in self.pauses[-1]:
             self.pauses[-1]["endMs"] = m.ms()
@@ -189,17 +289,32 @@ class _Probe:
             "clientPort": port,
             "tunIndex": index,
         }
+        if m.uwp:
+            sample.update(captureMs=captured_at, tunLuid=str(self.route[1]))
         self.samples.append(sample)
         peer = self._receive(request)
         sample["replyMs"] = m.ms()
-        if (
-            peer["ip"] in addresses
-            and m.windows.captured(index)
-            and m.windows.owned(self.kind, pid, peer, ECHO)
-        ):
+        reply_time = time.time_ns() // 100 + _UNIX_EPOCH_FILETIME
+        if peer["ip"] not in addresses or not captured():
+            return
+        if m.uwp:
+            owner = m.windows.session_owner(self.kind, peer, ECHO)
+            if not owner:
+                return
+            pid, creation = owner
+            if int(creation) > reply_time:
+                return  # A reused PID/port cannot own an earlier reply.
+            sample["coreCreation"] = creation
+            sample["candidateSocket"] = peer | {"pid": pid}
+            current = (index, pid, creation) == m.current_owner
+        elif m.windows.owned(self.kind, pid, peer, ECHO):
             sample["coreSocket"] = peer | {"pid": pid}
-            if m.session is session:
-                self.ready.set()
+            current = True
+        else:
+            return
+        sample["attributedMs"] = m.ms()
+        if current and m.session is session:
+            self.ready.set()
 
     def run(self):
         stop = self.monitor.stop
@@ -223,6 +338,13 @@ class _Probe:
                 self.pauses[-1]["endMs"] = self.monitor.ms()
 
     def summary(self, transitions):
+        # Early replies survive a delayed observer or a failed formal check, but
+        # only independently confirmed generations count as verified timing.
+        for sample in self.samples:
+            if candidate := sample.get("candidateSocket"):
+                key = sample["tunIndex"], candidate["pid"], sample["coreCreation"]
+                if key in self.monitor.confirmed:
+                    sample["coreSocket"] = sample.pop("candidateSocket")
         valid = [s for s in self.samples if "coreSocket" in s]
         missing = sum("replyMs" not in s for s in self.samples)
         for pos, transition in enumerate(transitions):
@@ -265,6 +387,8 @@ class _Probe:
 class _Monitor:
     def __init__(self, args, report, pool):
         self.args = args
+        self.uwp = getattr(args, "backend", None) == "uwp"
+        self.confirmed = set()
         self.result = report["continuity"] = {
             "scope": "timing only, not phase acceptance or exact outage duration",
             "target": args.target,
@@ -294,6 +418,18 @@ class _Monitor:
 
     def confirm(self, network):
         self.check()
+        if self.uwp:
+            (owner,) = network["owners"]
+            if not self.confirmed:
+                self.package = network["package"]
+            if not self.package or network["package"] != self.package:
+                raise ValueError("UWP package identity changed")
+            self.current_owner = (
+                network["capture"]["index"],
+                owner["pid"],
+                owner["creation"],
+            )
+            self.confirmed.add(self.current_owner)
         # The last confirmed snapshot may be Ethernet-only while Wi-Fi is
         # already back. Both GUID/address pairs are pinned by the lab lease.
         self.session = (

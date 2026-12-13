@@ -26,6 +26,11 @@ NETWORK = {
     "owners": [{"pid": 1234}],
     "uplinks": [{"addresses": [PEER[0]]}],
 }
+UWP = SimpleNamespace(
+    **vars(ARGS),
+    backend="uwp",
+    core_exe=r"C:\Apps\Signed\vole-windows-session-host.exe",
+)
 
 
 class Echo:
@@ -98,6 +103,62 @@ class IPHelperTests(unittest.TestCase):
         self.windows.api.GetBestRoute2.return_value = 1168
         self.assertFalse(self.windows.captured(42))
 
+    def test_replacement_capture_needs_one_matching_route_and_luid(self):
+        class Table(ctypes.Structure):
+            _fields_ = [("count", ctypes.c_uint32), ("rows", continuity._Route * 2)]
+
+        table = Table(1)
+        table.rows[0] = continuity._Route(99, 45, self.windows.destination, 32)
+        table.rows[1] = continuity._Route(100, 46, self.windows.destination, 32)
+        self.windows._best_route = Mock(return_value=table.rows[0])
+
+        def load(family, pointer):
+            self.assertEqual(family, socket.AF_INET)
+            ctypes.cast(pointer, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(
+                table
+            )
+            return 0
+
+        self.windows.api.GetIpForwardTable2.side_effect = load
+        self.assertEqual(self.windows.capture_route(), (45, 99))
+        table.count = 2
+        self.assertIsNone(self.windows.capture_route())
+        table.rows[0].length = 31
+        self.assertIsNone(self.windows.capture_route())
+        self.windows._best_route.return_value = table.rows[1]
+        self.assertEqual(self.windows.capture_route(), (46, 100))
+        self.assertEqual(self.windows.api.FreeMibTable.call_count, 4)
+        self.windows._best_route.return_value = None
+        self.assertIsNone(self.windows.capture_route())
+
+    def test_owner_requires_same_live_image_and_rechecked_socket(self):
+        with patch.object(ctypes, "WinDLL", create=True):
+            windows = continuity.WindowsTables(UWP)
+        kernel = windows.kernel
+        kernel.OpenProcess.return_value = 9876
+        windows._endpoint_pid = Mock(return_value=12)
+        image = UWP.core_exe.upper()
+
+        def query(handle, flags, path, size):
+            path.value = image
+            return True
+
+        def times(handle, creation, exit_time, *unused):
+            ctypes.cast(creation, ctypes.POINTER(ctypes.c_uint64))[0] = 123456789123456
+            return True
+
+        kernel.QueryFullProcessImageNameW.side_effect = query
+        kernel.GetProcessTimes.side_effect = times
+        args = ("tcp", {"ip": PEER[0], "port": PEER[1]}, ECHO)
+        self.assertEqual(windows.session_owner(*args), (12, "123456789123456"))
+        image = UWP.core_exe.replace("Signed", "Other")
+        self.assertIsNone(windows.session_owner(*args))
+        image = UWP.core_exe
+        windows._endpoint_pid.side_effect = [12, 13]
+        self.assertIsNone(windows.session_owner(*args))
+        self.assertEqual(kernel.CloseHandle.call_count, 3)
+        kernel.CloseHandle.assert_called_with(9876)
+
     def test_owner_tables_require_one_exact_endpoint(self):
         peer = {"ip": PEER[0], "port": PEER[1]}
         local = socket.inet_aton(PEER[0]) + struct.pack("!Hxx", PEER[1])
@@ -140,6 +201,8 @@ class IPHelperTests(unittest.TestCase):
                     self.assertFalse(self.windows.owned(kind, 1234, peer, ECHO + 1))
                 rows.append(row)
                 self.assertFalse(self.windows.owned(kind, 1234, peer, ECHO))
+                rows[-1] = row[:-4] + struct.pack("<I", 1235)
+                self.assertFalse(self.windows.owned(kind, 1234, peer, ECHO))
 
 
 class ProbeTests(unittest.TestCase):
@@ -170,6 +233,72 @@ class ProbeTests(unittest.TestCase):
         self.assertIn("endMs", result["pauses"][0])
         self.assertEqual(result["sent"], 2)
         self.assertEqual(result["noReply"], 0)
+
+    def test_uwp_tracks_new_tun_and_promotes_only_confirmed_generations(self):
+        host = continuity._Monitor(UWP, {}, None)
+        host.windows = self.host.windows
+        host.workers = [Mock(done=lambda: False)]
+        for probe in host.probes:
+            probe.ready = Mock()
+
+        def confirm(index, creation, package="signed"):
+            host.mark("reconnect")
+            host.confirm(
+                {
+                    "package": {"name": package},
+                    "capture": {"index": index},
+                    "owners": [{"pid": 1234, "creation": creation}],
+                }
+            )
+
+        confirm(42, "100")
+        for probe in host.probes:
+            host.windows.capture_route.return_value = (42, 81)
+            host.windows.session_owner.return_value = (1234, "100")
+            probe.tick()
+            old = probe.stream
+            host.windows.capture_route.return_value = (52, 82)
+            host.windows.session_owner.return_value = (1234, "200")
+            probe.tick()
+            self.assertTrue(old.closed)
+            self.assertNotIn("coreSocket", probe.samples[1])
+            self.assertEqual(probe.samples[1]["tunIndex"], 52)
+            self.assertEqual(probe.samples[1]["coreCreation"], "200")
+            self.assertGreaterEqual(
+                probe.samples[1]["attributedMs"], probe.samples[1]["replyMs"]
+            )
+            host.windows.session_owner.return_value = (1234, "300")
+            probe.tick()
+            host.windows.session_owner.return_value = None
+            probe.tick()
+            host.windows.session_owner.return_value = (1234, str(2**63))
+            probe.tick()
+            self.assertNotIn("candidateSocket", probe.samples[-1])
+            host.windows.capture_route.return_value = None
+            probe.tick()
+            self.assertIsNone(probe.stream)
+            self.assertEqual(len(probe.samples), 5)
+        confirm(52, "200")
+        with self.assertRaisesRegex(ValueError, "package"):
+            confirm(52, "300", package="changed")
+        for probe in host.probes:
+            result = probe.summary([])
+            self.assertEqual(result["verified"], 2)
+            self.assertEqual(result["unattributed"], 3)
+            self.assertEqual(probe.samples[1]["coreSocket"]["pid"], 1234)
+            for sample in probe.samples[2:]:
+                self.assertIn("replyMs", sample)
+                self.assertNotIn("coreSocket", sample)
+
+    def test_uwp_capture_lost_at_connect_or_reused_index(self):
+        host = continuity._Monitor(UWP, {}, None)
+        host.windows, host.session = self.host.windows, self.host.session
+        probe = host.probes[0]
+        for after in (None, (42, 99)):
+            host.windows.capture_route.side_effect = [(42, 87), after]
+            probe.tick()
+            self.assertEqual(probe.samples, [])
+            self.assertIsNone(probe.stream)
 
     def test_wrong_socket_source_never_sends(self):
         stream = Echo(socket.AF_INET, socket.SOCK_DGRAM)

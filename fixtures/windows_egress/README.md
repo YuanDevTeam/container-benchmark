@@ -2,7 +2,7 @@
 
 `container_benchmark.windows_egress` 对已启动的 Wintun 或签名 UWP 会话发送少量 DIRECT 合成探测。宿主负责启动、停止、切换和复原。观察器只读取 Windows 状态并打开自己的测试连接，不改路由、网卡、VPN、DNS 或防火墙。**普通 `-Egress` 签名包启动 VPN 时会向 Windows 分配系统 DNS，即使业务只捕获一个目标。** 仅在专用隔离环境使用，管理通道和无关流量必须独立。
 
-本机无业务发包的绑定专项和[独立 Ubuntu 虚拟机跨机实测](#跨机实测结果)分开记账。Windows 保持有线 A 在线，只对 Wi-Fi B 调整度量、断开或禁用再恢复。无需拔插网线。双断、195 账本和全量压测保持暂停。专项独立于 `matrix` 和 Linux 容量对照。
+本机无业务发包的绑定专项和[独立 Ubuntu 虚拟机跨机实测](#跨机实测结果)分开记账。默认保持有线 A 在线，控制 Wi-Fi B 优先级及可用性。仅在需要 Wi-Fi 主传输时可选手动拔插有线网卡。双断、195 账本和全量压测保持暂停。专项独立于 `matrix` 和 Linux 容量对照。
 
 从 benchmark 根目录离线查看场景和检查合成证据。列举场景时状态为 `NOT RUN`，以下命令均不启动测试资源。
 
@@ -21,14 +21,14 @@ uv run --locked python -m container_benchmark.windows_egress --list
 | 场景 | Wintun | UWP 有线主传输 | UWP 无线主传输 |
 | --- | --- | --- | --- |
 | 三轮优先级 | PASS | PASS | 不单列 |
-| 断开再连接 Wi-Fi | PASS | PASS | NOT RUN |
-| 禁用再启用 Wi-Fi | PASS | PASS | NOT RUN |
-| 快速重连，分别等 1 秒和 3 秒 | 2 PASS | 2 PASS | 2 NOT RUN |
+| 断开再连接 Wi-Fi | PASS | PASS | PASS，一次重建 |
+| 禁用再启用 Wi-Fi | PASS | PASS | PASS，一次重建 |
+| 快速重连，分别等 1 秒和 3 秒 | 2 PASS | 2 PASS | 2 PASS，仅确认恢复 |
 | 仅有线启动后恢复 Wi-Fi | PASS | PASS | 不单列 |
 
-通过的 12 项共 42 个阶段，各阶段 TCP、UDP、DNS 格式新流均有可归属的跨机回包。快速重连的四次实测均在离线期间观察到有线 TCP 和 UDP 回包。连续探测另有超时和未能归属的回复，不能推断切换无中断。签名诊断包 `Vole.BindingProbe.Dev 1.0.0.3` 的 6 个通过场景各自保持一个会话，均无额外激活。
+16 项共 52 个正式阶段，TCP、UDP 和 DNS 格式新流各 52 份回包均核实。原先保持有线在线的 12 项中，4 次快速重连均在离线期间观察到有线 TCP 和 UDP 回包。签名诊断包 `Vole.BindingProbe.Dev 1.0.0.3` 的 6 个有线主传输场景各自保持一个会话。
 
-另 4 项尝试时业务已走 B，IPv4 接口度量为 A 20、B 5，WinRT 仍选择 A。未触发 B 主传输丢失，不能据此认定主传输中断后自动重建通过。后续按 `--anchor b` 单独补测。实际默认网关转发、系统 DNS、发布包及其他地址族另验。
+其余 4 项初测时业务已走 B，WinRT 仍选择 A。按下文手动拔插后，四项均确认 WinRT 主传输为 B，再恢复有线、使 Wi-Fi 失效。常规断开和禁用后均自动重建一次，经有线收发，Wi-Fi 恢复后新流切回无线。快速重连时，1 秒场景保持原会话并重新批准，3 秒场景自动重建一次。两项快速测试均未在无线离线期间取得可归属的有线回包，只确认业务恢复。连续探测存在超时、暂停及无法归属的回复。实际默认网关转发、系统 DNS、发布包及其他地址族另验。
 
 ## 独立 Ubuntu 虚拟机与自动切换
 
@@ -65,6 +65,20 @@ uv run --locked python -m container_benchmark.windows_egress_auto @Common --back
 ```
 
 两个后端优先级通过后依次替换场景与报告名。UWP 在断开、禁用和两种快速场景分别追加 `--anchor a`、`--anchor b` 各测一次。A 主传输先在 A 优先时启动，再把业务切到 B。B 主传输从 B 优先启动，启动前最多等待 15 秒观察 WinRT 首选网络，变化写入 `actions[].events`。最终以签名 Provider 记录为准。进程、接口和源地址核对成功但未获得目标主传输时记为 `NOT RUN`，不继续执行失效动作。其他场景及 Wintun 不传该参数。
+
+### 手动拔插有线网卡以取得无线主传输
+
+仅在交互式 Windows 桌面执行，保留已保存的 Wi-Fi 配置及独立管理方式。两卡均在线、初始有线优先。使用上面的变量，每项单独启动，输出文件不能已存在。
+
+```powershell
+uv run --locked python -m container_benchmark.windows_egress_auto @Common --backend uwp --core-exe $SessionHost --scenario wifi-disconnect --anchor b --manual-cable --output "$Lab\uwp-wifi-disconnect-b-manual.json"
+```
+
+也可将场景换成 `wifi-disable`、`rapid-1`、`rapid-3`，同步更改报告名。先执行两卡直达检查，按置顶提示拔出有线网卡或网线。无线单卡启动的 TUN 新流和签名 Provider 主传输记录在 `wifiStartup`，与正式阶段分开。第二次提示出现时插回同一网卡或网线。每步 75 秒，等待时不手动重连 VPN 或切换 Wi-Fi。若中途退出且网卡已拔出，先插回原网卡再核对清理结果。
+
+控制器按 GUID 等待原网卡，核对地址、网关、DNS、接口度量和专用路由。保持原会话、无线主传输和无线业务，确认两卡都获批准后才执行 Wi-Fi 失效动作。Wi-Fi 离线期间必须保持有线连接。每次测试仅有启动阶段需要手动配合。
+
+### 场景及判定
 
 | 场景 | 自动过程 | 重点 |
 | --- | --- | --- |

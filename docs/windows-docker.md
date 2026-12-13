@@ -48,6 +48,6 @@ Windows UWP、Linux、macOS、Android 与 OpenWrt 使用相同的目录、验收
 | 拓扑 | [当前前检](../src/container_benchmark/windows_uwp_lab.py)要求同一 WSL 直连接口，测量期间接口须保持不变 | 两张卡均须能经默认网关访问同一个非直连的自有容器目标。管理通道独立。VMware 双以太网与实机有线加 Wi-Fi 分开记录 |
 | 证据 | [发生器](../fixtures/native_load_generator/src/scoped.rs)的业务绑定 TUN，`physicalInterfaceIndex` 对应控制连接 | [观察器](../src/container_benchmark/windows_egress.py)关联未绑接口的探测连接、TUN 选路、Core 新 socket 的源地址和端口、接口身份及对端回包。系统 DNS 劫持和自动恢复另取证 |
 
-**当前阶段的[自动切换专项](../fixtures/windows_egress/README.md#独立-ubuntu-虚拟机与自动切换)使用另一台电脑上的 Ubuntu 虚拟机。** 对端直接运行原生回显服务，Windows 使用 Wintun CLI 或签名的 `Vole.BindingProbe.Dev`。执行 `uv run --locked python -m container_benchmark.windows_egress_auto --list` 可离线查看场景。有线保持在线，测试助手控制 Wi-Fi 优先级、断开和恢复。专用前缀与默认网关路径分别留证。此低频专项不依赖 Docker Desktop，不改变上表中的普通矩阵或外部控制观察器。专用前缀路径[实测 12 项通过、4 项未测](../fixtures/windows_egress/README.md#跨机实测结果)。双断、195 账本和全量压测继续暂停。
+**当前阶段的[自动切换专项](../fixtures/windows_egress/README.md#独立-ubuntu-虚拟机与自动切换)使用另一台电脑上的 Ubuntu 虚拟机。** 对端直接运行原生回显服务，Windows 使用 Wintun CLI 或签名的 `Vole.BindingProbe.Dev`。执行 `uv run --locked python -m container_benchmark.windows_egress_auto --list` 可离线查看场景。默认保持有线在线。需要 Wi-Fi 主传输时可加 `--anchor b --manual-cable`，按提示拔插原有线网卡，确认双卡恢复后再由助手控制 Wi-Fi 失效。专用前缀与默认网关路径分别留证。此低频专项不依赖 Docker Desktop，不改变上表中的普通矩阵或外部控制观察器。专用前缀路径[16 项按各自标准通过](../fixtures/windows_egress/README.md#跨机实测结果)。双断、195 账本和全量压测继续暂停。
 
 **普通 `-Egress` 包会向 Windows 分配系统 DNS。** 仅在专用隔离主机执行，开始前记录基线，结束后恢复原优先级并核对路由、DNS、Profile 和旧资源。真实 IP Helper 枚举及无发包 Winsock 绑定、真实 TUN 启动、远端端到端切换、自动恢复分别出结论。缺少实测时记 `NOT RUN`。专项不写普通矩阵断点，也不触发 Mihomo 容量对照。

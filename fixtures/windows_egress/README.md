@@ -2,16 +2,70 @@
 
 `container_benchmark.windows_egress` 对已启动的 Wintun 或签名 UWP 会话发送少量 DIRECT 合成探测。宿主负责启动、停止、切换和复原。观察器只读取 Windows 状态并打开自己的测试连接，不改路由、网卡、VPN、DNS 或防火墙。**普通 `-Egress` 签名包启动 VPN 时会向 Windows 分配系统 DNS，即使业务只捕获一个目标。** 仅在专用隔离环境使用，管理通道和无关流量必须独立。
 
-本轮先做有线 A、Wi-Fi B 始终在线的系统优先级反转，两个后端各做三轮 A→B→A。等待明确提示后再手动拔插网线。快速切换和单卡启动放在后续。双断、195 账本和全量压测保持暂停。专项独立于 `matrix` 和 Linux 容量对照。
+本机无业务发包的绑定专项已完成。**下一阶段用独立 Ubuntu 虚拟机和自动切换入口，实测待 VM 就绪。** Windows 保持有线 A 在线，只对 Wi-Fi B 调整度量、断开或禁用再恢复。无需拔插网线。双断、195 账本和全量压测保持暂停。专项独立于 `matrix` 和 Linux 容量对照。
 
-从 benchmark 根目录离线查看场景和检查合成证据。列举场景时状态为 `NOT RUN`，两条命令均不启动测试资源。
+从 benchmark 根目录离线查看场景和检查合成证据。列举场景时状态为 `NOT RUN`，以下命令均不启动测试资源。
 
 ```powershell
+uv run --locked python -m container_benchmark.windows_egress_auto --list
 uv run --locked python -m container_benchmark.windows_egress --list
+.\tests\test_egress_network.ps1
+.\tests\test_egress_observer.ps1
 .\tests\test_windows_binding.ps1
 ```
 
-## 测试拓扑
+## 独立 Ubuntu 虚拟机与自动切换
+
+[自动入口](../../src/container_benchmark/windows_egress_auto.py)每次执行一个场景，负责 Windows 会话、切换、探测与恢复。以下联网步骤等对端准备好再执行。
+
+### 对端与路由
+
+另一台电脑的 Ubuntu 虚拟机只需 **1 张桥接有线的虚拟网卡**，其局域网 IPv4 记为 U。两张 Windows 物理卡均须可达 U。固定使用签名诊断包支持的 `10.253.0.5`。确认 `10.253.0.4/31` 无冲突，使用虚拟机控制台，复制 [origin.py](origin.py) 并在 Ubuntu 原生运行。替换两个示例源地址，按当前实际地址分别限制来源。无需容器、嵌套虚拟化、NAT 或转发。
+
+```bash
+sudo ip address add 10.253.0.5/32 dev lo
+python3 -u origin.py --bind 10.253.0.5 --allow-source 192.168.8.106/32 --allow-source 192.168.8.226/32 --seconds 900
+```
+
+只在本次添加地址成功后启动服务。允许这两个源访问 TCP 和 UDP 28091、UDP 28092。确认显示 `Windows egress lab ready`。超时后可单独重启程序。全部结束或放弃时停止对端，仅对本次成功添加的地址执行 `sudo ip address del 10.253.0.5/32 dev lo`。
+
+- 两卡现有默认网关都能通往自有实验地址时使用 `--default-gateway`。观察器拒绝额外物理路由。OpenWrt 实际转发需独立取证。
+- 通常使用 `--via U`。控制器只在两卡的 ActiveStore 各增加一条 `10.253.0.4/31`，下一跳 U、路由 metric 10。逐卡核对 [Find-NetRoute](https://learn.microsoft.com/en-us/powershell/module/nettcpip/find-netroute) 的下一跳、接口、源地址和合计优先级。只剩 A 时只有 A 的实验路由有效，B 恢复后按原 GUID 重新识别。禁止第三出口、非预期路由和地址漂移。此场景只验专用前缀，不改路由器。
+
+### Windows 启动条件
+
+使用安装了签名包的当前用户，在有控制台的管理员 PowerShell 中执行。保持独立管理通道，退出其他 VPN。两卡起初均在线、有独立 IPv4 和一个默认网关，有线优先，Wi-Fi 的 IPv4 接口 metric 临时调至 5 后须能严格优先。系统需允许查询当前 WLAN 配置。指定已连接的保存配置名称，无需无线密码。
+
+- Wintun 使用实际 x64 CLI 和同目录的官方 Wintun 0.14.1 AMD64 签名 DLL。保留测试设备名 `VoleEgressTest`。程序生成独立配置，使用 `198.18.0.1`，关闭 DNS，退出时向本次子进程组发送 Ctrl+Break。
+- UWP 使用已安装的 x64 签名 `Vole.BindingProbe.Dev`、`vole-binding-probe.exe` 别名及包内 Session Host，TUN 地址 `198.18.0.2`。这个诊断包不注册系统 DNS。两个后端均启用自动路由和自动选卡，捕获目标 `10.253.0.5/32`。保留 `198.18.0.0/30`，UWP 另有内部 DNS 地址路由。发布构建需另验。
+
+在仓库根目录预先设置 `$Core`（Vole 检出目录）、`$WintunExe`（CLI 路径）、`$Lab`（本次私有结果目录）、`$U` 和 `$WifiProfile`。按实际接口索引替换示例。以下两条实测命令分别运行一次优先级场景，每次输出须使用新文件。
+
+```powershell
+$SessionHost = Join-Path (Get-AppxPackage -Name Vole.BindingProbe.Dev).InstallLocation 'vole-windows-session-host.exe'
+$Common = @('--source', "vole=$Core", '--ethernet', '51', '--wifi', '13', '--wifi-profile', $WifiProfile, '--via', $U)
+uv run --locked python -m container_benchmark.windows_egress_auto @Common --backend wintun --core-exe $WintunExe --scenario priority --output "$Lab\wintun-priority.json"
+uv run --locked python -m container_benchmark.windows_egress_auto @Common --backend uwp --core-exe $SessionHost --scenario priority --output "$Lab\uwp-priority.json"
+```
+
+两个后端优先级通过后依次替换场景与报告名。UWP 在断开、禁用和两种快速场景分别追加 `--anchor a`、`--anchor b` 各测一次。A 主传输先在 A 优先时启动，再把业务切到 B。B 主传输从 B 优先启动。以实际 Provider 记录为准，未获得目标主传输记为 `NOT RUN`。其他场景及 Wintun 不传该参数。
+
+| 场景 | 自动过程 | 重点 |
+| --- | --- | --- |
+| `priority` | 两卡在线，同次启动 A→B→A 三轮 | 7 次新流验证。每次切换后上一阶段健康 TCP 仍从原卡收到回包 |
+| `wifi-disconnect` | B 优先，断开 WLAN，仅 A 接替，再重连 B | 验证旧 B 连接退场，A 收发正常，恢复后新流再走 B |
+| `wifi-disable` | 同上，禁用及启用 Wi-Fi 适配器 | 按 GUID 复核可能变化的接口索引 |
+| `rapid-1`、`rapid-3` | 观测到 Wi-Fi 离线后等 1 或 3 秒再请求重连 | 记录实际离线时间、期间可归属的 A 回包数和恢复后首个 B 回包。零样本不能证明离线期间 A 已接管 |
+| `ethernet-start` | 两卡直达检查后断开 B，再从仅 A 启动 VPN，随后恢复 B 优先 | 单卡启动与自动切回，保持会话 |
+
+### 证据与恢复
+
+1. 动作前检查占用、包或驱动身份。VPN 启动前用 [IP_UNICAST_IF](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options) 和当前源 IP 逐卡验证 TCP、UDP、DNS 格式回包。此处允许显式绑定，只写入 `directChecks`，不计 VPN 通过。
+2. VPN 阶段使用无接口绑定的客户端。核对 TUN 及精确捕获，逐条关联请求 ID、进程和创建时间、新建 Core socket、实际源 IP 和端口、对端响应。切换期间并行低频探测，`continuity` 单列未发送、未收到、迟到、重复、无法归属、暂停和观测间隔。TUN 暂时消失时暂停探测，间隔包含采样开销。
+3. Wintun 全程保持原进程。UWP 交叉核对签名包、启动快照、主传输、批准、绑定、两端队列、激活次数和每代实际双向包数。常规失去主传输要求一次自动激活，健康主传输须保持原会话。快速场景允许有新批准证据的同会话存活。系统 DNS 劫持与网关转发不计入此项。
+4. `--phase-timeout` 默认为 60 秒。失败或超时也停止本次客户端和 VPN，恢复 Wi-Fi、度量和路由，核对 DNS、NRPT 与旧资源。网络助手独立处理父进程离开、超时与部分配置失败。只在业务判定和清理都成功后写入 `PASS`。查看 `pending`、`actions`、`backendEvidence`、`networkRestored`，清理未确认时先复核现场。原始收据留在私有目录，不提交。
+
+## 手动绑定与外部控制的测试拓扑
 
 ### 本机无业务发包的优先级检查
 

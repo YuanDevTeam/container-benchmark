@@ -113,7 +113,11 @@ class Lab:
                 return self
 
             def __exit__(self, *_):
-                lab.active.remove(self)
+                self.close()
+
+            def close(self):
+                if self in lab.active:
+                    lab.active.remove(self)
 
             def settimeout(self, timeout):
                 pass

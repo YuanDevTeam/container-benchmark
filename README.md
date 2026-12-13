@@ -16,7 +16,7 @@
 
 Windows UWP 第 13 轮的 4 窗保留编号，标为平台不支持。macOS 另有同一目录的 [350 窗弱网内存专项](docs/mac-full-pressure.md#macos-弱网内存专项)。iOS 和 tvOS 暂不接入。下方历史结果保留各自的版本及验收口径。
 
-本次出口与复用改动已在 **OpenWrt 25** 完成定向实测。下一步按 [Windows 交接计划](docs/2026-12-13-vole-egress-and-reuse.md) 补齐 Wintun 和签名 UWP 的自动路由、双网卡切换与自动恢复验证。[现有 UWP 矩阵](docs/windows-docker.md)使用固定出口，历史通过结果只适用于原场景。全量矩阵保持暂停。
+本次出口与复用改动已在 **OpenWrt 25** 完成定向实测。Wintun 与签名 UWP 已完成本机双卡绑定验证。[双出口自动切换专项](fixtures/windows_egress/README.md#独立-ubuntu-虚拟机与自动切换)已提供离线场景清单，等待独立 Ubuntu 虚拟机部署后再实测。见 [Windows 交接计划](docs/2026-12-13-vole-egress-and-reuse.md)。[现有 UWP 矩阵](docs/windows-docker.md)使用固定出口，全量矩阵保持暂停。
 
 ## 运行入口
 

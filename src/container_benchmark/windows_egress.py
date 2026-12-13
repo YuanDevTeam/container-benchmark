@@ -58,6 +58,8 @@ def _observe(args, remaining):
         "bypass": args.bypass,
         "port": ECHO,
         "profile": args.profile_name,
+        "managed": hasattr(args, "lab"),
+        "via": getattr(args, "via", None),
     }
     # Keep untrusted option values out of the script text.
     return json.loads(
@@ -81,7 +83,7 @@ def _eligible(card):
     return card["online"] and card["addresses"] and card["defaults"]
 
 
-def _select(args, phase, snap, identities):
+def _uplink(args, phase, snap, identities):
     pair = (args.uplink_a, args.uplink_b)
     virtual = args.topology == "virtual"
     if virtual != snap["vmwareGuest"]:
@@ -134,8 +136,20 @@ def _select(args, phase, snap, identities):
             idx != selected and nic["online"] for idx, nic in cards.items()
         ):
             raise Pending("waiting for the requested single uplink")
-    if snap["conflicts"]:
+    if hasattr(args, "lab"):
+        args.lab.validate(snap, cards, live, best)
+    elif snap["conflicts"]:
         raise ValueError("target has a competing non-default route outside the TUN")
+    return cards[args.uplink_a if args.fixed else best], cards, live
+
+
+def _select(args, phase, snap, identities):
+    if hasattr(args, "lab") and (snap["unexpectedCapture"] or snap["dns"]):
+        raise ValueError("unexpected VPN capture or DNS assignment")
+    choice = _uplink(args, phase, snap, identities)
+    if choice is None:
+        return None
+    nic, cards, live = choice
     route = snap["capture"]
     if (
         not route
@@ -147,6 +161,8 @@ def _select(args, phase, snap, identities):
         or (args.backend == "wintun" and not snap["wintun"])
     ):
         raise Pending("waiting for a unique Core owner and active VPN capture")
+    if hasattr(args, "lab") and route["prefix"] != args.target + "/32":
+        raise ValueError("expected narrow VPN capture without a system resolver")
     if args.bypass:
         bypass = snap["bypass"]
         if (
@@ -155,7 +171,7 @@ def _select(args, phase, snap, identities):
             or bypass["source"] not in cards[bypass["index"]]["addresses"]
         ):
             raise Pending("exclusion has no confirmed physical route")
-    return cards[args.uplink_a if args.fixed else best]
+    return nic
 
 
 def _query(kind, nonce):
@@ -220,13 +236,17 @@ def _exchange(stream, kind, source, deadline):
     }
 
 
-def _open(stack, target, kind, source, deadline):
+def _open(stack, target, kind, source, deadline, guard=None):
     # No interface argument, explicit bind or system DNS lookup.
     family = socket.AF_INET6 if ":" in target else socket.AF_INET
     socktype = socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM
     stream = stack.enter_context(socket.socket(family, socktype))
     stream.settimeout(min(_remaining(deadline), 3))
+    if guard:
+        guard()
     stream.connect((target, DNS if kind == "dnsWire" else ECHO))
+    if guard:
+        guard()
     return stream, _exchange(stream, kind, source, deadline)
 
 
@@ -277,12 +297,20 @@ def _remaining(deadline):
     return remaining
 
 
-def _verify(args, phase, before, nic, identities, deadline, stack, held, observe):
-    stream, tcp = _open(stack, args.target, "tcp", args.tun_ip, deadline)
+def _verify(
+    args, phase, before, nic, identities, deadline, stack, held, observe, retire
+):
+    def guard():
+        if hasattr(args, "lab"):
+            args.lab.require_capture(before["capture"]["index"])
+
+    stream, tcp = _open(stack, args.target, "tcp", args.tun_ip, deadline, guard)
     samples = {"tcp": tcp}
     with ExitStack() as probes:
         for kind in ("udp", "dnsWire"):
-            _, samples[kind] = _open(probes, args.target, kind, args.tun_ip, deadline)
+            _, samples[kind] = _open(
+                probes, args.target, kind, args.tun_ip, deadline, guard
+            )
         if args.bypass:
             _, samples["bypass"] = _open(
                 probes, args.bypass, "tcp", before["bypass"]["source"], deadline
@@ -293,11 +321,12 @@ def _verify(args, phase, before, nic, identities, deadline, stack, held, observe
     _attribute(args, nic, before, after, samples)
     if held:
         old, session, receipt = held
-        if phase == "b-only":
+        if retire:
             if receipt["coreSocket"] in after["tcp"]:
                 raise Pending("old uplink still owns an established Core socket")
             samples["retired"] = receipt["coreSocket"]
         elif after["owners"] == session:
+            guard()
             samples["draining"] = _exchange(old, "tcp", args.tun_ip, deadline)
             if samples["draining"]["peerSaw"] != receipt["peerSaw"]:
                 raise ValueError("live stream unexpectedly migrated")
@@ -308,7 +337,7 @@ def _verify(args, phase, before, nic, identities, deadline, stack, held, observe
     return after, samples, (stream, after["owners"], tcp)
 
 
-def _phase(args, phase, identities, session, held, observe):
+def _phase(args, phase, identities, session, held, observe, *, roll=False, lost=False):
     print(json.dumps({"waitingFor": phase}), flush=True)
     start = time.monotonic()
     deadline = start + args.phase_timeout
@@ -335,8 +364,16 @@ def _phase(args, phase, identities, session, held, observe):
                         stack,
                         held,
                         observe,
+                        lost or phase == "b-only",
                     )
-                    if phase == "b-only" and held:
+                    if roll:
+                        # Preserve the immediately preceding path in both directions.
+                        # Keep its client open until the Core has retired a lost leg.
+                        session.callback(stack.pop_all().close)
+                        if held:
+                            held[0].close()
+                        held = new
+                    elif phase == "b-only" and held:
                         held = None
                     elif not held and phase == "prefer-a" and args.scenario != "single":
                         session.callback(stack.pop_all().close)

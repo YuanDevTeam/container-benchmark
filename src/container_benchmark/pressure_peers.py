@@ -1576,10 +1576,18 @@ def _serve(root):
             stack.callback(_request_caddy_dependency_stop, definitions, processes)
             save(root / "peer/owner.json", owner)
             (root / "peer/ready").touch()
+            pending = {
+                i: item for i, item in enumerate(definitions) if item.get("tcp_option")
+            }
             while not stop.wait(0.1):
                 for child_index, process in enumerate(processes):
                     index = child_index
                     process.ensure_alive()
+                    if index in pending:
+                        from .openwrt_tcp import start_peer
+
+                        if start_peer(stack, pending[index], records[index]):
+                            del pending[index]
         status = "STOPPED"
     except BaseException as error:
         termination.update(

@@ -17,6 +17,7 @@ from . import (
     mac_full_inputs,
     mac_full_runtime,
     macos_ne_proxy,
+    openwrt_tcp,
     ownership,
 )
 from .guest_architecture import architecture, rust_target
@@ -301,6 +302,9 @@ def _finalize_window(root, args, record, prepared, manifest, core_sha):
     )
     if "systemMemory" in guest:
         context["systemMemory"] = guest["systemMemory"]
+    option = openwrt_tcp.option_for(manifest["path"], manifest["profileID"])
+    if option:
+        context["tcpOptions"] = openwrt_tcp.collect(manifest, record)
     if guest.get("errorKind"):
         context["guestError"] = {
             "kind": guest["errorKind"],
@@ -374,6 +378,10 @@ def _finalize_window(root, args, record, prepared, manifest, core_sha):
             ),
             "windowClosed": all(cleanup.values()),
         }
+        if option:
+            checks["negotiatedTCPOptions"] = openwrt_tcp.verified(
+                context["tcpOptions"], option
+            )
         passed = all(checks.values())
         record["diagnosticCheck"] = {
             "status": "PASS" if passed else "FAIL",

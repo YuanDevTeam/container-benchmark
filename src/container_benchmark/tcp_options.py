@@ -87,6 +87,8 @@ def kind(profile):
 
 def configure_peer(profile, inbound, config, command):
     option = kind(profile)
+    if option:
+        command["tcp_option"] = option
     if option == "mptcp":
         config["inbound-mptcp"] = True
         # This process-global option must not affect ordinary Brutal listeners.
@@ -485,7 +487,8 @@ def observe_socket(pid, node, expected_kind):
 class SocketEvidence:
     """Sample outside Core with a finite deadline; never retain borrowed fds."""
 
-    def __init__(self, pid, node, *, expected_kind, delay=0.2):
+    def __init__(self, pid, node, *, expected_kind, delay=0.2, required=True):
+        self.required = required
         self.pid, self.node, self.expected = pid, node, expected_kind
         self.identity = process_identity(pid)
         self.delay = delay
@@ -518,7 +521,7 @@ class SocketEvidence:
         self.thread.join(5)
         if self.thread.is_alive():
             raise RuntimeError("TCP evidence observer did not join")
-        if exc_type is None and self.record["status"] != "PASS":
+        if self.required and exc_type is None and self.record["status"] != "PASS":
             raise RuntimeError(
                 "TCP option not witnessed on an actual data socket: "
                 + json.dumps(self.record)

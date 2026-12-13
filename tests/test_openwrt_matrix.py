@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from container_benchmark import openwrt_tcp, tcp_options
 from container_benchmark.inputs import save, sha256
 from container_benchmark.mac_full_acceptance import automatic_relative_min_candidates
 from container_benchmark.mac_full_collect import _linux_tun_verified
@@ -71,6 +72,54 @@ class RouterMatrix(unittest.TestCase):
         self.assertFalse(
             _linux_tun_verified(tun | {"fwForwardPackets": [1, 1, 10, 0]}, run, 45)
         )
+
+    def test_tcp_proof_correlates_the_owned_wan_socket_with_the_accepted_fd(self):
+        for option, readback in (
+            (
+                "mptcp",
+                dict(protocol=262, tcp_is_mptcp=1, negotiated=True, fallback=False),
+            ),
+            (
+                "brutal",
+                dict(
+                    protocol=6,
+                    algorithm="brutal",
+                    tcp_info={"bytes_sent": 1000},
+                    brutal={
+                        "version": 0x020001,
+                        "rate_bytes_per_second": tcp_options.BRUTAL_BPS,
+                    },
+                ),
+            ),
+        ):
+            client, server = "192.168.65.10", "192.168.65.11"
+            observed = dict(
+                runID="run", windowID="window", client=client, port=24500, option=option
+            )
+            outgoing = readback | dict(local=[client, 34900], remote=[server, 24500])
+            incoming = readback | dict(
+                local=["::ffff:" + server, 24500], remote=["::ffff:" + client, 34900]
+            )
+            proof = dict(
+                runID="run",
+                windowID="window",
+                client=client,
+                server=server,
+                ports=[24500],
+                outgoing=observed
+                | dict(sample={"status": "PASS", "sockets": [outgoing]}),
+                incoming=observed
+                | dict(sample={"status": "PASS", "sockets": [incoming]}),
+            )
+            self.assertTrue(openwrt_tcp.verified(proof, option))
+            incoming["remote"][1] += 1
+            self.assertFalse(openwrt_tcp.verified(proof, option))
+            incoming["remote"][1] -= 1
+            if option == "mptcp":
+                incoming["fallback"] = True
+            else:
+                incoming["tcp_info"] = {"bytes_sent": 0}
+            self.assertFalse(openwrt_tcp.verified(proof, option))
 
     def test_resume_only_keeps_unmodified_passed_evidence(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -10,6 +10,7 @@ import shutil
 import stat
 import sys
 import time
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 
@@ -36,6 +37,7 @@ from .mac_full_plan import LINUX_PATHS, OPENWRT_PACKET_PATH, WORKLOAD_VERSION
 from .mac_native_hop import PATH_RECEIPT, PROFILES
 from .native_process import NativeProcess
 from .openwrt_lan import RouterLAN
+from .openwrt_tcp import start_client
 from .tun_workload import RealTunWorkload
 
 GUEST_ROOT = Path("/run/benchmark")
@@ -493,7 +495,9 @@ def run_guest(root):
                 launch = time.monotonic_ns()
                 schedule["clientLaunchMonotonicNS"] = launch
                 schedule["clientLaunchUnixNS"] = time.time_ns()
-                with client:
+                with client, ExitStack() as observers:
+                    if router and manifest["preflightOnly"]:
+                        start_client(observers, manifest, core_input, report)
                     report["client"]["pid"] = client.process.pid
                     execution["driverProcess"] = _driver_identity(
                         client.process, executable
@@ -508,6 +512,10 @@ def run_guest(root):
                     if barrier is not None:
                         schedule["measurementBarrierFileWritten"] = True
                         owner["files"]["prepared.json"] = barrier["fileIdentity"]
+                        if router and not manifest["preflightOnly"]:
+                            start_client(
+                                observers, manifest, core_input, report, barrier
+                            )
                     client.process.wait(timeout=180)
                 stage = "read-native-evidence"
                 workload, output_identity = _native_json(

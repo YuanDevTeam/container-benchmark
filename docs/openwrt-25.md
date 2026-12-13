@@ -39,3 +39,7 @@ uv run --locked container-benchmark matrix --help
 ### HY2 原生跳跃
 
 两种原生跳跃组合的四个正式窗使用专用取证构建。用相同源码、预制镜像和 musl 工具链运行 `--build hop-core`，将其 `hop-core/build.json` 作为 `--hop-core-build` 与普通构建一并传入。只额外启用 Core 自有的 `interop-test-hy2-hop`，对端仍使用原版 Hysteria。校验实际 TUN 与进程身份，将同一代连接的客户端路径、原站确认和对照启动前的端口计数关联到至少两个端口。其他窗口使用普通构建。
+
+### 第 13 轮业务连接
+
+仅 MPTCP 组合关闭自动探测出口网卡，避免绑定单张网卡导致普通 TCP 回退。保留 LAN 输入限制、自动路由和 Core 出站标记。MPTCP 和 TCP Brutal 两组均核对 Core 与 Mihomo 对端实际连接的反向四元组。前者验证已协商且没有回退，后者验证发送字节、算法、版本与速率。只加载模块无法证明业务连接使用了该算法。

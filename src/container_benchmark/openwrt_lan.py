@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from .mac_full_plan import OPENWRT_PACKET_PATH
+from .tcp_options import MPTCP_PROFILE
 
 LAN = "ow-lan"
 NS = "ow-client"
@@ -203,7 +204,9 @@ table inet bench_lan {{
             {
                 "device": TUN,
                 "auto-route": True,
-                "auto-detect-interface": True,
+                # A bound interface forces TCP fallback for kernel-created subflows.
+                # Keep LAN capture and the auto-route SO_MARK escape on this window.
+                "auto-detect-interface": self.manifest["profileID"] != MPTCP_PROFILE,
                 "include-interface": [LAN],
                 "iproute2-table-index": int(TABLE),
             }

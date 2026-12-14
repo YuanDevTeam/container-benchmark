@@ -52,7 +52,10 @@ DOCKER_CONTROL_CARRIER = "docker-netns-fd"
 MAX_JSON_BYTES = 8 * 1024 * 1024
 NATIVE_RUNTIME_ROOT = Path("/run")
 ROUTING_WAIT_NS = 60_000_000_000
-ROUTING_GUARD_NS = 1_100_000_000
+ROUTING_EARLY_WINDOW_NS = 8_000_000_000
+ROUTING_REQUEST_TIMEOUT_NS = 250_000_000
+ROUTING_GUARD_NS = 350_000_000
+ROUTING_MAX_QUERIES = 240
 DIFFERENCES = {
     "samePlatform": False,
     "referenceClient": "mihomo",
@@ -1141,7 +1144,9 @@ def _required_routes(manifest):
 
 
 def _controller_connections(*, authorization=None):
-    connection = http.client.HTTPConnection(CONTROLLER, timeout=0.5)
+    connection = http.client.HTTPConnection(
+        CONTROLLER, timeout=ROUTING_REQUEST_TIMEOUT_NS / 1e9
+    )
     try:
         headers = {"Connection": "close"}
         if authorization is not None:
@@ -1168,7 +1173,7 @@ def _observe_routes(manifest, process, launch_monotonic_ns, *, fetch_connections
     if fetch_connections is None:
         fetch_connections = _controller_connections
     wait_cutoff = launch_monotonic_ns + ROUTING_WAIT_NS
-    early_cutoff = launch_monotonic_ns + 5_000_000_000
+    early_cutoff = launch_monotonic_ns + ROUTING_EARLY_WINDOW_NS
     result = {
         "kind": "linux-real-tun-controller-preparation-v2",
         "started": True,
@@ -1184,7 +1189,7 @@ def _observe_routes(manifest, process, launch_monotonic_ns, *, fetch_connections
         "cutoffUnixNS": None,
         "preparationBarrier": None,
         "clockProjection": None,
-        "requestTimeoutNS": 500_000_000,
+        "requestTimeoutNS": ROUTING_REQUEST_TIMEOUT_NS,
         "admissionGuardNS": ROUTING_GUARD_NS,
         "sourceRepresentation": "actual Linux namespace tuples; no normalization",
         "queries": [],
@@ -1269,11 +1274,11 @@ def _observe_routes(manifest, process, launch_monotonic_ns, *, fetch_connections
             if barrier is not None:
                 result["preparationBarrier"] = barrier
                 break
-            # Retain the old short-lived HTTP witnesses. Reserve at least one
-            # of the same 80-query bound for the post-preparation supplement.
+            # Retain short-lived HTTP witnesses across the 8 s preparation lead
+            # window while reserving at least one query after native barrier.
             if (
                 now + ROUTING_GUARD_NS < early_cutoff
-                and len(result["queries"]) < 79
+                and len(result["queries"]) < ROUTING_MAX_QUERIES - 1
                 and not required.issubset(covered)
             ):
                 query = sample(now, time.time_ns(), "early-preparation")
@@ -1295,7 +1300,7 @@ def _observe_routes(manifest, process, launch_monotonic_ns, *, fetch_connections
         result.update(cutoffMonotonicNS=cutoff, cutoffUnixNS=cutoff_unix)
         if after < before or before < launch_monotonic_ns or before >= wait_cutoff:
             return result
-        for _ in range(80 - len(result["queries"])):
+        for _ in range(ROUTING_MAX_QUERIES - len(result["queries"])):
             if required <= covered:
                 break
             began = time.monotonic_ns()
@@ -1368,9 +1373,11 @@ def _routing_checks(report, manifest):
         and observation.get("windowID") == manifest.get("windowID")
         and _count(launch)
         and projected
-        and 0 < len(queries) <= 80
-        and sum(row.get("phase") == "early-preparation" for row in queries) <= 79
-        and observation.get("earlyCutoffMonotonicNS") == launch + 5_000_000_000
+        and 0 < len(queries) <= ROUTING_MAX_QUERIES
+        and sum(row.get("phase") == "early-preparation" for row in queries)
+        <= ROUTING_MAX_QUERIES - 1
+        and observation.get("earlyCutoffMonotonicNS")
+        == launch + ROUTING_EARLY_WINDOW_NS
         and declaration
         == _mapping(_mapping(driver.get("preparation")).get("measurementBarrier"))
         and declaration.get("schemaVersion") == 1
@@ -1385,7 +1392,7 @@ def _routing_checks(report, manifest):
         and observation.get("preparationWaitCutoffMonotonicNS")
         == launch + ROUTING_WAIT_NS
         and observation.get("admissionGuardNS") == ROUTING_GUARD_NS
-        and observation.get("requestTimeoutNS") == 500_000_000
+        and observation.get("requestTimeoutNS") == ROUTING_REQUEST_TIMEOUT_NS
         and owner.get("createdFresh") is True
         and owner.get("cleanup") is True
         and owner.get("identity") == barrier.get("parentIdentity")
@@ -1412,8 +1419,8 @@ def _routing_checks(report, manifest):
             and (
                 (
                     query.get("phase") == "early-preparation"
-                    and launch <= begin <= end < launch + 5_000_000_000
-                    and begin + ROUTING_GUARD_NS < launch + 5_000_000_000
+                    and launch <= begin <= end < launch + ROUTING_EARLY_WINDOW_NS
+                    and begin + ROUTING_GUARD_NS < launch + ROUTING_EARLY_WINDOW_NS
                 )
                 or (
                     query.get("phase") == "after-native-barrier"

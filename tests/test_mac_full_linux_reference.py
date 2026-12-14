@@ -166,3 +166,154 @@ class LinuxReferenceTests(unittest.TestCase):
                 observed = record["referenceAttemptHistory"][0]
                 self.assertEqual(observed["retryStopReason"], stop)
                 self.assertEqual(observed["capacity"]["referenceRawMbps"], 950)
+
+    def test_route_witnesses_cover_slow_preparation_before_active_start(self):
+        ip = "192.168.8.242"
+        payload = f"((Network,udp),(IPCIDR,{ip}/32),(DstPort,28400-28463))"
+        manifest = {
+            "runID": "run-1rtt",
+            "windowID": "vless-encryption-native-1rtt::js",
+            "targets": [
+                {
+                    "family": "http-plain",
+                    "cnBranch": "miss",
+                    "host": "miss.example",
+                    "ipv4": ip,
+                    "port": 28201,
+                }
+            ],
+            "origins": [{"cnBranch": "miss", "udpBasePort": 28400}],
+            "udpBasePort": 28300,
+            "fullFlows": [
+                {
+                    "family": "udp",
+                    "flow": 48,
+                    "cnBranch": "miss",
+                    "associationDestinations": 64,
+                }
+            ],
+            "proxyNodeName": "peer",
+            "portRoutingWitnesses": {
+                "http": {"miss": {"rule": "IPCIDR", "rulePayload": f"{ip}/32"}},
+                "udp": {"miss": {"rule": "AND", "rulePayload": payload}},
+            },
+        }
+        launch = 10_000_000_000
+        wall_base = 1_700_000_000_000_000_000
+        active_start = wall_base + 8_030_000_000
+        uncertainty = 50
+        clock_ns = [launch + 5_500_000_000]
+        barrier_record = {
+            "schemaVersion": 1,
+            "runID": manifest["runID"],
+            "windowID": manifest["windowID"],
+            "activeStartUnixNS": active_start,
+            "uncertaintyNS": uncertainty,
+        }
+        barrier = {
+            "record": barrier_record,
+            "parentIdentity": {"device": 1, "inode": 2, "uid": 0},
+            "fileIdentity": {"device": 1, "inode": 3, "uid": 0},
+        }
+
+        def mono():
+            return clock_ns[0]
+
+        def unix():
+            return wall_base + (clock_ns[0] - launch)
+
+        def advance(_seconds):
+            clock_ns[0] += 1_850_000_000
+
+        def read_barrier(_manifest):
+            return barrier if clock_ns[0] >= launch + 7_300_000_000 else None
+
+        http_conn = {
+            "metadata": {
+                "sourceIP": subject.CLIENT_ADDRESS,
+                "sourcePort": 50001,
+                "network": "tcp",
+                "host": "miss.example",
+                "destinationIP": ip,
+                "destinationPort": 28201,
+            },
+            "chains": ["peer", "OTHER"],
+            "rule": "IPCIDR",
+            "rulePayload": f"{ip}/32",
+        }
+        udp_conn = {
+            "metadata": {
+                "sourceIP": subject.CLIENT_ADDRESS,
+                "sourcePort": 54048,
+                "network": "udp",
+                "destinationIP": ip,
+                "destinationPort": 28400,
+            },
+            "chains": ["peer", "OTHER"],
+            "rule": "AND",
+            "rulePayload": payload.replace("),(", ") && ("),
+        }
+
+        def fetch():
+            if clock_ns[0] < launch + 7_300_000_000:
+                clock_ns[0] += 2_000_000
+                return {"connections": [http_conn]}
+            clock_ns[0] += 2_000_000
+            return {"connections": [http_conn, udp_conn]}
+
+        class Running:
+            def poll(self):
+                return None
+
+        with (
+            patch.object(subject.time, "monotonic_ns", side_effect=mono),
+            patch.object(subject.time, "time_ns", side_effect=unix),
+            patch.object(subject.time, "sleep", side_effect=advance),
+            patch.object(subject, "_read_native_barrier", side_effect=read_barrier),
+        ):
+            routing = subject._observe_routes(
+                manifest, Running(), launch, fetch_connections=fetch
+            )
+
+        self.assertEqual(routing["actualWitnesses"], ["http-plain-miss", "udp-48"])
+        self.assertEqual(
+            [row["phase"] for row in routing["queries"]],
+            ["early-preparation", "after-native-barrier"],
+        )
+        report = {
+            "routing": routing,
+            "controllerSchedule": {"clientLaunchMonotonicNS": launch},
+            "nativePreparation": {
+                "createdFresh": True,
+                "cleanup": True,
+                "identity": barrier["parentIdentity"],
+                "files": {"prepared.json": barrier["fileIdentity"]},
+            },
+            "workload": {
+                "driver": {
+                    "activeStartUnixNS": active_start,
+                    "activeStartUncertaintyNS": uncertainty,
+                    "preparation": {"measurementBarrier": barrier_record},
+                },
+                "nativeIO": {
+                    "tcp": [
+                        {
+                            "actualLocalAddress": f"{subject.CLIENT_ADDRESS}:50001",
+                            "actualRemoteAddress": f"{ip}:28201",
+                        }
+                    ],
+                    "businessUDP": {
+                        "actualLocalAddresses": [f"{subject.CLIENT_ADDRESS}:54048"]
+                    },
+                },
+            },
+        }
+        self.assertEqual(
+            subject._routing_checks(report, manifest),
+            {"actualCNAndOtherRouting": True, "controllerIdleBeforeActive": True},
+        )
+        report["routing"]["queries"][-1]["finishedUnixNS"] = active_start
+        self.assertEqual(
+            subject._routing_checks(report, manifest),
+            {"actualCNAndOtherRouting": True, "controllerIdleBeforeActive": False},
+        )

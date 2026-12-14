@@ -691,12 +691,16 @@ class PeerLab:
         else:
             case = deepcopy(profile.case)
             origins = tuple(origin.ipv4 for origin in self.origins)
-            if (
-                profile.backend == "tuic"
-                and self.identities["tuic"].get("release") == "v2.0.0"
-            ):
+            if profile.backend == "tuic":
                 from .interop import tuic_interop
 
+                tuic_release = self.identities["tuic"].get("release")
+            else:
+                tuic_interop = None
+                tuic_release = None
+            if tuic_interop is not None and tuic_interop.uses_private_drop_policy(
+                tuic_release
+            ):
                 commands = tuic_interop.configure(
                     [case],
                     self.root,
@@ -705,6 +709,7 @@ class PeerLab:
                     self.guest,
                     allowed_origin_ips=origins,
                     mac_udp_destinations=profile.udp_destinations,
+                    release=tuic_release,
                 )
             else:
                 commands = reference._configure_peer(

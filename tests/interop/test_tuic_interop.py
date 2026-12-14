@@ -81,6 +81,36 @@ class OfficialTuicTests(unittest.TestCase):
         )
         guest.execute.assert_called_once()
 
+    def test_tuic_v23_moves_private_drop_policy_to_security_section(self):
+        self.assertFalse(tuic.uses_private_drop_policy("v1.9.9"))
+        self.assertTrue(tuic.uses_private_drop_policy("v2.0.0"))
+        self.assertTrue(tuic.uses_private_drop_policy("v2.3.1"))
+        case = dict(reference.cases(["tuic"])[0], backend="tuic")
+        origins = ("192.168.65.2", "192.168.65.3")
+        guest = SimpleNamespace(
+            ipv4="192.168.65.4",
+            guest=SimpleNamespace(role="protocol-peer", record={"network_mode": "nat"}),
+            execute=Mock(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            commands = tuic.configure(
+                [case],
+                root,
+                origins[0],
+                "b" * 64,
+                guest,
+                allowed_origin_ips=origins,
+                mac_udp_destinations=64,
+                release="v2.3.1",
+            )
+            config = json.loads((root / commands[0]["argv"][-1][6:]).read_text())
+        self.assertEqual(
+            config["security"], {"drop_private": False, "drop_loopback": True}
+        )
+        self.assertNotIn("experimental", config)
+        guest.execute.assert_called_once()
+
     def test_latest_stable_excludes_development_and_orders_versions_numerically(self):
         releases = [
             release("v2.0.0-dev7"),

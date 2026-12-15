@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from container_benchmark import mac_full_inputs as subject
-from container_benchmark.mac_full_plan import manifest_for_profile
+from container_benchmark.mac_full_plan import LINUX_PATHS, manifest_for_profile
 from container_benchmark.pressure_catalog import Profile, catalogue
 
 
@@ -179,6 +179,24 @@ class MacFullInputPreparationTests(unittest.TestCase):
         options.update(overrides)
         root = self.base / ("inputs-" + mode)
         return root, subject.prepare(root, self.base, profile, mode, **options)
+
+    def test_linux_and_openwrt_freeze_the_same_cli_route_before_launch(self):
+        configs = []
+        for path, mode in zip(LINUX_PATHS, ("js", "mixed"), strict=True):
+            root, _ = self.prepare(
+                mode=mode,
+                packet_path=path,
+                linux_dns_source_ipv4="192.168.64.1",
+                dns_upstream=("192.168.64.2", 24004),
+            )
+            config = json.loads((root / "core-config.json").read_text())["config"]
+            self.assertNotIn("file-descriptor", config["tun"])
+            self.assertTrue(config["tun"]["auto-route"])
+            self.assertTrue(config["tun"]["auto-detect-interface"])
+            self.assertEqual(config["tun"]["include-interface"], ["ow-lan"])
+            self.assertEqual(config["dns"]["fake-ip-range"], "198.19.254.1/29")
+            configs.append(config["tun"])
+        self.assertEqual(*configs)
 
     def test_two_phase_scripts_cover_business_bodies_without_changing_ack(self):
         for mode in ("js", "mixed"):

@@ -517,7 +517,7 @@ def guest(root):
             finally:
                 record["tun"] = tun.record()
                 save(output, report)
-            from .h3_pressure import validate_tun_result
+            from ..tun_workload import validate_tun_result
 
             validate_tun_result(record)
             record["status"] = "PASS"

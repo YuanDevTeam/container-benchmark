@@ -25,8 +25,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ..server_vm import watch_server_files
-from ..server_vm_source import interop_source
 from . import icmp_echo_wire as wire
 from . import mihomo_interop as reference
 from .mihomo_lab import (
@@ -917,8 +915,8 @@ def run(source, binary, output, *, profile="poc"):
                     "run_id": session.run_id,
                     "origin4": origin.ipv4,
                     "origin6": origin.ipv6,
-                    "consumer4": interop_source(consumer, origin, report),
-                    "consumer6": interop_source(consumer, origin, report, family=6),
+                    "consumer4": consumer.ipv4,
+                    "consumer6": consumer.ipv6,
                 }
                 for version in (4, 6):
                     for role in ("origin", "consumer"):
@@ -941,12 +939,6 @@ def run(source, binary, output, *, profile="poc"):
                     # One host worker only waits for passive origin capture;
                     # no host socket, server, or untracked nohup process exists.
                     with (
-                        watch_server_files(
-                            origin,
-                            f"{directory.name}/progress.json",
-                            f"{directory.name}/ready.json",
-                            push=(f"{directory.name}/stop-origin",),
-                        ),
                         ThreadPoolExecutor(max_workers=1) as pool,
                     ):
                         capture = pool.submit(

@@ -10,13 +10,16 @@ from container_benchmark import mac_full_campaign
 from container_benchmark.mac_full_campaign import Campaign
 from container_benchmark.mac_full_plan import (
     BUILD_IDENTITY_FIELDS,
+    WINDOWS_PACKET_PATH,
     WORKLOAD_VERSION,
     build_plan,
     digest,
     scope_digest,
 )
-from container_benchmark.pressure_catalog import Profile
+from container_benchmark.pressure_catalog import catalogue
 
+PROXY = "vless-xhttp-reality"
+PROXY_JS = f"{PROXY}::js"
 SOURCE = {"core": {"commit": "a" * 40}, "benchmark": {"commit": "b" * 40}}
 
 CONFIGURATION = {
@@ -60,9 +63,10 @@ def synthetic_assessment(manifest, passed=True):
     }
 
 
-def simple_plan():
-    profile = Profile("direct", "direct", modes=("tcp",))
-    return build_plan([profile]), {"direct": profile}
+def sample_plan(*names):
+    profiles = catalogue()
+    selected = {name: profiles[name] for name in names}
+    return build_plan(selected.values()), selected
 
 
 class SyntheticRuntime:
@@ -132,15 +136,9 @@ def run(owner, runtime, profiles, **options):
     )
 
 
-def main_phase_plan():
-    direct = Profile("direct", "direct", modes=("tcp",))
-    proxy = Profile("synthetic-main", "custom", {"protocol": "vless"}, modes=("tcp",))
-    return build_plan([direct, proxy]), {row.name: row for row in (direct, proxy)}
-
-
 class MacFullCampaignTests(unittest.TestCase):
     def test_p0_uses_both_actual_diagnostic_gates_before_any_formal_window(self):
-        plan, profiles = simple_plan()
+        plan, profiles = sample_plan("direct")
         owner = campaign(plan)
         runtime = SyntheticRuntime(plan, p0=False)
         result = run(owner, runtime, profiles)
@@ -152,7 +150,7 @@ class MacFullCampaignTests(unittest.TestCase):
         self.assertFalse(owner.ledger.state["primaryMeasurements"])
 
     def test_resume_finishes_main_measurements_before_valid_failure_retests(self):
-        plan, profiles = main_phase_plan()
+        plan, profiles = sample_plan("direct", PROXY)
         owner = campaign(plan)
         base = SyntheticRuntime(plan)
         reports = []
@@ -183,8 +181,8 @@ class MacFullCampaignTests(unittest.TestCase):
                 for profile, mode, preflight, _ in recovery.calls
             ],
             [
-                ("synthetic-main", "js", False),
-                ("synthetic-main", "mixed", False),
+                (PROXY, "js", False),
+                (PROXY, "mixed", False),
                 ("direct", "mixed", False),
             ],
         )
@@ -222,7 +220,7 @@ class MacFullCampaignTests(unittest.TestCase):
         self.assertEqual(final["status"], "ROUND_PASSED")
 
     def test_failure_is_preserved_and_resume_runs_only_exact_failed_mode(self):
-        plan, profiles = simple_plan()
+        plan, profiles = sample_plan("direct")
         owner = campaign(plan)
         runtime = SyntheticRuntime(plan, failed={"direct::js"})
         exported = []
@@ -253,7 +251,7 @@ class MacFullCampaignTests(unittest.TestCase):
         self.assertTrue(final["finalQualification"]["qualified"])
 
     def test_source_change_during_window_retains_report_and_aborts_before_pass(self):
-        plan, profiles = simple_plan()
+        plan, profiles = sample_plan("direct")
         owner = campaign(plan)
         changed = [False]
         runtime = SyntheticRuntime(plan, callback=lambda: changed.__setitem__(0, True))
@@ -295,7 +293,7 @@ class CandidateCompletionTests(unittest.TestCase):
     TARGETS = ["direct::js", "direct::mixed"]
 
     def prepared_candidate(self):
-        plan, profiles = main_phase_plan()
+        plan, profiles = sample_plan("direct", PROXY)
         owner = campaign(plan)
         retained = {}
 
@@ -304,7 +302,7 @@ class CandidateCompletionTests(unittest.TestCase):
 
         run(
             owner,
-            IndexedSyntheticRuntime(plan, failed={"synthetic-main::js"}),
+            IndexedSyntheticRuntime(plan, failed={PROXY_JS}),
             profiles,
             report_writer=persist,
         )
@@ -341,7 +339,7 @@ class CandidateCompletionTests(unittest.TestCase):
             )
         self.assertFalse(measured["pendingCleanup"])
         self.assertFalse(measured["ledger"]["pendingRegression"])
-        self.assertIn("synthetic-main::js", measured["ledger"]["optimizationTasks"])
+        self.assertIn(PROXY_JS, measured["ledger"]["optimizationTasks"])
         self.assertEqual(
             measured["ledger"]["candidates"][-1]["requiredRegression"], self.TARGETS
         )
@@ -397,7 +395,7 @@ class CandidateCompletionTests(unittest.TestCase):
         )
 
     def empty_regression_candidate(self):
-        plan, _ = simple_plan()
+        plan, _ = sample_plan("direct")
         owner = Campaign(
             plan,
             build_identity="build-a",
@@ -499,10 +497,8 @@ class CandidateCompletionTests(unittest.TestCase):
             self.apply(owner, report)
 
     def test_fully_unsupported_windows_round_cannot_supply_candidate_credit(self):
-        from container_benchmark.windows_uwp_plan import build_windows_plan
-
         owner = Campaign(
-            build_windows_plan(),
+            build_plan(packet_path=WINDOWS_PACKET_PATH),
             build_identity="build-b",
             source_freeze=SOURCE,
             run_configuration=CONFIGURATION,
@@ -545,21 +541,12 @@ class CandidateCompletionTests(unittest.TestCase):
                 source=Path("/synthetic-core"),
                 runtime_options={},
                 source_probe=lambda: deepcopy(owner.source_freeze),
-                selected_window_ids=["synthetic-main::js"],
+                selected_window_ids=[PROXY_JS],
             )
-        self.assertEqual(
-            control.candidates.policy(control.ledger.windows["synthetic-main::js"])[
-                "optimizationCandidateCount"
-            ],
-            1,
-        )
+        policy = control.candidates.policy(control.ledger.windows[PROXY_JS])
+        self.assertEqual(policy["optimizationCandidateCount"], 1)
         report = self.review(owner)
-        error = None
-        try:
-            result = self.apply(owner, report)
-        except ValueError as problem:
-            error = problem
-        self.assertIsNone(error, "complete-candidate must explicitly end attribution")
+        result = self.apply(owner, report)
         self.assertFalse(result["candidateCreditGranted"])
         self.assertFalse(result["sourceImpactQualificationGranted"])
         after = owner.snapshot()
@@ -597,22 +584,16 @@ class CandidateCompletionTests(unittest.TestCase):
                 source=Path("/synthetic-core"),
                 runtime_options={},
                 source_probe=lambda: deepcopy(owner.source_freeze),
-                selected_window_ids=["synthetic-main::js"],
+                selected_window_ids=[PROXY_JS],
             )
-        stable_assessment = stable["ledger"]["currentPasses"]["synthetic-main::js"][
-            "assessment"
-        ]
+        stable_assessment = stable["ledger"]["currentPasses"][PROXY_JS]["assessment"]
         self.assertTrue(stable_assessment["accepted"])
         self.assertTrue(stable_assessment["measurementComplete"])
         for key in ("input", "lifecycle", "cleanup"):
             self.assertEqual(stable_assessment["gates"][key]["status"], "PASS")
         self.assertEqual(restored.candidates.snapshot(), unchanged_candidates)
-        self.assertEqual(
-            restored.candidates.policy(restored.ledger.windows["synthetic-main::js"])[
-                "optimizationCandidateCount"
-            ],
-            0,
-        )
+        policy = restored.candidates.policy(restored.ledger.windows[PROXY_JS])
+        self.assertEqual(policy["optimizationCandidateCount"], 0)
 
     def test_completion_rejects_wrong_tampered_stale_or_unreviewed_report(self):
         owner, _, _ = self.prepared_candidate()
@@ -630,7 +611,7 @@ class CandidateCompletionTests(unittest.TestCase):
             {"activeCandidateSHA256": "f" * 64},
             {"candidateTransitionSHA256": "f" * 64},
             {"finishedTargetWindowIDs": []},
-            {"finishedTargetWindowIDs": self.TARGETS + ["synthetic-main::js"]},
+            {"finishedTargetWindowIDs": self.TARGETS + [PROXY_JS]},
             {"finishedTargetReports": []},
             {"ownerReviewed": 1},
             {"schemaVersion": True},

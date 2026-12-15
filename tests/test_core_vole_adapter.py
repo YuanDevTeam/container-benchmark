@@ -1,4 +1,4 @@
-"""All pressure and comparison configurations are fixed to complete CN rules."""
+"""Production CLI builds use the selected source and isolated native cache."""
 
 import hashlib
 import json
@@ -18,110 +18,6 @@ from container_benchmark import linux_builder
 class VoleAdapterTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.assets = self.root / "assets"
-        self.assets.mkdir()
-        for kind in ("geosite", "geoip"):
-            (self.assets / f"{kind}.dat").write_bytes(kind.encode())
-        self.origins = [
-            SimpleNamespace(ipv4="192.0.2.2"),
-            SimpleNamespace(ipv4="192.0.2.3"),
-        ]
-        self.witnesses = {"domain_positive": "example.cn"}
-
-    def configure(self):
-        result = vole.configure(
-            self.root / "vole",
-            self.assets,
-            self.witnesses,
-            self.origins,
-            self.origins[1],
-            SimpleNamespace(fd=11, device="tun0"),
-        )
-        return json.loads(result["config"].read_text())
-
-    def test_normal_cli_declares_and_inherits_the_host_owned_raw_ip_fd(self):
-        root = self.root / "vole"
-        result = vole.configure(
-            root,
-            self.assets,
-            self.witnesses,
-            self.origins,
-            self.origins[1],
-            SimpleNamespace(fd=11, device="tun0"),
-        )
-        config = json.loads(result["config"].read_text())
-        self.assertEqual(config["external-controller"], "127.0.0.1:9090")
-        self.assertFalse(config["geo-auto-update"])
-        self.assertEqual(
-            config["tun"],
-            {
-                "enable": True,
-                "file-descriptor": 11,
-                "device": "tun0",
-                "mtu": 1500,
-                "dns-hijack": ["198.18.0.1:53"],
-                "udp-timeout": 60,
-            },
-        )
-        self.assertEqual(
-            result["argv"],
-            [
-                str(root / "artifacts/vole"),
-                "-d",
-                str(root / "data"),
-                "-f",
-                str(root / "config.json"),
-            ],
-        )
-        self.assertEqual(result["pass_fds"], (11,))
-        self.assertFalse((root / "requests.jsonl").exists())
-        for name in ("geosite.dat", "geoip.dat"):
-            copied = root / "data/geodata" / name
-            self.assertFalse(copied.is_symlink())
-            self.assertEqual(copied.read_bytes(), (self.assets / name).read_bytes())
-
-    def test_comparison_remains_cn_only_without_extra_selectors(self):
-        config = self.configure()
-        self.assertNotIn("nameserver-policy", config["dns"])
-        self.assertEqual(
-            config["rules"],
-            [
-                "GEOSITE,cn,DIRECT",
-                "DOMAIN,example.cn,REJECT",
-                "GEOIP,cn,REJECT",
-                "IP-CIDR,192.0.2.2/32,DIRECT,no-resolve",
-                "IP-CIDR,192.0.2.3/32,DIRECT,no-resolve",
-                "MATCH,blocked",
-            ],
-        )
-
-    def test_private_geodata_writes_do_not_modify_frozen_assets(self):
-        self.configure()
-        for name in ("geosite.dat", "geoip.dat"):
-            with self.subTest(name=name):
-                source = self.assets / name
-                original = source.read_bytes()
-                (self.root / "vole/data/geodata" / name).write_bytes(b"runtime data")
-                self.assertEqual(source.read_bytes(), original)
-
-    def test_extra_witness_categories_never_change_the_cn_workload(self):
-        self.witnesses.update(
-            geosite_codes=["cn", "google", "!cn", "google@ads"],
-            geoip_codes=["cn", "us", "!cn"],
-        )
-        config = self.configure()
-        self.assertNotIn("nameserver-policy", config["dns"])
-        self.assertEqual(
-            config["rules"],
-            [
-                "GEOSITE,cn,DIRECT",
-                "DOMAIN,example.cn,REJECT",
-                "GEOIP,cn,REJECT",
-                "IP-CIDR,192.0.2.2/32,DIRECT,no-resolve",
-                "IP-CIDR,192.0.2.3/32,DIRECT,no-resolve",
-                "MATCH,blocked",
-            ],
-        )
 
     def prepare_build(self):
         root = self.root / "build"
@@ -192,36 +88,6 @@ class VoleAdapterTest(unittest.TestCase):
         binary.write_bytes(original[:20] + b"other executable")
         with self.assertRaisesRegex(ValueError, "build identity"):
             vole.build(guest, root)
-
-    def test_explicit_cli_reuses_frozen_binary_without_claiming_build_provenance(self):
-        root, guest = self.prepare_build()
-        selected = self.root / "selected-cli"
-        selected.write_bytes((root / "artifacts/vole").read_bytes())
-        with patch.object(vole, "source_identity", return_value={"commit": "selected"}):
-            identity = vole.use_binary(guest, root, selected)
-        guest.execute.assert_called_once_with(
-            ["/run/benchmark/artifacts/vole", "-v"],
-            root / "vole-version.log",
-            timeout=30,
-        )
-        self.assertEqual(
-            identity["binary_sha256"], hashlib.sha256(selected.read_bytes()).hexdigest()
-        )
-        self.assertEqual(identity["selected_source"], {"commit": "selected"})
-        self.assertEqual(
-            identity["build_provenance"], "external build evidence required"
-        )
-        self.assertNotIn("features", identity)
-        self.assertNotIn("library_sha256", identity)
-        if os.name != "nt":
-            self.assertEqual((root / "artifacts/vole").stat().st_mode & 0o777, 0o755)
-
-    def test_explicit_cli_cannot_bypass_native_elf_check(self):
-        root, guest = self.prepare_build()
-        selected = self.root / "selected-cli"
-        selected.write_bytes(b"not a native CLI")
-        with self.assertRaisesRegex(ValueError, "native Linux .* ELF"):
-            vole.use_binary(guest, root, selected)
 
     def test_guest_prepares_source_dependencies_for_the_same_normal_cargo_build(self):
         root, guest = self.prepare_build()

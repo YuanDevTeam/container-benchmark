@@ -22,28 +22,33 @@ class MacFullPlanTests(unittest.TestCase):
                 "udpCapableIncludingDirect": 168,
                 "tcpOnly": 7,
                 "physicalPrimaryWindows": 350,
-                "groups": 27,
-                "executionRounds": 6,
+                "groups": 37,
+                "executionRounds": 15,
                 "visionCoverageAliases": 16,
             },
         )
+        windows = plan["windows"]
+        identifiers = [row["windowID"] for row in windows]
+        self.assertEqual(len(identifiers), len(set(identifiers)))
         self.assertEqual(
-            [len(row["groupIDs"]) for row in plan["rounds"]], [5, 5, 5, 5, 5, 2]
+            identifiers,
+            [
+                f"{name}::{mode}"
+                for group in plan["groups"]
+                for name in group["profileIDs"]
+                for mode in ("js", "mixed")
+            ],
         )
         self.assertEqual(
-            [len(row["windowIDs"]) for row in plan["rounds"]], [82, 100, 42, 68, 52, 6]
+            identifiers[:4],
+            [
+                "direct::js",
+                "direct::mixed",
+                "vless-xhttp-reality::js",
+                "vless-xhttp-reality::mixed",
+            ],
         )
-        vless_groups = [
-            group for group in plan["groups"] if group["protocolFamily"] == "vless"
-        ]
-        self.assertEqual(vless_groups, plan["groups"][1 : 1 + len(vless_groups)])
-        self.assertEqual(vless_groups[-1]["profileIDs"], ["vless-xray-xhttp-h3-smux"])
-        for group in plan["groups"]:
-            self.assertLessEqual(len(group["profileIDs"]), 10)
-        identifiers = [row["windowID"] for row in plan["windows"]]
-        self.assertEqual(len(set(identifiers)), 350)
-        self.assertEqual(identifiers[:2], ["direct::js", "direct::mixed"])
-        self.assertEqual({row["packetPath"] for row in plan["windows"]}, {PACKET_PATH})
+        self.assertEqual({row["packetPath"] for row in windows}, {PACKET_PATH})
 
     def test_modified_quota_or_processing_cannot_keep_workload_version(self):
         manifest = build_plan([catalogue()["direct"]])["windows"][0]

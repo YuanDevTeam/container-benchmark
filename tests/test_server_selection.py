@@ -7,7 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from container_benchmark import pressure_batch
 from container_benchmark.interop import mihomo_interop as interop
 from container_benchmark.pressure_catalog import catalogue, exclusions
 from container_benchmark.pressure_peers import PeerLab
@@ -110,7 +109,6 @@ class ServerSelectionTests(unittest.TestCase):
             for action in (
                 lambda: owner.configure(invalid),
                 lambda: owner.serving(invalid).__enter__(),
-                lambda: pressure_batch.serving(owner, [invalid]).__enter__(),
                 lambda: interop._configure_peer(
                     "xray", [{"protocol": "vless"}], root, guest, "pin", guest
                 ),

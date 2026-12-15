@@ -22,7 +22,6 @@ from ..container_backend import ensure_runtime
 from ..container_resources import MEMORY_BYTES
 from ..paths import FIXTURE_ROOT as BENCHMARK_FIXTURE_ROOT
 from ..server_selection import selection as select_peer
-from ..server_vm import watch_server_files
 from .mihomo_lab import save, sha256
 
 FIXTURE_ROOT = BENCHMARK_FIXTURE_ROOT / "interop"
@@ -1002,18 +1001,17 @@ def _start_domain_dns(origin, root, selected):
         root / "domain-dns-launch.log",
         timeout=15,
     )
-    with watch_server_files(origin, "domain-dns.ready"):
-        deadline = time.monotonic() + 15
-        while not ready.is_file():
-            if time.monotonic() >= deadline:
-                raise TimeoutError("controlled domain DNS did not bind its UDP socket")
-            time.sleep(0.05)
+    deadline = time.monotonic() + 15
+    while not ready.is_file():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("controlled domain DNS did not bind its UDP socket")
+        time.sleep(0.05)
     return f"{origin.ipv4}:24004"
 
 
 @contextlib.contextmanager
 def _ss_plugin_peer(peer, root, report, backend):
-    """Use the existing joined supervisor before the peer VM can be removed."""
+    """Use the existing joined supervisor before the peer container can be removed."""
     command = [
         "env",
         "PYTHONPATH=/benchmark/src",
@@ -1159,9 +1157,6 @@ def _run_backend(session, image, backend, selected, pin, report):
             ):
                 _wait_tcp(origin.ipv4, 24501)
             _phase(report, backend + "-peer-readiness")
-            stack.enter_context(
-                watch_server_files(peer, "peer/ready", "peer/status.json")
-            )
             if ss_plugin_namespace:
                 stack.enter_context(_ss_plugin_peer(peer, root, report, backend))
             else:

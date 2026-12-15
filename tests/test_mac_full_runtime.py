@@ -6,9 +6,9 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, call, patch, sentinel
 
-from container_benchmark import mac_full_peer, server_vm_files, windows_uwp_compound
 from container_benchmark import mac_full_runtime as subject
-from container_benchmark.server_vm import ServerGuest
+from container_benchmark import windows_uwp_compound
+from container_benchmark.mac_full_plan import LINUX_PACKET_PATH
 
 
 class StopAfterOneSample:
@@ -224,88 +224,6 @@ def attach_without_files(record, manifest, *, actual_sends=False):
 
 
 class MacFullRuntimeOwnerTests(unittest.TestCase):
-    def test_native_window_uploads_each_role_only_its_workspace_paths(self):
-        origins = {
-            branch: {
-                f"inputs/origins/{branch}.json",
-                f"origin-owner-{branch}/peer-processes.json",
-                "artifacts/mac-full-origin",
-                "inputs/tls/origin-leaf.pem",
-                "inputs/tls/origin-leaf.key",
-            }
-            for branch in ("hit", "miss")
-        }
-        origins["hit"].add("inputs/dns-origin.json")
-        peer = {
-            "pressure-peers/artifacts/xray",
-            "pressure-peers/host-names.json",
-            "pressure-peers/profiles/exact/artifacts/xray",
-            "pressure-peers/profiles/exact/peer-processes.json",
-            "pressure-peers/profiles/exact/peer/identity-request.json",
-        }
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "window"
-            for name in (
-                peer
-                | set.union(*origins.values())
-                | {
-                    "artifacts/xray",
-                    "inputs/geodata/geoip.dat",
-                    "inputs/manifest.json",
-                    "inputs/tls/ca.key",
-                    "peer-core-files/client.key",
-                }
-            ):
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"synthetic fixture")
-            guests = {
-                branch: subject.Origin(root, None, branch, {}).guest
-                for branch in origins
-            }
-            guests["peer"] = ServerGuest(
-                root,
-                None,
-                role="protocol-peer",
-                upload_paths=mac_full_peer.PEER_UPLOAD_PATHS,
-            )
-            for branch, guest in guests.items():
-                with self.subTest(role=branch):
-                    guest.staging.mkdir(parents=True)
-                    remote = Path(directory) / branch
-                    remote.mkdir()
-                    with (
-                        patch.object(
-                            guest,
-                            "_upload",
-                            side_effect=lambda archive, _, target=remote: (
-                                server_vm_files.unpack(target, archive)
-                            ),
-                        ) as upload,
-                        patch.object(guest, "_manage") as manage,
-                    ):
-                        guest._push()
-                        installed = {
-                            str(path.relative_to(remote))
-                            for path in remote.rglob("*")
-                            if path.is_file()
-                        }
-                        self.assertEqual(installed, origins.get(branch, peer))
-                        # Pulling an extra result must never turn it into a delete.
-                        receipt = "remote-only-lifecycle.json"
-                        (remote / receipt).write_text("sealed")
-                        guest._local_files[receipt] = server_vm_files.stamp(
-                            remote / receipt
-                        )
-                        guest._push()
-                        self.assertTrue((remote / receipt).is_file())
-                    upload.assert_called_once()
-                    manage.assert_called_once_with("import", timeout=180)
-                    self.assertEqual(guest.record["workspaceUpload"]["archives"], 1)
-                    self.assertGreater(
-                        guest.record["workspaceUpload"]["archiveBytes"], 0
-                    )
-
     def test_origin_stop_failure_still_exits_exact_guest_with_original_exception(self):
         guest = MagicMock()
         guest.record = {"joined": False}
@@ -313,7 +231,7 @@ class MacFullRuntimeOwnerTests(unittest.TestCase):
             joined=True
         )
         with (
-            patch.object(subject, "ServerGuest", return_value=guest) as create,
+            patch.object(subject, "LinuxGuest", return_value=guest) as create,
             patch.object(subject.Path, "is_file", return_value=False),
         ):
             origin = subject.Origin("/owned/scratch", sentinel.image, "miss", {})
@@ -490,6 +408,7 @@ class ReferenceGuestCleanupTests(unittest.TestCase):
                 guest.__enter__.side_effect = ValueError("preflight rejected")
                 record = {"build": {"record": {}}}
                 manifest = {
+                    "path": LINUX_PACKET_PATH,
                     "origins": [{"cnBranch": "hit", "ipv4": "192.0.2.1"}],
                     "compound": {"dnsServerPort": 24004},
                 }
@@ -507,7 +426,7 @@ class ReferenceGuestCleanupTests(unittest.TestCase):
 
 
 class PrivateCleanupTests(unittest.TestCase):
-    def test_conclusion_failure_or_live_vm_preserves_private_material(self):
+    def test_conclusion_failure_or_live_container_preserves_private_material(self):
         for condition in (
             "live-ne",
             "live-vm",

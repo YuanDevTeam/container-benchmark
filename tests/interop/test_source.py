@@ -8,9 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from container_benchmark import cli, core_vole_adapter
+from container_benchmark import core_vole_adapter
 from container_benchmark import guest_architecture as arch
 from container_benchmark.interop import mihomo_interop as interop
 from container_benchmark.interop import mihomo_lab as lab
@@ -149,14 +149,11 @@ class SourceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsupported interop"):
                 lab.Guest(session, "prepared", "peer", capabilities=("SYS_MODULE",))
 
-    def test_interop_uses_vm_for_servers_and_container_for_clients(self):
+    def test_interop_registers_all_guest_roles_and_rejects_unknown_roles(self):
         session = SimpleNamespace(work=Path("/owned"), run_id="offline", guests=[])
         capabilities = ("NET_ADMIN", "NET_RAW")
         drop_capabilities = ("SYS_ADMIN",)
-        with (
-            patch("container_benchmark.server_vm.ServerGuest") as vm,
-            patch.object(lab, "command") as command,
-        ):
+        with patch.object(lab, "command") as command:
             peer = lab.Guest(
                 session,
                 "prepared",
@@ -164,25 +161,14 @@ class SourceTests(unittest.TestCase):
                 capabilities=capabilities,
                 drop_capabilities=drop_capabilities,
             )
-            vm.assert_called_once_with(
-                session.work,
-                "prepared",
-                role="icmp-peer",
-                cache=None,
-                layout="interop",
-                session=session,
-                capabilities=capabilities,
-                drop_capabilities=drop_capabilities,
-            )
-            self.assertIs(peer, vm.return_value)
-            vm.reset_mock()
+            self.assertEqual(peer.capabilities, capabilities)
+            self.assertEqual(peer.drop_capabilities, drop_capabilities)
             client = lab.Guest(session, "prepared", "tuic-consumer")
             builder = lab.Guest(session, "prepared", "builder", source=True)
             with self.assertRaisesRegex(ValueError, "unsupported interop guest role"):
                 lab.Guest(session, "prepared", "unclassified")
             with self.assertRaisesRegex(ValueError, "source is only available"):
                 lab.Guest(session, "prepared", "origin", source=True)
-            vm.assert_not_called()
             command.assert_not_called()
         self.assertEqual(session.guests, [peer, client, builder])
 
@@ -510,13 +496,6 @@ class SourceTests(unittest.TestCase):
                 )
             self.assertEqual(os.environ["BENCHMARK_INTEROP_WORK"], "/previous")
             self.assertFalse(session.work.exists())
-
-    def test_stress_dispatch_keeps_shared_signal_and_error_handling(self):
-        with patch(
-            "container_benchmark.core_comparison.main", new=Mock(return_value=0)
-        ) as run:
-            self.assertEqual(cli.main(["stress", "--source", "vole=/explicit"]), 0)
-        run.assert_called_once_with(["--source", "vole=/explicit"], stress=True)
 
 
 if __name__ == "__main__":

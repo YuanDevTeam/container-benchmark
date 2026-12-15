@@ -14,8 +14,8 @@ from pathlib import Path
 
 from .inputs import save
 from .mac_full_acceptance import (
-    WINDOWS_THROUGHPUT_ONLY_CANDIDATES,
-    WINDOWS_THROUGHPUT_ONLY_POLICY,
+    THROUGHPUT_ONLY_CANDIDATES,
+    THROUGHPUT_ONLY_POLICY,
     assess_window,
 )
 from .mac_full_checkpoint import (
@@ -303,7 +303,7 @@ class Campaign:
         passed = state["currentPasses"].get(target, {})
         build = state["currentBuildIdentity"]
         if (
-            self.ledger.plan.get("scheduleVersion") != "windows-v3"
+            self.ledger.plan.get("scheduleVersion") != "matrix-v1"
             or target != prior.get("targetWindowID")
             or prior["candidateBuildIdentity"] != build
             or passed.get("buildIdentity") != build
@@ -340,7 +340,7 @@ class Campaign:
         state = self.ledger.state
         if (
             not self.active_candidate
-            or self.ledger.plan.get("scheduleVersion") != "windows-v3"
+            or self.ledger.plan.get("scheduleVersion") != "matrix-v1"
         ):
             return None
         prior = state["candidates"][-1]
@@ -448,7 +448,7 @@ class Campaign:
                     "focused repair needs the first failed regression "
                     "and an unaffected passing parent target"
                 )
-        if self.ledger.plan.get("scheduleVersion") == "windows-v3":
+        if self.ledger.plan.get("scheduleVersion") == "matrix-v1":
             first = next(
                 (
                     key
@@ -497,7 +497,7 @@ class Campaign:
                 reference = _mapping(measured.get("reference"))
                 if (
                     target_window_id == identifier
-                    and self.ledger.plan.get("scheduleVersion") == "windows-v3"
+                    and self.ledger.plan.get("scheduleVersion") == "matrix-v1"
                     and not policy["limitReached"]
                     and last.get("accepted") is False
                     and measured.get("measurementComplete") is True
@@ -508,9 +508,8 @@ class Campaign:
                     and reference.get("usable") is True
                     and (
                         policy["optimizationCandidateCount"]
-                        < WINDOWS_THROUGHPUT_ONLY_CANDIDATES
-                        or reference.get("relativePolicy")
-                        == WINDOWS_THROUGHPUT_ONLY_POLICY
+                        < THROUGHPUT_ONLY_CANDIDATES
+                        or reference.get("relativePolicy") == THROUGHPUT_ONLY_POLICY
                     )
                     and is_sha256(last.get("reportSHA256"))
                 ):
@@ -564,7 +563,7 @@ class Campaign:
         state = self.ledger.state
         round_number = state["executionRound"]
         applicable = self.ledger._applicable_round_windows(platform_unsupported)
-        windows_bounded = self.ledger.plan.get("scheduleVersion") == "windows-v3" and (
+        windows_bounded = self.ledger.plan.get("scheduleVersion") == "matrix-v1" and (
             "affectedWindowIDs" in transition
             or transition.get("sharedPathChange") is False
         )
@@ -728,7 +727,7 @@ class Campaign:
         if focus is not None:
             state = self.ledger.state
             if (
-                self.ledger.plan.get("scheduleVersion") != "windows-v3"
+                self.ledger.plan.get("scheduleVersion") != "matrix-v1"
                 or focus not in transition.get("affectedWindowIDs", [])
                 or (
                     focus
@@ -1023,7 +1022,7 @@ class Campaign:
         ):
             raise ValueError("explicit windows require unique nonempty exact IDs")
         selected = set(identifiers)
-        active = self.ledger.plan["rounds"][self.ledger.state["executionRound"] - 1]
+        active = self.ledger._round()
         if not selected <= set(active["windowIDs"]):
             raise ValueError("explicit windows must belong to the current round")
         if any(
@@ -1126,7 +1125,7 @@ class Campaign:
             return self._persist(checkpoint_writer, status="SOURCE_CHANGED")
         if advance_round:
             self.ledger.start_next_round()
-        active = self.ledger.plan["rounds"][self.ledger.state["executionRound"] - 1]
+        active = self.ledger._round()
         if len(active["groupIDs"]) > 5:
             raise ValueError("one invocation cannot exceed five serial groups")
         pending = list(self.ledger.state["pendingRegression"])
@@ -1401,26 +1400,15 @@ def main(argv=None):
     parser.add_argument("--packet-path")
     parser.add_argument("--platform-unsupported", nargs="*", default=())
     args = parser.parse_args(argv)
-    from .mac_full_plan import ANDROID_PACKET_PATH, PACKET_PATH, WINDOWS_PACKET_PATH
+    from .mac_full_plan import ACCEPTANCE_SCOPES, PACKET_PATH
     from .pressure_catalog import catalogue
 
     packet_path = args.packet_path or PACKET_PATH
-    if packet_path not in (PACKET_PATH, WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH):
+    if packet_path not in ACCEPTANCE_SCOPES:
         parser.error(f"unsupported packet path {packet_path!r}")
-    if packet_path == WINDOWS_PACKET_PATH and not args.profiles:
-        from .windows_uwp_plan import build_windows_plan
-
-        plan = build_windows_plan()
-    else:
-        profiles = catalogue()
-        selected = (
-            list(profiles.values())
-            if not args.profiles
-            else [profiles[name] for name in args.profiles]
-        )
-        if not any(profile.name == "direct" for profile in selected):
-            selected.insert(0, profiles["direct"])
-        plan = build_plan(selected, packet_path=packet_path)
+    profiles = catalogue()
+    selected = [profiles[n] for n in args.profiles] if args.profiles else None
+    plan = build_plan(selected, packet_path=packet_path)
     if args.list:
         print(
             json.dumps(

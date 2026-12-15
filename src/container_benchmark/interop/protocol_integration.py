@@ -185,7 +185,7 @@ def guest(root):
     """Both entry points use real TUNs and the same policy, except borrowed fd."""
     from container_benchmark.tun_workload import RealTunWorkload
 
-    from .h3_pressure import validate_tun_result
+    from ..tun_workload import validate_tun_result
 
     if sys.platform != "linux" or os.environ.get("VOLE_INTEROP_ISOLATED") != "1":
         raise RuntimeError("owned Linux protocol integration consumer required")

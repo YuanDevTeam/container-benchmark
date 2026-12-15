@@ -8,7 +8,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from container_benchmark.core_comparison import _check_sources
 from container_benchmark.inputs import (
     materialize_input_directory,
     materialize_readonly_input,
@@ -52,13 +51,6 @@ class SourceIdentityTests(unittest.TestCase):
         self.assertEqual(before["commit"], after["commit"])
         self.assertEqual(before["working_diff_sha256"], after["working_diff_sha256"])
         self.assertNotEqual(before["untracked_files"], after["untracked_files"])
-
-    def test_freeze_check_rejects_source_change(self):
-        before = source_identity(self.root)
-        _check_sources({"vole": self.root}, {"vole": before})
-        (self.root / "Cargo.lock").write_text("changed lock")
-        with self.assertRaisesRegex(RuntimeError, "selected source changed"):
-            _check_sources({"vole": self.root}, {"vole": before})
 
 
 class ReadonlyInputTest(unittest.TestCase):

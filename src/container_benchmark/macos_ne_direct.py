@@ -6,7 +6,6 @@ import argparse
 import base64
 import fcntl
 import hashlib
-import http.client
 import ipaddress
 import json
 import os
@@ -18,7 +17,7 @@ import socket
 import stat
 import subprocess
 import time
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, suppress
 from itertools import groupby
 from pathlib import Path
 
@@ -43,8 +42,6 @@ from .macos_ne_isolation import NetworkIsolation, _route_lookup
 from .paths import BENCHMARK_ROOT
 from .port_budget import validate_profile_ports
 from .pressure_catalog import catalogue
-from .processes import OwnedProcess
-from .server_vm import CONFIG_ENV, resolve_configuration
 
 PROFILE_NAME = "Vole macOS NE Benchmark"
 FIXTURE_CLIENT = "198.18.0.2"
@@ -101,8 +98,6 @@ def _build_record(record_path, core, *, generator):
         files = (
             (
                 "fixtures/native_load_generator",
-                "fixtures/mac_http",
-                "fixtures/mac_full_reference/src/udp_io.rs",
                 "src/container_benchmark/native_load_generator_build.py",
                 "src/container_benchmark/mac_full_linux_reference.py",
                 "src/container_benchmark/mac_http_h2_source.py",
@@ -151,14 +146,6 @@ def _build_record(record_path, core, *, generator):
     return record, binary
 
 
-def _origins(config):
-    network = config["direct"]
-    if network.get("kind") != "bind":
-        raise ValueError("macOS DIRECT requires two VM origin bindings")
-    rows = network["bind"]
-    return {key: row["ipv4"] for key, row in zip(("hit", "miss"), rows, strict=True)}
-
-
 def _server_artifacts(origin, peers, machine):
     origin = origin.resolve(strict=True)
     if not machine:
@@ -205,85 +192,6 @@ def _warm_origin_control_paths(manifest, physical, sources):
             connection.connect((address, int(port)))
 
 
-@contextmanager
-def _origin_clock_forwards(root, manifest, vm_config, record):
-    """Forward owned origin control endpoints over the verified SSH path."""
-    origins = {row["cnBranch"]: row for row in manifest["origins"]}
-    if set(origins) != {"hit", "miss"} or len(manifest["origins"]) != 2:
-        raise ValueError("clock forwarding requires two owned origins")
-    argv = [
-        "ssh",
-        "-T",
-        "-N",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "ControlPath=none",
-        "-o",
-        f"HostName={vm_config['management']['ipv4']}",
-    ]
-    loopbacks = {}
-    with ExitStack() as reservations:
-        for branch in ("hit", "miss"):
-            address, port = origins[branch]["controlAddress"].rsplit(":", 1)
-            if (
-                address != manifest["businessOriginIPv4"][branch]
-                or not 0 < int(port) <= 65535
-            ):
-                raise ValueError("clock forward does not match the owned origin")
-            reservation = reservations.enter_context(
-                socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            )
-            reservation.bind(("127.0.0.1", 0))
-            listen_at = f"127.0.0.1:{reservation.getsockname()[1]}"
-            loopbacks[branch] = listen_at
-            argv.extend(("-L", f"{listen_at}:{address}:{port}"))
-    argv.append(vm_config["ssh"])
-    record["path"] = (
-        "vm-shared-lan-ssh" if vm_config.get("sharedInterface") else "vm-host-only-ssh"
-    )
-    with OwnedProcess(argv, root / "clock-forward.log", record) as owner:
-        deadline = time.monotonic() + 8
-        for branch, endpoint in loopbacks.items():
-            while time.monotonic() < deadline:
-                owner.ensure_alive()
-                connection = http.client.HTTPConnection(endpoint, timeout=0.5)
-                try:
-                    connection.request(
-                        "GET",
-                        "/v1/clock",
-                        headers={
-                            "Authorization": "Bearer "
-                            + origins[branch]["controlToken"],
-                            "Connection": "close",
-                        },
-                    )
-                    response = connection.getresponse()
-                    if (
-                        response.status != 200
-                        or json.loads(response.read(4097)).get("run_id")
-                        != manifest["runID"]
-                    ):
-                        raise ValueError(
-                            "clock forward did not reach the expected origin"
-                        )
-                    break
-                except OSError:
-                    time.sleep(0.05)
-                finally:
-                    connection.close()
-            else:
-                raise TimeoutError("owned VM origin clock forward did not become ready")
-        record["ready"] = True
-        yield tuple(loopbacks.values())
-
-
 def _execute_generator(
     root,
     binary,
@@ -294,7 +202,6 @@ def _execute_generator(
     guard,
     baseline,
     record,
-    clock_boundaries=(),
     shaper=None,
 ):
     addresses = tuple(manifest["businessOriginIPv4"].values())
@@ -309,12 +216,6 @@ def _execute_generator(
         "--",
         *addresses,
     ]
-    if clock_boundaries:
-        shared_control = (
-            record.get("clockControl", {}).get("path") == "vm-shared-lan-ssh"
-        )
-        flag = "--origin-controls" if shared_control else "--clock-boundaries"
-        argv.extend((flag, *clock_boundaries))
     active_seconds = manifest.get("seconds", 60)
     deadline = time.monotonic() + 90 + active_seconds
     barrier_path = Path(manifest["measurementBarrierFile"])
@@ -543,7 +444,6 @@ def _run_tunnel(
     record,
     epochs,
     proxy=None,
-    clock_boundaries=(),
     *,
     hy2_hop_witness=False,
     shaper=None,
@@ -594,7 +494,6 @@ def _run_tunnel(
                 guard,
                 baseline,
                 record,
-                clock_boundaries,
                 shaper,
             )
     except BaseException as error:
@@ -753,7 +652,16 @@ def _weak_transport(root, manifest, origins, sources, peer):
 
 
 def run_window(
-    root, args, profile, mode, *, preflight, group_id, ne_build, generator_build, guard
+    root,
+    args,
+    profile,
+    mode,
+    *,
+    preflight,
+    group_id,
+    ne_build,
+    generator_build,
+    execution_round=None,
 ):
     root.mkdir(mode=0o700)
     platform_id = {
@@ -805,20 +713,15 @@ def run_window(
     try:
         record["candidatePorts"] = list(validate_profile_ports(profile))
         record["portPreflightBeforeResources"] = True
-        container_image = getattr(args, "apple_container_image", None)
+        container_image = args.apple_container_image
         peer_executables = (
             macos_ne_proxy.required_executables(
                 profile,
                 args.peer_artifact_inventory,
-                apple_container=container_image is not None,
             )
             if profile.name != "direct"
             else None
         )
-        physical_interface = args.physical_interface
-        if guard is not None:
-            baseline = guard.preflight()
-            record["isolation"]["before"] = baseline.receipt
         with ExitStack() as stack:
             origins = [
                 stack.enter_context(
@@ -827,15 +730,12 @@ def run_window(
                         container_image,
                         branch,
                         args.origin_record,
-                        **({"apple_container": True} if container_image else {}),
                         **({"kernel_manifest": weak_kernel} if weak_kernel else {}),
                     )
                 )
                 for branch in ("hit", "miss")
             ]
             addresses = {origin.branch: origin.guest.ipv4 for origin in origins}
-            if container_image is None and addresses != args.addresses:
-                raise ValueError("VM bindings changed before entering the test NE")
             record["origins"] = {origin.branch: origin.record for origin in origins}
             sources = {
                 branch: mac_full_runtime.route_source(address, 28201)
@@ -848,7 +748,6 @@ def run_window(
                         root,
                         profile,
                         tuple(origin.guest for origin in origins),
-                        vm_config=None if container_image else args.vm_network,
                         container_image=container_image,
                         peer_artifacts=args.peer_artifacts,
                         peer_artifact_inventory=args.peer_artifact_inventory,
@@ -862,10 +761,9 @@ def run_window(
                 if record["peer"]["candidatePorts"] != record["candidatePorts"]:
                     raise ValueError("live peer port scope differs from preflight")
                 record["proxyOriginSourceIPv4"] = peer["originSources"]
-            if container_image:
-                guard = _container_guard(addresses, sources, peer, record)
-                physical_interface = guard.interface
-                guard.preflight()
+            guard = _container_guard(addresses, sources, peer, record)
+            physical_interface = guard.interface
+            guard.preflight()
             with MacDNSRelay(
                 root / "dns-relay",
                 sources["hit"],
@@ -895,6 +793,7 @@ def run_window(
                     controller_port=controller_port,
                     preflight_only=preflight,
                     group_id=group_id,
+                    execution_round=execution_round,
                     native_hop_ack_witness=hy2_hop_witness,
                     weak_network=weak_kernel is not None,
                 )
@@ -903,21 +802,7 @@ def run_window(
                 for origin in origins:
                     origin.start(prepared, manifest)
                     origin.observe("before")
-                clock_boundaries = ()
-                managed = "management" in args.vm_network
-                if container_image or managed:
-                    _warm_origin_control_paths(manifest, physical_interface, sources)
-                if managed and (
-                    not preflight or args.vm_network.get("sharedInterface")
-                ):
-                    clock_boundaries = stack.enter_context(
-                        _origin_clock_forwards(
-                            root,
-                            manifest,
-                            args.vm_network,
-                            record.setdefault("clockControl", {}),
-                        )
-                    )
+                _warm_origin_control_paths(manifest, physical_interface, sources)
                 relay.start(manifest["runID"], manifest["compound"]["dnsNonce"])
                 verify_inputs(root / "inputs", prepared)
                 record["inputVerification"]["before"] = True
@@ -946,7 +831,6 @@ def run_window(
                         record,
                         args.provider_epochs,
                         peer,
-                        clock_boundaries,
                         hy2_hop_witness=hy2_hop_witness,
                         shaper=shaper,
                     )
@@ -1162,7 +1046,15 @@ def _invalid_window(summary):
     )
 
 
-def _run_queue(root, queue, summaries, execute, *, weak_conclusions=None):
+def _run_queue(
+    root,
+    queue,
+    summaries,
+    execute,
+    *,
+    weak_conclusions=None,
+    allow_http_retry=True,
+):
     weak_network = weak_conclusions is not None
     completed = {(row["preflight"], row["windowID"]) for row in summaries}
     current_round = None
@@ -1229,6 +1121,7 @@ def _run_queue(root, queue, summaries, execute, *, weak_conclusions=None):
                 return 1
             if (
                 weak_network
+                or not allow_http_retry
                 or first_attempt is not None
                 or not summary["httpPrematureTerminations"]
             ):
@@ -1241,7 +1134,7 @@ def _run_queue(root, queue, summaries, execute, *, weak_conclusions=None):
     )
 
 
-def main(argv=None):
+def main(argv=None, *, scheduled=None, weak_conclusions=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in (
         "source",
@@ -1253,12 +1146,8 @@ def main(argv=None):
         "assets",
     ):
         parser.add_argument("--" + arg, required=True, type=Path)
-    server = parser.add_mutually_exclusive_group(required=True)
-    server.add_argument("--vm-config", type=Path)
-    server.add_argument("--apple-container-image")
+    parser.add_argument("--apple-container-image", required=True)
     parser.add_argument("--revision", required=True)
-    parser.add_argument("--management-config", type=Path)
-    parser.add_argument("--physical-interface")
     parser.add_argument("--mode", choices=("js", "mixed"))
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--hy2-hop-witness", action="store_true")
@@ -1283,8 +1172,7 @@ def main(argv=None):
     weak_network = args.weak_kernel is not None
     if weak_network:
         if (
-            not args.apple_container_image
-            or args.preflight_only
+            args.preflight_only
             or args.hy2_hop_witness
             or args.reference_build
             or args.reference_image
@@ -1317,12 +1205,24 @@ def main(argv=None):
         if args.profile not in profiles:
             parser.error("unknown pressure profile")
         formal = [(args.profile, mode, None, None) for mode in modes]
-        queue = [] if weak_network else [(True, *row) for row in formal]
+        if scheduled:
+            formal = [
+                (
+                    args.profile,
+                    args.mode,
+                    scheduled["groupID"],
+                    scheduled["executionRound"],
+                )
+            ]
+        queue = (
+            []
+            if weak_network or (scheduled and not args.preflight_only)
+            else [(True, *row) for row in formal]
+        )
         if not args.preflight_only:
             queue.extend((False, *row) for row in formal)
     if args.hy2_hop_witness and (
-        not args.apple_container_image
-        or not any(not row[0] for row in queue)
+        not any(not row[0] for row in queue)
         or any(row[1] not in HY2_HOP_WITNESS_PROFILES for row in queue)
     ):
         parser.error(
@@ -1337,64 +1237,26 @@ def main(argv=None):
         )
     if args.reference_build is not None:
         args.reference_build = _json(args.reference_build)
-    if args.apple_container_image:
-        if (
-            platform.system() != "Darwin"
-            or platform.machine() != "arm64"
-            or not re.fullmatch(
-                r"localhost/vole-benchmark/ubuntu:[0-9a-f]{64}",
-                args.apple_container_image,
-            )
-        ):
-            parser.error(
-                "--apple-container-image requires a prepared ARM64 Apple image"
-            )
-        if args.management_config or args.physical_interface:
-            parser.error("Apple Container discovers its bridge and uses local control")
+    if (
+        platform.system() != "Darwin"
+        or platform.machine() != "arm64"
+        or not re.fullmatch(
+            r"localhost/vole-benchmark/ubuntu:[0-9a-f]{64}",
+            args.apple_container_image,
+        )
+    ):
+        parser.error("--apple-container-image requires a prepared ARM64 Apple image")
     root = mac_full_runtime._run_root(args.root)
     args.host = args.host.resolve(strict=True)
-    args.vm_network = resolve_configuration(args.vm_config) if args.vm_config else {}
     origin, args.peer_artifacts = _server_artifacts(
         args.origin,
         args.peer_artifacts if proxy else None,
-        "aarch64"
-        if args.apple_container_image
-        else args.vm_network.get("serverMachine"),
+        "aarch64",
     )
     args.origin_record = {"binaryPath": str(origin), "binarySHA256": sha256(origin)}
     args.peer_artifact_inventory = (
         macos_ne_proxy.artifact_inventory(args.peer_artifacts) if proxy else {}
     )
-    args.addresses = _origins(args.vm_network) if args.vm_config else {}
-    if args.apple_container_image:
-        protected = dedicated_management = management_addresses = ()
-    elif "management" in args.vm_network:
-        if args.management_config is not None:
-            parser.error("the VM config already defines the management interface")
-        management_addresses = (args.vm_network["management"]["ipv4"],)
-        protected = (args.vm_network["data"]["ipv4"],)
-        dedicated_management = (
-            () if args.vm_network.get("sharedInterface") else management_addresses
-        )
-    else:
-        if args.management_config is None:
-            parser.error("the VM config requires a separate --management-config")
-        management_addresses = tuple(
-            _origins(resolve_configuration(args.management_config)).values()
-        )
-        dedicated_management = ()
-        protected = management_addresses
-    aliases = tuple(args.addresses.values())
-    reserved = (*protected, *dedicated_management)
-    if args.vm_config and (len(set(aliases)) != 2 or set(aliases) & set(reserved)):
-        raise ValueError("business origin aliases must differ from the VM DHCP leases")
-    if proxy and args.vm_config:
-        peer_ipv4 = macos_ne_proxy.peer_ipv4(args.vm_network)
-        if peer_ipv4 in (*reserved, *aliases):
-            raise ValueError("the peer listener needs its own physical route")
-        protected = (*protected, peer_ipv4)
-    if args.vm_config and args.physical_interface is None:
-        args.physical_interface = _route_lookup(aliases[0]).interface
     ne_build, extension = _build_record(args.ne_build, args.source, generator=False)
     if args.hy2_hop_witness != (
         ne_build.get("hy2HopWitnessFeature") == HY2_HOP_WITNESS_FEATURE
@@ -1416,14 +1278,7 @@ def main(argv=None):
         "neSHA256": ne_build["binarySHA256"],
         "generatorSHA256": generator_build["binarySHA256"],
         "originSHA256": args.origin_record["binarySHA256"],
-        "vm": args.vm_network,
-        **(
-            {"appleContainerImage": args.apple_container_image}
-            if args.apple_container_image
-            else {}
-        ),
-        "managementIPv4": list(management_addresses),
-        "physicalInterface": args.physical_interface,
+        "appleContainerImage": args.apple_container_image,
         "geoRevision": args.revision,
         "geoSHA256": [
             sha256(args.assets / name) for name in ("geoip.dat", "geosite.dat")
@@ -1465,24 +1320,10 @@ def main(argv=None):
     subprocess.run(
         ["/usr/bin/codesign", "--verify", "--strict", "--deep", str(app)], check=True
     )
-    guard = None
-    if args.vm_config:
-        guard = NetworkIsolation(
-            captured_ipv4=(*aliases, FIXTURE_DNS),
-            protected_ipv4=protected,
-            management_ipv4=dedicated_management,
-            physical_scoped_ipv4=aliases,
-            physical_interface=args.physical_interface,
-            local_ipv4=(FIXTURE_CLIENT,),
-            profile_name=PROFILE_NAME,
-            provider_bundle_id=PROVIDER_ID,
-        )
     args.provider_epochs = set()
     root.parent.mkdir(parents=True, exist_ok=True)
     with (BENCHMARK_ROOT / ".work/.macos-ne-direct.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if guard is not None:
-            guard.preflight()
         registered_provider(extension.parents[2])
         root.mkdir(mode=0o700)
         (root / ".owned-session").write_text(str(os.getpid()))
@@ -1494,8 +1335,6 @@ def main(argv=None):
                 "BENCHMARK_CACHE_FREEZE": "1",
             }
         )
-        if args.vm_config:
-            os.environ[CONFIG_ENV] = str(args.vm_config.resolve(strict=True))
         summaries = []
         if args.resume_from is not None:
             prior = args.resume_from.resolve(strict=True)
@@ -1512,17 +1351,12 @@ def main(argv=None):
         save(root / "summary.json", summaries)
 
         def execute(path, coordinate):
-            preflight, profile, mode, group, _ = coordinate
+            preflight, profile, mode, group, execution_round = coordinate
             if (
                 source_identity(args.source) != source
                 or source_identity(BENCHMARK_ROOT) != benchmark
             ):
                 raise ValueError("the frozen benchmark source changed between windows")
-            if (
-                dedicated_management
-                and resolve_configuration(args.vm_config) != args.vm_network
-            ):
-                raise ValueError("the VM DHCP bindings changed between windows")
             return run_window(
                 path,
                 args,
@@ -1530,18 +1364,28 @@ def main(argv=None):
                 mode,
                 preflight=preflight,
                 group_id=group or 1,
+                execution_round=execution_round,
                 ne_build=ne_build,
                 generator_build=generator_build,
-                guard=guard,
             )
 
-        weak_conclusions = None
         if weak_network:
-            weak_conclusions = BENCHMARK_ROOT / "conclusions" / root.name
+            weak_conclusions = (
+                BENCHMARK_ROOT / "conclusions" / root.name
+                if weak_conclusions is None
+                else Path(weak_conclusions)
+            )
             weak_conclusions.mkdir(mode=0o700, parents=True, exist_ok=False)
+        else:
+            weak_conclusions = None
         try:
             return _run_queue(
-                root, queue, summaries, execute, weak_conclusions=weak_conclusions
+                root,
+                queue,
+                summaries,
+                execute,
+                weak_conclusions=weak_conclusions,
+                allow_http_retry=scheduled is None,
             )
         finally:
             if errors := ownership.cleanup(root):

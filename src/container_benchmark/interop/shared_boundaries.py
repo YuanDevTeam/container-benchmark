@@ -17,7 +17,6 @@ import sys
 import time
 from pathlib import Path
 
-from ..server_vm import watch_server_files
 from . import mihomo_interop as reference
 from . import security_wrappers as security
 from .hysteria2_interop import _client_identity
@@ -350,8 +349,7 @@ def rejected(probe, tun, origin, witness):
 
 
 def guest(root):
-    from ..tun_workload import RealTunWorkload
-    from .h3_pressure import validate_tun_result
+    from ..tun_workload import RealTunWorkload, validate_tun_result
 
     if sys.platform != "linux" or os.environ.get("VOLE_INTEROP_ISOLATED") != "1":
         raise RuntimeError("owned Linux shared-boundary consumer required")
@@ -484,7 +482,6 @@ def guest(root):
 
 
 def run(source, binary, output, selected):
-    from ..server_vm_source import interop_source
     from .mihomo_lab import (
         Guest,
         Session,
@@ -534,7 +531,7 @@ def run(source, binary, output, selected):
                         "origin": origin.ipv4,
                         "peer": peer.ipv4,
                         "consumer": consumer.ipv4,
-                        "source": interop_source(consumer, peer, report)
+                        "source": consumer.ipv4
                         if any(case.get("carrier") for case in selected)
                         else None,
                         "pin": pin,
@@ -568,18 +565,13 @@ def run(source, binary, output, selected):
                     )
                 for port in (24500, 24501):
                     reference._wait_tcp(origin.ipv4, port)
-                with watch_server_files(peer, "peer/ready", "peer/status.json"):
-                    deadline = time.monotonic() + 30
-                    while not (root / "peer/ready").is_file():
-                        if (
-                            root / "peer/status.json"
-                        ).is_file() or time.monotonic() >= deadline:
-                            raise TimeoutError(
-                                "shared-boundary official peer readiness"
-                            )
-                        time.sleep(0.05)
-                if any(case.get("common_security") for case in selected):
-                    stack.enter_context(watch_server_files(origin, "shared-cover.json"))
+                deadline = time.monotonic() + 30
+                while not (root / "peer/ready").is_file():
+                    if (
+                        root / "peer/status.json"
+                    ).is_file() or time.monotonic() >= deadline:
+                        raise TimeoutError("shared-boundary official peer readiness")
+                    time.sleep(0.05)
                 consumer.execute(
                     [
                         "env",

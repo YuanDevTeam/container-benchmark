@@ -24,8 +24,6 @@ from .port_budget import validate_profile_ports
 from .pressure_catalog import catalogue
 from .pressure_peer_health import verify_peer_identity
 
-PEER_UPLOAD_PATHS = ("pressure-peers",)
-
 
 def peer_identity_verification(expected, before, after):
     """Validate actual owned process observations against prelaunch inputs."""
@@ -139,14 +137,12 @@ def observe_native_hop_ports(peer, profile, identity):
     """Read owned pre-NAT counters around the physical client, before its comparator."""
     if (
         profile.name not in NATIVE_HOP_PROFILES
-        or identity.get("kind") not in ("mac", "android", "windows")
+        or identity.get("kind") not in ("mac", "android", "windows", "linux")
         or identity.get("phase") not in ("before", "after")
         or identity.get("verified") is not True
     ):
         return
     owner = peer["_identityOwner"]
-    if owner.apple_container is not True:
-        return
     phase = identity["phase"]
     snapshot = {key: identity[key] for key in ("runID", "windowID", "kind", "phase")}
     try:
@@ -165,6 +161,7 @@ def observe_native_hop_ports(peer, profile, identity):
     key = {
         "android": "androidHopPortSnapshots",
         "windows": "windowsHopPortSnapshots",
+        "linux": "linuxHopPortSnapshots",
     }.get(identity["kind"], "macHopPortSnapshots")
     peer["_identityRecord"].setdefault(key, {})[phase] = snapshot
 
@@ -217,7 +214,6 @@ def serving(
             samples,
             tuple(origins),
             origins[0],
-            upload_paths=PEER_UPLOAD_PATHS,
             apple_container=apple_container,
             **({"publish_ports": publish_ports} if publish_ports else {}),
             **({"kernel_manifest": kernel_manifest} if kernel_manifest else {}),

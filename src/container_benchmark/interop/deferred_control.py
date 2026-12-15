@@ -15,7 +15,6 @@ import sys
 import time
 from pathlib import Path
 
-from ..server_vm import watch_server_files
 from . import config_apply as apply
 from . import controller_streams as controller
 from . import dns_stale
@@ -429,8 +428,7 @@ class Witness:
 
 
 def guest(root):
-    from ..tun_workload import RealTunWorkload
-    from .h3_pressure import validate_tun_result
+    from ..tun_workload import RealTunWorkload, validate_tun_result
 
     if sys.platform != "linux" or os.environ.get("VOLE_INTEROP_ISOLATED") != "1":
         raise RuntimeError("owned Linux deferred Controller consumer required")
@@ -508,7 +506,6 @@ def guest(root):
 def run(source, binary, output):
     from ..inputs import source_identity
     from ..paths import BENCHMARK_ROOT
-    from ..server_vm_source import interop_source
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
 
     report = {
@@ -550,7 +547,7 @@ def run(source, binary, output):
                     {
                         "origin": origin.ipv4,
                         "consumer": consumer.ipv4,
-                        "source": interop_source(consumer, origin, report),
+                        "source": consumer.ipv4,
                     },
                 )
                 origin.execute(
@@ -568,8 +565,7 @@ def run(source, binary, output):
                     timeout=15,
                 )
                 reference._wait_tcp(origin.ipv4, 24500)
-                with watch_server_files(origin, "stale-origin-ready"):
-                    dns_stale.wait_for(lambda: (root / "stale-origin-ready").is_file())
+                dns_stale.wait_for(lambda: (root / "stale-origin-ready").is_file())
                 consumer.execute(
                     [
                         "env",

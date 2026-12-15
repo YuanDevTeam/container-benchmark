@@ -221,9 +221,7 @@ def serving(
     guests = [origins[key].guest for key in ("hit", "miss")]
     addresses = {k: v.guest.ipv4 for k, v in origins.items()}
     inventory = macos_ne_proxy.artifact_inventory(artifact_dir)
-    executables = macos_ne_proxy.required_executables(
-        profile, inventory, apple_container=True
-    )
+    executables = macos_ne_proxy.required_executables(profile, inventory)
     root = Path(root)
     mac_full_runtime.stage_peer_artifacts(
         artifact_dir,

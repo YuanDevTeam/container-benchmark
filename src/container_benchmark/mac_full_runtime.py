@@ -24,19 +24,27 @@ from pathlib import Path
 from . import mac_driver, mac_full_linux_reference
 from .inputs import materialize_readonly_input, save, sha256
 from .linux_builder import LinuxGuest, install_tools
+from .linux_reference_pair import (
+    attach_reference,
+    guest_window_closed,
+    reference_closed,
+)
 from .mac_full_acceptance import RAW_DELIVERY_POLICY
 from .mac_full_collect import native_tun_verified
 from .mac_full_peer import observe_peer_window
 from .mac_full_plan import (
-    LINUX_PACKET_PATH,
+    ANDROID_PACKET_PATH,
+    LINUX_PATHS,
+    MAX_PRODUCTION_CANDIDATES,
     WEAK_WORKLOAD_VERSION,
     WINDOWS_PACKET_PATH,
     digest,
+    is_sha256,
+    scope_digest,
+    valid_comparison_context,
 )
 from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 from .pressure_peers import PeerLab
-from .server_vm import ServerGuest
-from .server_vm_source import direct_source
 
 RESOURCE_SCRIPT = """import json, pathlib, time
 p=pathlib.Path('/sys/fs/cgroup')
@@ -63,7 +71,7 @@ def private_ipv4(value):
         address in ipaddress.ip_network(block)
         for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
     ):
-        raise ValueError("VM target requires an explicit RFC1918 IPv4 address")
+        raise ValueError("container target requires an explicit RFC1918 IPv4 address")
     return str(address)
 
 
@@ -347,7 +355,7 @@ def stage_peer_artifacts(
 
 
 class Origin:
-    """One branch's actual VM and normal Go server lifecycle."""
+    """One branch's container and normal Go server lifecycle."""
 
     def __init__(
         self,
@@ -356,32 +364,19 @@ class Origin:
         branch,
         build,
         *,
-        apple_container=False,
         kernel_manifest=None,
         ipvlan_addresses=(),
+        publish_ports=(),
     ):
         self.root, self.branch, self.build = Path(root), branch, build
         ipvlan_addresses = tuple(ipvlan_addresses)
-        uploads = (
-            "artifacts/mac-full-origin",
-            f"inputs/origins/{branch}.json",
-            "inputs/tls/origin-leaf.pem",
-            "inputs/tls/origin-leaf.key",
-            f"origin-owner-{branch}",
-        )
-        if branch == "hit":
-            uploads += ("inputs/dns-origin.json",)
-        role = "full-origin-" + branch
-        self.guest = (
-            LinuxGuest(
-                self.root,
-                image,
-                role=role,
-                kernel_manifest=kernel_manifest,
-                **({"ipvlan_addresses": ipvlan_addresses} if ipvlan_addresses else {}),
-            )
-            if apple_container or ipvlan_addresses
-            else ServerGuest(self.root, image, role=role, upload_paths=uploads)
+        self.guest = LinuxGuest(
+            self.root,
+            image,
+            role="full-origin-" + branch,
+            kernel_manifest=kernel_manifest,
+            **({"publish_ports": publish_ports} if publish_ports else {}),
+            **({"ipvlan_addresses": ipvlan_addresses} if ipvlan_addresses else {}),
         )
         self.record = {
             "branch": branch,
@@ -396,12 +391,12 @@ class Origin:
         try:
             self.guest.__enter__()
             private_ipv4(self.guest.ipv4)
+            self.record["ipv4"] = self.guest.ipv4
             install_tools(self.guest, toolchain=False)
-            if isinstance(self.guest, LinuxGuest):
-                self.guest.execute(
-                    ["ln", "-s", "/src/benchmark", "/benchmark"],
-                    self.root / f"origin-{self.branch}-benchmark-link.log",
-                )
+            self.guest.execute(
+                ["ln", "-s", "/src/benchmark", "/benchmark"],
+                self.root / f"origin-{self.branch}-benchmark-link.log",
+            )
             return self
         except BaseException:
             self.guest.__exit__(None, None, None)
@@ -454,7 +449,8 @@ class Origin:
         if self.branch == "hit":
             dns_bind = (
                 ["env", f"BENCHMARK_ORIGIN_IPV4={self.guest.ipv4}"]
-                if manifest.get("path") in (LINUX_PACKET_PATH, WINDOWS_PACKET_PATH)
+                if manifest.get("path")
+                in (*LINUX_PATHS, WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH)
                 else []
             )
             commands.append(
@@ -673,6 +669,12 @@ def _run_root(root):
 
 
 def _extension_stopped(driver):
+    if driver.get("packetPath") in (ANDROID_PACKET_PATH, WINDOWS_PACKET_PATH):
+        lifecycle = driver.get("deviceLifecycle") or {}
+        return all(
+            lifecycle.get(key) is True
+            for key in ("coreExited", "allOwnersJoined", "noForcedKill")
+        )
     extension = driver.get("networkExtension") or {}
     return (
         extension.get("joined") is True
@@ -682,11 +684,17 @@ def _extension_stopped(driver):
 
 
 def _reference_trigger(record, manifest, assessment):
-    """Require a closed formal Mac measurement before reusing its live servers."""
+    """Require a closed formal Vole measurement before reusing its live servers."""
     if record.get("preflightOnly") is not False:
         return "FINITE_PREFLIGHT_NOT_ELIGIBLE"
     if assessment.get("performance", {}).get("default", {}).get("status") != "FAIL":
         return "DEFAULT_PERFORMANCE_NOT_FAILED"
+    if manifest.get("executionDriver") == "linux-vole":
+        if not guest_window_closed(record, manifest):
+            return "VOLE_GUEST_OWNERS_NOT_CLOSED"
+        return _origin_seal_error(
+            record["linuxGuest"]["driver"], manifest, "VOLE_GUEST"
+        )
     process = record.get("driverProcess", {})
     driver = record.get("driver") or {}
     client = driver.get("client") or {}
@@ -700,30 +708,46 @@ def _reference_trigger(record, manifest, assessment):
         and client.get("status") == "MEASURED"
         and client.get("owners", {}).get("joined") is True
         and record.get("routing", {}).get("joined") is True
-        and record.get("dnsRelay", {}).get("joined") is True
+        and (
+            driver.get("nativeIO", {}).get("dns", {}).get("joined") is True
+            if manifest.get("path") in (WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH)
+            else record.get("dnsRelay", {}).get("joined") is True
+        )
     ):
-        return "MAC_OWNERS_NOT_CLOSED"
+        return (
+            "DEVICE_OWNERS_NOT_CLOSED"
+            if driver.get("deviceLifecycle")
+            else "MAC_OWNERS_NOT_CLOSED"
+        )
+    return _origin_seal_error(
+        client, manifest, "DEVICE" if driver.get("deviceLifecycle") else "MAC"
+    )
+
+
+def _origin_seal_error(client, manifest, owner):
+    """Both original branches must seal the measured window before a new token."""
+    unsealed = owner + "_ORIGIN_WINDOW_NOT_SEALED"
     token = manifest.get("token")
     try:
         token_hash = hashlib.sha256(bytes.fromhex(token)).hexdigest()
     except (TypeError, ValueError):
-        return "MAC_WINDOW_IDENTITY_UNAVAILABLE"
+        return owner + "_WINDOW_IDENTITY_UNAVAILABLE"
     receipts = client.get("originReceipts")
     if not isinstance(receipts, list) or len(receipts) != 2:
-        return "MAC_ORIGIN_WINDOW_NOT_SEALED"
+        return unsealed
     branches = set()
     for outer in receipts:
         if not isinstance(outer, dict):
-            return "MAC_ORIGIN_WINDOW_NOT_SEALED"
+            return unsealed
         branch = outer.get("cnBranch")
         envelope = outer.get("receipt") or {}
         if not isinstance(envelope, dict):
-            return "MAC_ORIGIN_WINDOW_NOT_SEALED"
+            return unsealed
         receipt = envelope.get("receipt") or {}
         if not isinstance(receipt, dict):
-            return "MAC_ORIGIN_WINDOW_NOT_SEALED"
+            return unsealed
         if branch not in ("hit", "miss") or branch in branches:
-            return "MAC_ORIGIN_WINDOW_NOT_SEALED"
+            return unsealed
         branches.add(branch)
         if not (
             receipt.get("sealed") is True
@@ -735,7 +759,7 @@ def _reference_trigger(record, manifest, assessment):
             and envelope.get("run_id") == manifest.get("runID")
             and receipt.get("run_id") == manifest.get("runID")
         ):
-            return "MAC_ORIGIN_WINDOW_NOT_SEALED"
+            return unsealed
     return None
 
 
@@ -773,7 +797,7 @@ def _reference_node(node, root):
         if key == "private-key" and node.get("type") in ("wireguard", "masque"):
             continue
         value = result.get(key)
-        if isinstance(value, str) and value.startswith("/"):
+        if isinstance(value, str) and Path(value).is_absolute():
             path = Path(value)
             resolved = path.resolve(strict=True)
             if (
@@ -849,6 +873,7 @@ def _run_failure_reference(
     *,
     origins=(),
     ipvlan_addresses=(),
+    reservation=None,
 ):
     """Join the reference guest before converting its measured report for policy."""
     entry = {
@@ -867,21 +892,30 @@ def _run_failure_reference(
     ipvlan_addresses = tuple(ipvlan_addresses)
     try:
         build = _reference_build(build, record["build"]["record"])
-        guest = LinuxGuest(
-            root,
-            image,
-            role="full-reference",
-            **({"ipvlan_addresses": ipvlan_addresses} if ipvlan_addresses else {}),
-        )
-        with guest:
+        if reservation is None:
+            guest = LinuxGuest(
+                root,
+                image,
+                role="full-reference",
+                **({"ipvlan_addresses": ipvlan_addresses} if ipvlan_addresses else {}),
+            )
+            owner = guest
+        else:
+            # The DNS owner froze this guest's address before Vole began.
+            # Closing this stack joins it before finalize_reference reads evidence.
+            guest = reservation.guest
+            owner = reservation.stack
+        with owner:
             entry["attempted"] = True
+            if reservation is not None:
+                reservation.verify(root, manifest)
             install_tools(guest, toolchain=False)
             source = (
                 peer["source"]
                 if peer
                 else ipvlan_addresses[0]
                 if ipvlan_addresses
-                else direct_source(guest, origins)[0]
+                else guest.ipv4
             )
             reference_prepared = mac_full_linux_reference.prepare_reference(
                 reference_root,
@@ -891,6 +925,8 @@ def _run_failure_reference(
                 proxy_node=_reference_node(
                     None if peer is None else peer["node"], root
                 ),
+                reference_ids=reservation.reference_ids if reservation else None,
+                dns_source_ipv4=guest.ipv4 if reservation else None,
             )
             reference_manifest = None
             if peer is not None:
@@ -980,7 +1016,7 @@ def _run_failure_reference(
         "cleanupRequired": entry["cleanupRequired"],
         "errorKind": entry.get("errorKind"),
         "bindingErrorKind": entry.get("bindingErrorKind"),
-        "samePlatform": False,
+        "samePlatform": (reference_prepared or {}).get("samePlatform"),
         "sharedWorkloadBindingVerified": bool(record.get("reference")),
         "identityMeaning": (
             "shared workload identity requires source/h2/DNS/DAT verification; "
@@ -996,7 +1032,9 @@ def _run_failure_reference(
         "cleanup": (report or {}).get("cleanup"),
         "actualDNSCarrier": {
             "kind": "owned-linux-guest-direct-udp",
-            "upstreamIPv4": first["ipv4"],
+            "upstreamIPv4": manifest["dnsCarrier"]["backendAddress"][0]
+            if manifest["path"] == ANDROID_PACKET_PATH
+            else first["ipv4"],
             "upstreamPort": manifest["compound"]["dnsServerPort"],
             "fixtureClientIPv4": mac_full_linux_reference.CLIENT_ADDRESS,
             "dnsStrictCompletion": (report or {})
@@ -1016,7 +1054,8 @@ def _run_failure_reference(
         "declaredOriginServerRunIDs": (reference_prepared or {}).get(
             "declaredOriginServerRunIDs"
         ),
-        "startedAfterMacWindowSealed": True,
+        "volePacketPath": manifest.get("path"),
+        "startedAfterVoleWindowSealed": entry["attempted"],
     }
     record["referenceStatus"] = (
         entry["status"] if record.get("reference") else "REF_UNAVAILABLE"
@@ -1128,12 +1167,13 @@ def _run_reference_series(
     *,
     origins=(),
     ipvlan_addresses=(),
+    reservation=None,
 ):
     """Record the single raw comparison, including invalid measurements."""
     from .mac_full_acceptance import assess_protocol_reference
 
     if record.get("referenceAttempts"):
-        raise ValueError("the same Mac window cannot restart its reference measurement")
+        raise ValueError("the Vole window already attempted its reference measurement")
     record["referenceAttempts"] = []
     record["referenceAttemptHistory"] = []
     record["referenceAttemptPolicy"] = {
@@ -1156,6 +1196,7 @@ def _run_reference_series(
             bound,
             origins=origins,
             ipvlan_addresses=ipvlan_addresses,
+            reservation=reservation,
         )
     except BaseException as error:
         entry = record.setdefault("referenceExecution", {})
@@ -1190,6 +1231,7 @@ def _maybe_reference(
     *,
     origins=(),
     ipvlan_addresses=(),
+    reservation=None,
 ):
     from .mac_full_acceptance import assess_window
     from .mac_full_collect import bind_window, collect
@@ -1223,6 +1265,7 @@ def _maybe_reference(
             bound,
             origins=origins,
             ipvlan_addresses=ipvlan_addresses,
+            reservation=reservation,
         )
     except (
         OSError,
@@ -1231,7 +1274,7 @@ def _maybe_reference(
         KeyError,
         subprocess.SubprocessError,
     ) as error:
-        # A reference failure must retain the independently measured Mac result.
+        # A reference failure must retain the independently measured Vole result.
         record["referenceStatus"] = "REF_UNAVAILABLE"
         execution = record.setdefault("referenceExecution", {})
         execution["errorKind"] = type(error).__name__
@@ -1242,7 +1285,53 @@ def _maybe_reference(
         )
 
 
-def finalize_window(root, manifest, prepared, record, core_binary_sha256):
+def valid_windows_stage(window, stage):
+    from .mac_full_acceptance import valid_stage_receipts
+
+    if not valid_stage_receipts(window, stage):
+        return False
+    attempts = stage["attempts"]
+    reports = {a["closedWindow"]["reportSHA256"] for a in attempts}
+    limit = MAX_PRODUCTION_CANDIDATES
+    exhausted = len(attempts) == limit
+    if (
+        len(reports) != len(attempts)
+        or type(stage["optimizationCandidateCount"]) is not int
+        or stage.get("maximumCandidates", limit) != limit
+        or stage.get("limitReached", exhausted) is not exhausted
+    ):
+        return False
+    return all(
+        isinstance(a.get("parentBuildIdentity"), str)
+        and a["parentBuildIdentity"].strip()
+        and a.get("targetWindowID", window["windowID"]) == window["windowID"]
+        and a["candidateID"].strip()
+        and a["candidateBuildIdentity"].strip()
+        and a["closedWindow"]["runID"].strip()
+        for a in attempts
+    )
+
+
+def windows_stage_matches(bound, stage, run_id):
+    """Recompute the scope from the measured inputs, including the host adapter."""
+    context = bound.get("comparisonContext")
+    return (
+        bound.get("packetPath") == WINDOWS_PACKET_PATH
+        and valid_comparison_context(context)
+        and context["tunKind"] == WINDOWS_PACKET_PATH
+        and is_sha256(context["environmentIdentity"])
+        and is_sha256(bound.get("identity", {}).get("inputsSHA256"))
+        and isinstance(run_id, str)
+        and bool(run_id.strip())
+        and valid_windows_stage(bound, stage)
+        and scope_digest(bound) == stage["scopeSHA256"]
+        and all(row["closedWindow"]["runID"] != run_id for row in stage["attempts"])
+    )
+
+
+def finalize_window(
+    root, manifest, prepared, record, core_binary_sha256, *, stage=None
+):
     """Persist public observations before removing this window's private inputs."""
     from .mac_full_acceptance import assess_window
     from .mac_full_collect import bind_window, collect, public_record
@@ -1264,6 +1353,15 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
     )
     record["acceptanceManifest"] = bound
     record["actualExecutionContext"] = bound["actualExecutionContext"]
+    # Scope is not available until the actual device, peer and inputs are bound.
+    # Keep both persistence steps and private cleanup even on a mismatch.
+    reject_stage = stage is not None and (
+        weak
+        or record["preflightOnly"] is not False
+        or not windows_stage_matches(bound, stage, record["runID"])
+        or record.get("environment", {}).get("environmentIdentity")
+        != bound["comparisonContext"]["environmentIdentity"]
+    )
     if weak:
         record["actualExecutionContext"]["weakNetem"] = deepcopy(
             record.get("weakNetem", {})
@@ -1283,21 +1381,7 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
         branch: deepcopy(row.get("udpTiming"))
         for branch, row in record["origins"].items()
     }
-    if "referenceExecution" in record:
-        record["actualExecutionContext"]["linuxReference"] = deepcopy(
-            record["referenceExecution"].get("public", {})
-        )
-    if "referenceAttemptHistory" in record:
-        record["actualExecutionContext"]["linuxReferenceAttempts"] = deepcopy(
-            record["referenceAttemptHistory"]
-        )
-        record["actualExecutionContext"]["referenceAttemptPolicy"] = deepcopy(
-            record["referenceAttemptPolicy"]
-        )
-    if "referenceSelection" in record:
-        record["actualExecutionContext"]["referenceSelection"] = deepcopy(
-            record["referenceSelection"]
-        )
+    attach_reference(record)
     record["cleanup"] = {
         "available": True,
         "conclusionPersisted": False,
@@ -1326,8 +1410,13 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
         else:
             record["evidence"] = collect(bound, manifest, record)
             record["acceptance"] = assess_window(
-                bound, record["evidence"], reference=record.get("reference")
+                bound,
+                record["evidence"],
+                reference=record.get("reference"),
+                stage=None if reject_stage else stage,
             )
+        if reject_stage:
+            record["acceptance"].update(accepted=False, status="INVALID_STAGE")
 
     assess()
     persist()
@@ -1341,7 +1430,15 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
         and set(record["origins"]) == {"hit", "miss"}
         and all(row.get("joined") is True for row in record["origins"].values())
         and record["peer"].get("joined") is True
-        and record.get("dnsRelay", {}).get("joined") is True
+        and (
+            record.get("origins", {})
+            .get("hit", {})
+            .get("serverCleanup", {})
+            .get("joined")
+            is True
+            if manifest.get("path") in (WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH)
+            else record.get("dnsRelay", {}).get("joined") is True
+        )
         and (
             not weak
             or all(
@@ -1349,21 +1446,14 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
                 for key in ("joined", "restored")
             )
         )
-        and record.get("referenceExecution", {}).get("cleanupRequired") is not True
-        and all(
-            item.get("cleanupRequired") is not True
-            and (
-                item.get("guestOwnerAttempted") is not True
-                or item.get("guestJoined") is True
-            )
-            for item in record.get("referenceAttempts", [])
-        )
+        and reference_closed(record)
     )
     record["cleanup"]["exactResourcesClosed"] = safe
     if safe:
         for name in (
             "inputs",
             "peer-core-files",
+            "peer-client",
             "proxy-owner",
             REFERENCE_DIRECTORY,
         ):
@@ -1388,3 +1478,5 @@ def finalize_window(root, manifest, prepared, record, core_binary_sha256):
         check["passed"] = bool(check["checks"]) and all(check["checks"].values())
         check["status"] = "PASS" if check["passed"] else "FAIL"
     persist()
+    if reject_stage:
+        raise ValueError("candidate stage differs from the measured Windows scope")

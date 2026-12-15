@@ -1,4 +1,4 @@
-"""Prepare private inputs for the versioned Mac full HTTP/HTTPS/UDP plan.
+"""Prepare private inputs for the shared HTTP/HTTPS/UDP workload.
 
 Preparation opens no listener and starts no workload. Runtime owners still have
 to prove DNS reverse hints, routing, processing, origin receipts and cleanup.
@@ -16,6 +16,7 @@ import uuid
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 
+from . import linux_lan
 from .bench_tls import _read_private, stage_tls
 from .geodata import contains_ip, selection_statistics, witnesses
 from .inputs import save, sha256, source_identity
@@ -24,6 +25,8 @@ from .mac_full_plan import (
     ANDROID_PACKET_PATH,
     HTTP_FAMILIES,
     LINUX_PACKET_PATH,
+    LINUX_PATHS,
+    OPENWRT_PACKET_PATH,
     PACKET_PATH,
     WINDOWS_PACKET_PATH,
     digest,
@@ -50,7 +53,7 @@ WINDOWS_UDP_SOURCE_BASE = 37000
 NODE_DNS_NAMES = ("hit.masque-witness.invalid", "miss.masque-witness.invalid")
 CONTROLLER_PORT = 29090
 GUEST_ROOT = "/run/benchmark/inputs"
-SCOPE = "macOS packet tunnel Network Extension with owned Linux VM endpoints"
+SCOPE = "macOS packet tunnel Network Extension with Apple Container endpoints"
 NATIVE_HOP_ACK_PROFILES = frozenset(
     {"hysteria2-native-hop", "hysteria2-native-hop-salamander"}
 )
@@ -382,7 +385,10 @@ def prepare(
     android_masque_node_dns=False,
     packet_path=PACKET_PATH,
     linux_dns_source_ipv4=None,
+    reference_pressure_receipt=None,
     windows_dns_source_ipv4=None,
+    android_origin_bind_ipv4=None,
+    android_dns_source_ipv4=None,
     weak_network=False,
 ):
     """Freeze one fresh full window; resource execution belongs to its caller."""
@@ -396,7 +402,12 @@ def prepare(
         and (
             preflight_only
             or packet_path
-            not in (PACKET_PATH, WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH)
+            not in (
+                PACKET_PATH,
+                WINDOWS_PACKET_PATH,
+                ANDROID_PACKET_PATH,
+                OPENWRT_PACKET_PATH,
+            )
             or profile.backend != "hysteria2"
             or profile.name not in NATIVE_HOP_ACK_PROFILES
         )
@@ -417,8 +428,15 @@ def prepare(
     flows = full_flows(public)
     origins = _branch_addresses(origin_ipv4)
     expected_sources = _branch_addresses(expected_origin_source_ipv4)
-    linux = packet_path == LINUX_PACKET_PATH
+    linux = packet_path in LINUX_PATHS
     windows = packet_path == WINDOWS_PACKET_PATH
+    android = packet_path == ANDROID_PACKET_PATH
+    if (
+        android_origin_bind_ipv4 is not None or android_dns_source_ipv4 is not None
+    ) and (not android or not android_origin_bind_ipv4 or not android_dns_source_ipv4):
+        raise ValueError("Android publication needs both backend IPs and DNS source")
+    bind_addresses = _branch_addresses(android_origin_bind_ipv4 or origins)
+    android_published = android_dns_source_ipv4 is not None
     if windows_masque_node_dns and (
         not windows or profile.backend != "masque" or not profile.case.get("node_dns")
     ):
@@ -616,7 +634,7 @@ def prepare(
             "schema_version": 1,
             "run_id": run_id,
             "control_token": tokens[branch],
-            "bind_ip": origins[branch],
+            "bind_ip": bind_addresses[branch],
             "allowed_branch": branch,
             "ports": origin_listeners[branch],
             "udp_base_port": ports["udpBase"],
@@ -659,15 +677,19 @@ def prepare(
     }
     if dns_socket_priority is not None:
         dns_config["socket_priority"] = dns_socket_priority
-    if linux or windows:
+    if linux or windows or android_published:
         dns_config["pressure_receipt"] = {
             "run_id": run_id,
             "nonce": dns_nonce,
             "source_ipv4": _private_ipv4(
-                windows_dns_source_ipv4 if windows else linux_dns_source_ipv4
+                android_dns_source_ipv4
+                or windows_dns_source_ipv4
+                or linux_dns_source_ipv4
             ),
             "result_path": "/run/benchmark/dns-origin-result.json",
         }
+    if reference_pressure_receipt is not None:
+        dns_config["reference_pressure_receipt"] = reference_pressure_receipt
     _save_private(root / "dns-origin.json", dns_config)
     _save_private(root / "dns-config.json", dns_config)
     compound = {
@@ -681,25 +703,31 @@ def prepare(
         "dnsExpectedIPv4": "192.0.2.254",
     }
     carrier = {
-        "kind": "wsl-owned-dns-origin-v1"
+        "kind": "android-owned-dns-origin-v1"
+        if android_published
+        else "wsl-owned-dns-origin-v1"
         if windows
         else "linux-owned-dns-origin-v1"
         if linux
         else "mac-owned-dns-udp-relay-v1",
         "frontAddress": [dns_host, dns_port],
-        "backendAddress": [origins["hit"], selected_ports["dns"]],
+        "backendAddress": [bind_addresses["hit"], selected_ports["dns"]],
         **(
             {"sourceIPv4": dns_config["pressure_receipt"]["source_ipv4"]}
-            if linux or windows
+            if linux or windows or android_published
             else {}
         ),
         "fixtureSHA256": sha256(
             FIXTURE_ROOT
             / "workload"
-            / ("dns_origin.py" if linux or windows else "dns_relay.py")
+            / (
+                "dns_origin.py"
+                if linux or windows or android_published
+                else "dns_relay.py"
+            )
         ),
         "scope": "direct DNS to the isolated CN origin owner"
-        if linux or windows
+        if linux or windows or android_published
         else "owned relay to explicitly configured isolated DNS owner",
     }
     manifest = {
@@ -716,12 +744,8 @@ def prepare(
         "workloadVersion": public["workloadVersion"],
         **({"weakNetwork": public["weakNetwork"]} if weak_network else {}),
         "path": packet_path,
-        **(
-            {"executionDriver": "linux-vole"}
-            if packet_path == LINUX_PACKET_PATH
-            else {}
-        ),
-        "serverBackend": "docker-desktop" if windows else "native-linux-vm",
+        **({"executionDriver": "linux-vole"} if packet_path in LINUX_PATHS else {}),
+        "serverBackend": "docker-desktop" if windows else "apple-container",
         "offeredMbps": public["workload"]["rateMbps"],
         "flows": 64,
         "bodyBytes": 65536,
@@ -826,9 +850,11 @@ def prepare(
                 },
             },
         },
-        "tun": {
+        "tun": linux_lan.tun_config(profile.name)
+        if linux
+        else {
             "enable": True,
-            "mtu": 1400 if windows else 1500,
+            "mtu": 1400 if windows else 9000 if android else 1500,
             "auto-route": False,
             "auto-detect-interface": False,
             "dns-hijack": ["198.18.0.1:53"],
@@ -847,6 +873,9 @@ def prepare(
             "MATCH,REJECT",
         ],
     }
+    if linux:
+        # Keep the CLI's interface subnet separate from LAN and hijacked DNS.
+        config["dns"]["fake-ip-range"] = linux_lan.FAKE_IP_RANGE
     if proxy_node is not None:
         config["proxies"] = [deepcopy(proxy_node)]
         manifest["proxyNodeName"] = node_name
@@ -903,10 +932,14 @@ def prepare(
     prepared = {
         "schemaVersion": 1,
         "runID": run_id,
-        "scope": "Windows UWP VPN with owned native WSL endpoints"
+        "scope": "Windows UWP VPN with owned Docker Desktop endpoints"
         if windows
-        else "Linux Vole CLI with real TUN and owned Linux VM endpoints"
-        if packet_path == LINUX_PACKET_PATH
+        else "Android VpnService with wired Apple Container endpoints"
+        if android
+        else "OpenWrt LAN with Core-owned TUN and Apple Container endpoints"
+        if packet_path == OPENWRT_PACKET_PATH
+        else "Linux LAN with CLI-owned TUN and Apple Container endpoints"
+        if packet_path in LINUX_PATHS
         else SCOPE,
         "workloadVersion": public["workloadVersion"],
         "source": source_record,
@@ -919,7 +952,7 @@ def prepare(
         "diagnostic": preflight_only,
         "preflightOnly": preflight_only,
         "path": packet_path,
-        "serverBackend": "docker-desktop" if windows else "native-linux-vm",
+        "serverBackend": manifest["serverBackend"],
         "ports": selected_ports,
         **({"portsByBranch": branch_ports} if split_ports else {}),
         "acceptanceManifest": public,
@@ -994,13 +1027,10 @@ def prepare(
         },
         "reference": {
             "backend": "linux",
-            "samePlatform": False,
+            "samePlatform": packet_path == LINUX_PACKET_PATH,
             "packetPath": "isolated Linux real TUN",
             "status": "NOT_RUN",
-            "scope": (
-                "user-authorized protocol transport reference; "
-                "separate from the macOS Network Extension"
-            ),
+            "scope": "protocol capacity measured by stock Mihomo in a separate guest",
         },
     }
     save(root / "preparation.json", prepared)

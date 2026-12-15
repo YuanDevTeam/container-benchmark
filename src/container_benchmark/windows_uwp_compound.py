@@ -4,35 +4,37 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import subprocess
-import tempfile
-import time
 from contextlib import ExitStack
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 
-from . import mac_full_inputs, mac_full_peer
+from . import (
+    device_window,
+    mac_full_inputs,
+    mac_full_peer,
+    macos_ne_proxy,
+    windows_uwp_host,
+)
 from . import windows_uwp_hysteria_hop as hy2_hop
 from . import windows_uwp_lab as lab
 from .geodata import witnesses
-from .inputs import save
-from .mac_full_collect import _public
-from .mac_full_plan import WINDOWS_PACKET_PATH, digest
+from .mac_driver import _json
+from .mac_full_collect import _origins, _public
+from .mac_full_plan import WINDOWS_PACKET_PATH, build_plan, digest
 from .mac_full_runtime import (
     Origin,
     WindowsRouteObserver,
-    _maybe_reference,
     finalize_window,
+    stage_peer_artifacts,
+    valid_windows_stage,
+    windows_stage_matches,
 )
 from .pressure_catalog import catalogue
 from .windows_caddy_identity import CaddyIdentity
-from .windows_load_generator import windows_load_generator
-from .windows_private import private_windows_path
+from .windows_load_generator import _lock
+from .windows_private import private_windows_path, private_windows_root
 from .windows_uwp_docker_net import ORIGIN_HOSTS, PEER, REFERENCE, WINDOWS_SOURCE
-from .windows_uwp_plan import DEFAULT_SCHEDULE, SCHEDULES, build_windows_plan
 
 __all__ = [
     "WindowsRouteObserver",
@@ -42,8 +44,35 @@ __all__ = [
     "run_window",
 ]
 
-TUN_DNS = "198.18.0.1"
 CADDY_MTLS_PROFILE = "vless-caddy-xhttp-h3-mtls"
+
+
+def read_stage(path, window):
+    stage = _json(path)
+    if not valid_windows_stage(window, stage) or _public(stage) != stage:
+        raise ValueError("Windows --stage requires audited, closed window receipts")
+    return stage
+
+
+def report_stage_digest(report):
+    """A checkpoint may reuse only the stage actually audited for this run."""
+    assessment = report.get("acceptance") or {}
+    stage = assessment.get("stage")
+    if stage is None:
+        if assessment.get("status") == "PASS_RELATIVE":
+            raise ValueError("relative Windows acceptance has no candidate receipts")
+        return None
+    bound = report.get("acceptanceManifest") or {}
+    if (
+        report.get("preflightOnly") is not False
+        or (assessment.get("accepted") and report.get("executionStatus") != "MEASURED")
+        or report.get("windowID") != bound.get("windowID")
+        or assessment.get("windowID") != bound.get("windowID")
+        or not windows_stage_matches(bound, stage, report.get("runID"))
+        or assessment.get("scopeSHA256") != stage["scopeSHA256"]
+    ):
+        raise ValueError("candidate stage does not match the Windows report")
+    return digest(stage)
 
 
 def _utc():
@@ -136,416 +165,259 @@ def _stopped_hop_receipt(report, path, boundary, scope):
         raise RuntimeError(f"Windows Hysteria2 proof rejected: {error}") from error
 
 
-def _load_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
-
-
-def _vpn_args(lab_root, alias, system_dns):
-    return SimpleNamespace(
-        alias=alias,
-        primary_ip=ORIGIN_HOSTS[0],
-        second_ip=ORIGIN_HOSTS[1],
-        system_dns=system_dns,
-        case="candidate",
-        egress_adapter_id=None,
-        lab_root=Path(lab_root),
-    )
-
-
-def _run_generator(executable, manifest_path, output_path, *, timeout):
-    started = time.monotonic()
-    completed = subprocess.run(
-        [str(executable), str(manifest_path), str(output_path)],
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
-    return {
-        "exit_code": completed.returncode,
-        "joined": True,
-        "processGroupEmpty": True,
-        "outputReaderJoined": True,
-        "elapsedSeconds": round(time.monotonic() - started, 3),
-        "stdout": completed.stdout[-4096:],
-        "stderr": completed.stderr[-4096:],
-    }
-
-
-def run_window(
-    *,
-    root,
-    profile_id,
-    mode,
-    image,
-    origin_build,
-    generator_build,
-    geodata,
-    lab_root,
-    package_version,
-    alias,
-    system_dns,
-    core_binary_sha256,
-    preflight_only=False,
-    linux_reference_build=None,
-    kernel_manifest=None,
-):
-    """Run one Windows UWP window via shared Origin, PeerLab, reference & acceptance."""
-    root = private_windows_path(Path(root))
-    root.mkdir(parents=True, exist_ok=True)
-    profiles = catalogue()
-    if profile_id not in profiles:
-        raise ValueError(f"unknown profile {profile_id!r}")
-    profile = profiles[profile_id]
+def run_window(args):
+    profile = catalogue()[args.profile]
     if profile.case and profile.case.get("node_dns"):
         profile = deepcopy(profile)
         profile.case["windows_node_dns"] = True
-    is_caddy = profile_id == CADDY_MTLS_PROFILE
-    is_hop = profile_id in hy2_hop.RECIPES and not preflight_only
-
-    origin_record = _load_json(origin_build)
-    gen_record = _load_json(generator_build)
-    ref_record = _load_json(linux_reference_build) if linux_reference_build else None
-    pkg_info = lab.verified_package(Path(lab_root), package_version)
-    vpn_args = _vpn_args(lab_root, alias, system_dns)
-
-    record = {
-        "startedUtc": _utc(),
-        "packetPath": WINDOWS_PACKET_PATH,
-        "profileID": profile_id,
-        "mode": mode,
-        "preflightOnly": preflight_only,
-        "executionStatus": "PREPARING",
-        "package": pkg_info,
-        "build": {
-            "record": gen_record,
-            "sha256": digest(gen_record),
-            "package": pkg_info,
-        },
-        "origins": {},
-        "peer": {},
-        "dnsRelay": {"joined": True, "healthy": True},
-        "isolation": {"restored": False},
-        "ras": [],
-    }
-    lab.preflight_windows(vpn_args, record, ORIGIN_HOSTS)
-    samples = witnesses()
-    controller_port = lab.local_port()
-
+    group = device_window.selected_group(WINDOWS_PACKET_PATH, profile)
+    root = private_windows_path(args.output)
+    record = device_window.device_record(
+        args.source, profile, args.mode, args.generator_build, args.preflight_only
+    )
+    build = record["build"]["record"]
+    if build["kind"] != "windows-uwp-native-generator":
+        raise ValueError("Windows UWP requires the shared native Windows generator")
+    vpn, package = windows_uwp_host.package_args(
+        args.lab_root, args.package_version, args.system_dns, build
+    )
+    core_sha = package["corePayloadSha256"]
+    record.update(
+        packetPath=WINDOWS_PACKET_PATH,
+        startedUtc=_utc(),
+        ras=[],
+        package=package,
+    )
+    origin_build = _json(args.origin_build)
+    root.mkdir(parents=True, exist_ok=False)
+    if profile.name != "direct":
+        if not args.peer_artifacts:
+            raise ValueError("supply --peer-artifacts for the selected proxy")
+        inventory = macos_ne_proxy.artifact_inventory(args.peer_artifacts)
+        executables = macos_ne_proxy.required_executables(profile, inventory)
+        stage_peer_artifacts(
+            args.peer_artifacts,
+            root / "artifacts",
+            expected_inventory=inventory,
+            selected_names={Path(file).name for file in executables},
+        )
+    inputs = root / "inputs"
+    addresses = dict(zip(("hit", "miss"), ORIGIN_HOSTS, strict=True))
+    is_hop = profile.name in hy2_hop.RECIPES and not args.preflight_only
+    raw_hop = None
     with ExitStack() as stack:
-        hit_origin = stack.enter_context(
-            Origin(
-                root,
-                image,
-                "hit",
-                origin_record,
-                kernel_manifest=kernel_manifest,
-                ipvlan_addresses=(ORIGIN_HOSTS[0],),
+        stack.enter_context(_lock(private_windows_root() / "matrix-session.lock"))
+        lab.preflight_windows(vpn, record, ORIGIN_HOSTS)
+        origins = {
+            branch: stack.enter_context(
+                Origin(
+                    root,
+                    args.image,
+                    branch,
+                    origin_build,
+                    kernel_manifest=args.kernel_manifest,
+                    ipvlan_addresses=(ip,),
+                )
             )
-        )
-        miss_origin = stack.enter_context(
-            Origin(
-                root,
-                image,
-                "miss",
-                origin_record,
-                kernel_manifest=kernel_manifest,
-                ipvlan_addresses=(ORIGIN_HOSTS[1],),
-            )
-        )
-        record["origins"] = {"hit": hit_origin.record, "miss": miss_origin.record}
+            for branch, ip in addresses.items()
+        }
+        if any(o.guest.ipv4 != addresses[branch] for branch, o in origins.items()):
+            raise RuntimeError("Docker did not attach the reserved origin targets")
+        record["origins"] = {
+            branch: origin.record for branch, origin in origins.items()
+        }
         peer = stack.enter_context(
             mac_full_peer.serving(
                 root,
-                image,
-                samples,
-                (hit_origin.guest, miss_origin.guest),
+                args.image,
+                witnesses(args.geodata, positive="www.qq.com"),
+                tuple(o.guest for o in origins.values()),
                 profile,
                 core_files_root=root / "peer-core-files",
                 record=record["peer"],
-                kernel_manifest=kernel_manifest,
+                kernel_manifest=args.kernel_manifest,
                 ipvlan_addresses=(PEER,),
             )
         )
-        node = None if peer is None else deepcopy(peer["node"])
-        caddy_lease = None
-        if is_caddy and node is not None:
-            local_state = (
-                Path(os.environ["LOCALAPPDATA"])
-                / "Packages"
-                / lab.PACKAGE_FAMILY
-                / "LocalState"
+        if peer and (peer["source"] != PEER or peer["endpoint"] != PEER):
+            raise RuntimeError("Docker did not attach the reserved protocol peer")
+        node = deepcopy(peer["node"]) if peer else None
+        caddy = None
+        if profile.name == CADDY_MTLS_PROFILE:
+            caddy = CaddyIdentity(vpn.local_state, lab.PACKAGE_FAMILY, node)
+            node = stack.enter_context(caddy.stage())
+        reservation = receipt = None
+        if args.linux_reference_build and not args.preflight_only:
+            reservation, receipt = device_window.reserve_reference(
+                stack, root, args.image, args.kernel_manifest, ipvlan=(REFERENCE,)
             )
-            caddy_lease = CaddyIdentity(local_state, lab.PACKAGE_FAMILY, node)
-            node = stack.enter_context(caddy_lease.stage())
-
-        prepared = mac_full_inputs.prepare_window(
-            root / "inputs",
+        prepared = record["preparation"] = mac_full_inputs.prepare(
+            inputs,
+            args.source,
             profile,
-            mode,
-            origins={"hit": ORIGIN_HOSTS[0], "miss": ORIGIN_HOSTS[1]},
-            geodata=Path(geodata),
+            args.mode,
+            assets=args.geodata,
+            revision=args.revision,
+            origin_ipv4=addresses,
             proxy_node=node,
-            preflight_only=preflight_only,
-            controller_port=controller_port,
+            proxy_endpoint_ipv4=PEER if peer else None,
+            expected_origin_source_ipv4=PEER if peer else WINDOWS_SOURCE,
+            preflight_only=args.preflight_only,
+            controller_port=lab.local_port(),
             packet_path=WINDOWS_PACKET_PATH,
+            group_id=group["groupID"],
+            execution_round=group["executionRound"],
+            native_hop_ack_witness=is_hop,
+            dns_upstream=(ORIGIN_HOSTS[0], mac_full_inputs.DEFAULT_PORTS["dns"]),
             windows_dns_source_ipv4=WINDOWS_SOURCE,
-            windows_masque_node_dns=bool(profile.case and profile.case.get("node_dns")),
+            reference_pressure_receipt=receipt,
+            windows_masque_node_dns=bool((profile.case or {}).get("node_dns")),
         )
-        manifest_path = root / "inputs/driver-manifest.json"
-        manifest = _load_json(manifest_path)
-        hit_origin.start(prepared, manifest)
-        miss_origin.start(prepared, manifest)
-        hit_origin.observe("before")
-        miss_origin.observe("before")
-
-        if peer is not None:
-            before_id = mac_full_peer.observe_peer_window(
-                peer, manifest, "before", kind="windows"
-            )
-            if before_id.get("verified") is not True:
-                raise RuntimeError("Windows peer before-window identity failed")
-            mac_full_peer.observe_native_hop_ports(peer, profile, before_id)
-
-        hop_boundary = None
+        manifest = _json(inputs / "manifest.json")
+        for origin in origins.values():
+            origin.start(prepared, manifest)
+        device_window.boundary(root, profile, peer, manifest, origins, record, "before")
         if is_hop:
-            hop_boundary = hy2_hop.mark_log(lab.vpn_log("session"))
-        session_offset = (
-            lab.vpn_log("session").stat().st_size
-            if lab.vpn_log("session").is_file()
-            else 0
+            marker = hy2_hop.mark_log(lab.vpn_log("session"))
+        with windows_uwp_host.geodata(vpn.local_state, inputs):
+            windows_uwp_host.run_session(vpn, root, manifest, record, caddy)
+        if is_hop:
+            raw_hop = _stopped_hop_receipt(
+                record, lab.vpn_log("session"), marker, hy2_hop.scope_for(manifest)
+            )
+        fresh = _fresh_provider_activation(record)
+        record["windowsUwp"]["identity"].update(
+            freshProvider=fresh, freshSessionHost=fresh
         )
-        provider_offset = (
-            lab.vpn_log("provider").stat().st_size
-            if lab.vpn_log("provider").is_file()
-            else 0
-        )
-
-        config_yaml = (root / "inputs/core-config.json").read_text(encoding="utf-8")
-        continuity = {"checkpoints": []}
-        vpn_started = False
-        try:
-            if caddy_lease is not None:
-                caddy_lease.attempted_start = True
-            lab.bridge(
-                vpn_args,
-                record,
-                "providerStart",
-                "startVpn",
-                {
-                    "profileName": lab.PROFILE,
-                    "configYaml": config_yaml,
-                    "egressAdapterId": vpn_args.egress_adapter_id,
-                },
-                request_dir=root,
-            )
-            vpn_started = True
-            lab.require_status(vpn_args, record, "sessionAtStartVpn", "connected")
-            start_procs = lab.host_process_snapshot(controller_port)
-            record["hostResourcesBefore"] = start_procs
-            lab.session_checkpoint(
-                vpn_args,
-                record,
-                continuity,
-                "start",
-                "sessionAtStart",
-                start_procs,
-                status=record["sessionAtStartVpn"]["data"],
-            )
-
-            output_path = root / "driver-output.json"
-            with (
-                WindowsRouteObserver(manifest) as observer,
-                windows_load_generator(
-                    gen_record["binaryPath"], gen_record["binarySHA256"]
-                ) as generator,
-            ):
-                record["driverProcess"] = _run_generator(
-                    generator,
-                    manifest_path,
-                    output_path,
-                    timeout=90 if preflight_only else 240,
-                )
-            record["routing"] = observer.record
-            record["generatorExitCode"] = record["driverProcess"]["exit_code"]
-            driver_out = _load_json(output_path) if output_path.is_file() else {}
-            end_procs = lab.host_process_snapshot(controller_port)
-            lab.session_checkpoint(
-                vpn_args, record, continuity, "end", "sessionAtEnd", end_procs
-            )
-        finally:
-            if vpn_started:
-                lab.stop_vpn(vpn_args, record)
-            record["hostResourcesAfter"] = lab.host_process_snapshot(controller_port)
-            lab.record_disconnect_counters(record, "session", session_offset)
-            lab.record_disconnect_counters(record, "provider", provider_offset)
-            if caddy_lease is not None:
-                caddy_lease.closing_after_join()
-            record["isolation"]["restored"] = record.get("routesAfter", {}).get(
-                "targets"
-            ) == record.get("routesBefore", {}).get("targets")
-            if peer is not None:
-                after_id = mac_full_peer.observe_peer_window(
-                    peer, manifest, "after", kind="windows"
-                )
-                mac_full_peer.observe_native_hop_ports(peer, profile, after_id)
-
-        hit_origin.observe("after")
-        miss_origin.observe("after")
-        record["driver"] = driver_out | {
-            "networkExtension": {
-                "joined": True,
-                "disconnected": record.get("providerAfter", {})
-                .get("data", {})
-                .get("status")
-                == "disconnected",
-                "forcedTermination": False,
-            },
-            "uwp": {
-                "continuity": continuity,
-                "identity": {
-                    "providerPID": record.get("sessionAtStart", {})
-                    .get("provider", {})
-                    .get("pid"),
-                    "sessionHostPID": record.get("sessionAtStart", {})
-                    .get("sessionHost", {})
-                    .get("pid"),
-                    "freshProvider": _fresh_provider_activation(record),
-                    "freshSessionHost": record.get("sessionAtStart")
-                    == record.get("sessionAtEnd"),
-                    "vpnSessionContinuous": record.get("sessionAtStart")
-                    == record.get("sessionAtEnd"),
-                    "nativeExecutionVerified": record["driverProcess"].get("exit_code")
-                    == 0,
-                },
-            },
-        }
+        device_window.boundary(root, profile, peer, manifest, origins, record, "after")
+        if package != lab.verified_package(args.lab_root, args.package_version):
+            raise RuntimeError("installed test package changed during measurement")
         record["executionStatus"] = (
             "DIAGNOSTIC"
-            if preflight_only
+            if args.preflight_only
             else "MEASURED"
-            if record["driverProcess"].get("exit_code") == 0
+            if record["driver"]["executionOK"] and record["generatorExitCode"] == 0
             else "ERROR"
         )
-        if is_hop and hop_boundary is not None:
-            scope = hy2_hop.scope_for(manifest)
-            raw_receipt = _stopped_hop_receipt(
-                record, lab.vpn_log("session"), hop_boundary, scope
-            )
-            record["nativeHopProof"] = hy2_hop.audit_business(
-                raw_receipt,
-                record,
-                manifest,
-                {"hit": hit_origin.record, "miss": miss_origin.record},
-                origin_record,
-            )
-        if ref_record is not None and not preflight_only:
-            _maybe_reference(
-                root,
-                image,
-                manifest,
-                prepared,
-                record,
-                peer,
-                ref_record,
-                core_binary_sha256,
-                origins=(hit_origin.guest, miss_origin.guest),
-                ipvlan_addresses=(REFERENCE,),
-            )
-
-    finalize_window(root, manifest, prepared, record, core_binary_sha256)
-    published = _published_report(record, caddy=is_caddy)
-    save(root / "report.json", published)
-    return published
+        device_window.compare(
+            root,
+            args.image,
+            record,
+            manifest,
+            origins,
+            peer,
+            reservation,
+            args.linux_reference_build,
+            core_sha,
+        )
+    if raw_hop is not None:
+        receipts, valid = _origins(record["driver"]["client"], manifest)
+        record["peer"]["hopBusiness"] = hy2_hop.audit_business(
+            raw_hop, record, manifest, receipts, valid
+        )
+    device_window.attach_device(root, manifest, record)
+    finalize_window(
+        root, manifest, prepared, record, core_sha, stage=getattr(args, "stage", None)
+    )
+    return record
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--list", action="store_true")
-    parser.add_argument("--schedule", choices=SCHEDULES, default=DEFAULT_SCHEDULE)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--list", action="store_true")
+    action.add_argument("--build-generator", action="store_true")
+    parser.add_argument("--source", type=device_window.core_source)
     parser.add_argument("--profile")
     parser.add_argument("--mode", choices=("js", "mixed"))
-    parser.add_argument("--docker-origin-image")
-    parser.add_argument("--origin-build")
-    parser.add_argument("--generator-build")
-    parser.add_argument("--geodata")
-    parser.add_argument("--lab-root")
+    parser.add_argument("--image")
+    parser.add_argument("--revision")
     parser.add_argument("--package-version")
-    parser.add_argument("--alias")
     parser.add_argument("--system-dns")
-    parser.add_argument("--core-binary-sha256")
-    parser.add_argument("--linux-reference-build")
-    parser.add_argument("--kernel-manifest")
-    parser.add_argument("--output")
+    for key in (
+        "origin-build",
+        "generator-build",
+        "geodata",
+        "peer-artifacts",
+        "lab-root",
+        "linux-reference-build",
+        "kernel-manifest",
+        "output",
+    ):
+        parser.add_argument("--" + key, type=Path)
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--stage", type=Path)
     args = parser.parse_args(argv)
-
-    plan = build_windows_plan(args.schedule)
+    plan = build_plan(packet_path=WINDOWS_PACKET_PATH)
+    if args.stage is not None and (
+        args.list or args.build_generator or args.preflight_only
+    ):
+        parser.error("--stage requires a measured Windows window")
     if args.list:
         print(
             json.dumps(
                 {
-                    key: plan[key]
-                    for key in (
+                    k: plan[k]
+                    for k in (
                         "schemaVersion",
                         "workloadVersion",
                         "counts",
                         "groups",
                         "rounds",
                     )
-                }
-                | (
-                    {"scheduleVersion": plan["scheduleVersion"]}
-                    if "scheduleVersion" in plan
-                    else {}
-                ),
+                },
                 indent=2,
             )
         )
         return 0
+    if args.build_generator:
+        from .native_load_generator_build import build
 
-    required = (
+        if not args.source or not args.output:
+            parser.error("supply --source vole=PATH and --output")
+        build(args.output, args.source, windows=True)
+        return 0
+    if args.profile and args.mode:
+        identifier = f"{args.profile}::{args.mode}"
+        if any(
+            r["readiness"] == "platform-unsupported" and identifier in r["windowIDs"]
+            for r in plan["rounds"]
+        ):
+            if args.stage is not None:
+                parser.error("--stage requires a supported Windows profile")
+            print(
+                json.dumps({"windowID": identifier, "status": "PLATFORM_UNSUPPORTED"})
+            )
+            return 2
+    for field in (
+        "source",
         "profile",
         "mode",
-        "docker_origin_image",
+        "image",
         "origin_build",
         "generator_build",
         "geodata",
+        "revision",
         "lab_root",
         "package_version",
-        "alias",
         "system_dns",
-        "core_binary_sha256",
+        "output",
+    ):
+        if not getattr(args, field):
+            parser.error("missing --" + field.replace("_", "-"))
+    if args.stage is not None:
+        window = next((w for w in plan["windows"] if w["windowID"] == identifier), None)
+        if window is None:
+            parser.error("--stage requires one exact Windows window")
+        args.stage = read_stage(args.stage, window)
+    record = run_window(args)
+    print(json.dumps(device_window.device_summary(record), indent=2))
+    passed = (
+        record["diagnosticCheck"]["passed"]
+        if args.preflight_only
+        else record["formalGatePassed"]
     )
-    missing = [name for name in required if not getattr(args, name)]
-    if missing:
-        parser.error("missing required arguments: " + ", ".join(missing))
-
-    work_dir = (
-        Path(args.output)
-        if args.output
-        else Path(tempfile.mkdtemp(prefix="uwp-window-"))
-    )
-    report = run_window(
-        root=work_dir,
-        profile_id=args.profile,
-        mode=args.mode,
-        image=args.docker_origin_image,
-        origin_build=args.origin_build,
-        generator_build=args.generator_build,
-        geodata=args.geodata,
-        lab_root=args.lab_root,
-        package_version=args.package_version,
-        alias=args.alias,
-        system_dns=args.system_dns,
-        core_binary_sha256=args.core_binary_sha256,
-        preflight_only=args.preflight_only,
-        linux_reference_build=args.linux_reference_build,
-        kernel_manifest=args.kernel_manifest,
-    )
-    print(json.dumps(report, indent=2))
-    return 0
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

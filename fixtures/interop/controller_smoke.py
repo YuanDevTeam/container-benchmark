@@ -20,9 +20,8 @@ from pathlib import Path
 
 from mihomo_probe import tcp_connect
 
-from container_benchmark.interop.h3_pressure import validate_tun_result
 from container_benchmark.interop.processes import OwnedProcess
-from container_benchmark.tun_workload import RealTunWorkload
+from container_benchmark.tun_workload import RealTunWorkload, validate_tun_result
 
 CONTROLLER, PEER, ORIGIN = 19090, 25803, 26503
 TUN_WITNESS = b"controller-real-tun-witness"

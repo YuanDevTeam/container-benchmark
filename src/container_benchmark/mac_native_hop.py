@@ -11,9 +11,13 @@ import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .mac_full_plan import OPENWRT_PACKET_PATH
+
 SOURCE = "owned-apple-hy2-path-origin-ack-v1"
 CORE_FEATURE = "interop-test-hy2-hop"
 PEER_COUNTER_BASIS = "mac-window-pre-nat-udp-counter-delta-v1"
+ROUTER_SOURCE = "owned-openwrt-hy2-path-origin-ack-v1"
+ROUTER_COUNTER_BASIS = "openwrt-window-pre-nat-udp-counter-delta-v1"
 PATH_RECEIPT = "hy2-hop-paths.jsonl"
 PROFILES = {
     "hysteria2-native-hop": tuple(range(25020, 25036)),
@@ -64,13 +68,27 @@ def _same_scope(row, scope):
     return all(row.get(key) == value for key, value in scope.items())
 
 
-def _scope(record, driver_manifest, public_manifest):
+def _scope(record, driver_manifest, public_manifest, router):
     profile = public_manifest.get("profileID")
     mode = public_manifest.get("processingMode")
     window = public_manifest.get("windowID")
     run = driver_manifest.get("runID")
     driver_window = driver_manifest.get("windowID")
     ports = PROFILES.get(profile)
+    if router:
+        _require(
+            driver_manifest.get("path") == OPENWRT_PACKET_PATH
+            and driver_manifest.get("serverBackend") == "apple-container"
+            and record.get("linuxGuestJoined") is True
+            and _map(record.get("cleanup")).get("exactResourcesClosed") is True,
+            "router_isolation",
+        )
+    else:
+        _require(
+            _map(record.get("serverTopology")).get("backend") == "apple-container"
+            and _map(record.get("isolation")).get("restored") is True,
+            "scope",
+        )
     _require(
         ports is not None
         and mode in ("js", "mixed")
@@ -87,8 +105,6 @@ def _scope(record, driver_manifest, public_manifest):
         and record.get("preflightOnly") is False
         and record.get("executionStatus") == "MEASURED"
         and record.get("networkExecuted") is True
-        and _map(record.get("serverTopology")).get("backend") == "apple-container"
-        and _map(record.get("isolation")).get("restored") is True
         and all(
             _map(record.get("inputVerification")).get(phase) is True
             for phase in ("before", "after")
@@ -105,14 +121,15 @@ def _scope(record, driver_manifest, public_manifest):
     }, ports
 
 
-def _peer(record, driver_manifest, scope, ports):
+def _peer(record, driver_manifest, scope, ports, router):
     peer = _map(record.get("peer"))
     topology = _map(record.get("serverTopology"))
     ingress = peer.get("peerIngressIPv4")
+    endpoint = peer.get("peerIPv4") if router else topology.get("peerIngressIPv4")
     _require(
         isinstance(ingress, str)
         and ipaddress.IPv4Address(ingress).is_private
-        and ingress == peer.get("peerSourceIPv4") == topology.get("peerIngressIPv4")
+        and ingress == peer.get("peerSourceIPv4") == endpoint
         and driver_manifest.get("expectedOriginSourceIPv4ByBranch")
         == {"hit": ingress, "miss": ingress}
         and peer.get("status") == "PASS"
@@ -134,12 +151,13 @@ def _peer(record, driver_manifest, scope, ports):
         "peer_binary",
     )
     window_scope = {key: scope[key] for key in ("runID", "windowID")}
-    window_key = f"mac:{scope['runID']}:{scope['windowID']}"
+    kind = "linux" if router else "mac"
+    window_key = f"{kind}:{scope['runID']}:{scope['windowID']}"
     window = _map(_map(identity.get("windows")).get(window_key))
-    snapshots = _map(peer.get("macHopPortSnapshots"))
+    snapshots = _map(peer.get(kind + "HopPortSnapshots"))
     counts = {}
     for phase in ("before", "after"):
-        boundary = {**window_scope, "kind": "mac", "phase": phase}
+        boundary = {**window_scope, "kind": kind, "phase": phase}
         proof = _map(window.get(phase + "Verification"))
         _require(
             _same_scope(proof, boundary) and proof.get("verified") is True,
@@ -216,8 +234,45 @@ def _client_owner(record, scope, ingress, ports):
     return path_receipt
 
 
+def _router_owner(record, scope):
+    from .linux_compound_guest import CLEANUP_REQUIREMENTS
+    from .mac_full_collect import _linux_tun_verified
+
+    guest = _map(record.get("linuxGuest"))
+    execution = _map(guest.get("execution"))
+    memory = _map(guest.get("memory"))
+    owner = _map(execution.get("coreProcess"))
+    image = _map(memory.get("identity")).get("executable_device_inode")
+    build = _map(_map(record.get("build")).get("record"))
+    pid = memory.get("pid")
+    _require(
+        guest.get("status") == "GUEST_MEASURED"
+        and guest.get("runID") == scope["runID"]
+        and guest.get("windowID") == scope["windowID"]
+        and guest.get("processingMode") == scope["processingMode"]
+        and execution.get("packetPath") == OPENWRT_PACKET_PATH
+        and execution.get("inputsVerified") is True
+        and build.get("hy2HopWitnessFeature") == CORE_FEATURE
+        and execution.get("coreSHA256") == build.get("binarySHA256")
+        and _count(pid)
+        and pid > 0
+        and owner.get("pid") == pid
+        and image
+        and owner.get("executableDeviceInode") == image
+        and _linux_tun_verified(
+            _map(guest.get("tun")), execution, pid, scope["profileID"]
+        )
+        is True
+        and all(
+            _map(guest.get("cleanup")).get(key) is True for key in CLEANUP_REQUIREMENTS
+        ),
+        "router_owner",
+    )
+    return {"sha256": guest.get("hy2HopPathSHA256")}
+
+
 def read_owned_paths(root):
-    """Load the exact file exported by the stopped, owner-checked test NE."""
+    """Load the exact file exported by the stopped, owner-checked client."""
     root = Path(root)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     directory = os.open(root, flags)
@@ -492,7 +547,10 @@ def _ack_ports(
     clock=_CLOCK,
     source_port_base=54000,
 ):
-    client = _map(_map(record.get("driver")).get("client"))
+    if manifest.get("path") == OPENWRT_PACKET_PATH:
+        client = _map(_map(record.get("linuxGuest")).get("driver"))
+    else:
+        client = _map(_map(record.get("driver")).get("client"))
     witness = _map(client.get("nativeHopAckWitness"))
     samples = witness.get("samples")
     _require(
@@ -563,8 +621,10 @@ def verify_native_hop_business(
 ):
     """Return only the bounded joined proof, never paths, tuples or ACK records."""
     scope = {}
+    router = public_manifest.get("packetPath") == OPENWRT_PACKET_PATH
+    source = ROUTER_SOURCE if router else SOURCE
     try:
-        scope, candidates = _scope(record, driver_manifest, public_manifest)
+        scope, candidates = _scope(record, driver_manifest, public_manifest, router)
         owners = _map(record.get("origins"))
         _require(
             set(owners) == {"hit", "miss"}
@@ -574,8 +634,12 @@ def verify_native_hop_business(
             ),
             "origin_owners",
         )
-        ingress, observed = _peer(record, driver_manifest, scope, candidates)
-        path_receipt = _client_owner(record, scope, ingress, candidates)
+        ingress, observed = _peer(record, driver_manifest, scope, candidates, router)
+        path_receipt = (
+            _router_owner(record, scope)
+            if router
+            else _client_owner(record, scope, ingress, candidates)
+        )
         generations = _read_generations(
             read_owned_paths(root), path_receipt, ingress, candidates
         )
@@ -602,7 +666,7 @@ def verify_native_hop_business(
         return {
             **scope,
             "schemaVersion": 1,
-            "source": SOURCE,
+            "source": source,
             "coreFeature": CORE_FEATURE,
             "status": "UNKNOWN",
             "businessAcrossHops": None,
@@ -613,12 +677,13 @@ def verify_native_hop_business(
     return {
         **scope,
         "schemaVersion": 1,
-        "source": SOURCE,
+        "source": source,
         "coreFeature": CORE_FEATURE,
-        "peerCounterBasis": PEER_COUNTER_BASIS,
+        "peerCounterBasis": ROUTER_COUNTER_BASIS if router else PEER_COUNTER_BASIS,
         "status": "PASS",
         "businessAcrossHops": True,
         "observerJoined": True,
         "coverage": "existing validated UDP-up business only",
+        **({"actualTrafficPorts": sorted(observed)} if router else {}),
         "generationProofs": proofs,
     }

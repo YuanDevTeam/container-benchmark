@@ -256,8 +256,7 @@ def _drop_business(probe, tun, case, origin, stack):
 
 
 def guest(root):
-    from ..tun_workload import RealTunWorkload
-    from .h3_pressure import validate_tun_result
+    from ..tun_workload import RealTunWorkload, validate_tun_result
 
     if sys.platform != "linux" or os.environ.get("VOLE_INTEROP_ISOLATED") != "1":
         raise RuntimeError("owned Linux functional consumer required")
@@ -420,7 +419,6 @@ def dns_origin(root):
 
 
 def run(source, binary, output, selected=None):
-    from ..server_vm_source import interop_source
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
 
     requested = selected or [case["id"] for case in cases()]
@@ -467,7 +465,7 @@ def run(source, binary, output, selected=None):
                     {
                         "origin": origin.ipv4,
                         "consumer": consumer.ipv4,
-                        "source": interop_source(consumer, origin, report),
+                        "source": consumer.ipv4,
                         "cases": requested,
                     },
                 )

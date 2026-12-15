@@ -177,6 +177,19 @@ def _restrict_android_origins(guest, root, addresses, case, destinations):
     ] + [{"outbound": "drop", "addr": "*"}]
 
 
+def _release_version(release):
+    if not isinstance(release, str):
+        return None
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", release)
+    return tuple(map(int, match.groups())) if match is not None else None
+
+
+def uses_private_drop_policy(release):
+    """Official TUIC v2.0.0+ drops private destinations unless opted out."""
+    version = _release_version(release)
+    return version is not None and version >= (2, 0, 0)
+
+
 def configure(
     selected,
     root,
@@ -186,6 +199,7 @@ def configure(
     *,
     allowed_origin_ips=None,
     mac_udp_destinations=None,
+    release=None,
 ):
     """Write normal servers and exact owned-origin ACLs, preserving QUIC defaults."""
     from . import mihomo_interop as reference
@@ -253,7 +267,12 @@ def configure(
             "log_level": "warn",
         }
         if mac_udp_destinations is not None:
-            config["experimental"] = {"drop_private": False, "drop_loopback": True}
+            policy = {"drop_private": False, "drop_loopback": True}
+            version = _release_version(release)
+            if version is not None and version >= (2, 3, 0):
+                config["security"] = policy
+            else:
+                config["experimental"] = policy
             if "android_published_ipv4" in case:
                 config["acl"] = _restrict_android_origins(
                     guest, root, allowed, case, mac_udp_destinations

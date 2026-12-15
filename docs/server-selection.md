@@ -66,4 +66,4 @@ MASQUE/H2 IP 的受控 Linux 夹具在原单个 TUN 输出 worker 内合批已�
 
 公共压力生成器发送 IP 目标，不以 Trojan domain-UDP 名称宣称验证域名编码；TCP／WS／gRPC 基础压力路径使用 Mihomo。真实域名编码由主互通用例对 Xray-core 验证。静态选端、配置生成、离线检查或短前检均不能代签正式压力。
 
-历史结果保留原服务端、版本、源码与负载身份，不自动代签新的路由或后续版本；客户端始终为 Vole、Mihomo。历史覆盖和验证边界见 [协议结果](protocol-results.md) 与 [已知问题](known-issues.md)。平台和真机另行验收。
+历史结果保留原服务端、版本、源码与负载身份，不自动代签新的路由或后续版本；客户端始终为 Vole、Mihomo。平台和真机另行验收。

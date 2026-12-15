@@ -146,9 +146,19 @@ class NativeProcess:
     RSS is a metric, not an acceptance gate; brief exit races remain unobservable.
     """
 
-    def __init__(self, argv, work, *, pass_fds=(), env=None, memory_diagnostics=False):
+    def __init__(
+        self,
+        argv,
+        work,
+        *,
+        pass_fds=(),
+        env=None,
+        memory_diagnostics=False,
+        system_memory=None,
+    ):
         if sys.platform != "linux" or os.environ.get("BENCHMARK_ISOLATED") != "1":
             raise RuntimeError("core measurement requires the owned Linux guest")
+        self.system_memory = system_memory
         self.work = Path(work)
         self.work.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
@@ -258,6 +268,26 @@ class NativeProcess:
                 }
             if identity != self.identity:
                 raise RuntimeError("measured core PID identity changed")
+            if (
+                self.record["samples"] % 10 == 0
+                and getattr(self, "system_memory", None) is not None
+            ):
+                try:
+                    available = next(
+                        line
+                        for line in Path("/proc/meminfo").read_text().splitlines()
+                        if line.startswith("MemAvailable:")
+                    )
+                    amount = int(available.split()[1]) * 1024
+                except (OSError, StopIteration, ValueError, IndexError):
+                    self.system_memory["missing"] += 1
+                else:
+                    self.system_memory["samples"] += 1
+                    self.system_memory.setdefault("initialBytes", amount)
+                    self.system_memory["lastBytes"] = amount
+                    self.system_memory["minBytes"] = min(
+                        amount, self.system_memory.get("minBytes", amount)
+                    )
             self.record["samples"] += 1
             self.record["peak_threads"] = max(
                 self.record.get("peak_threads", 0), row["threads"]

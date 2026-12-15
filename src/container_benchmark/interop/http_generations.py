@@ -489,8 +489,7 @@ def body_stop(invoke, instance, configured, tun, root, peer, record):
 
 
 def guest(root):
-    from ..tun_workload import RealTunWorkload
-    from .h3_pressure import validate_tun_result
+    from ..tun_workload import RealTunWorkload, validate_tun_result
 
     if sys.platform != "linux" or os.environ.get("VOLE_INTEROP_ISOLATED") != "1":
         raise RuntimeError("native HTTP generations require the owned Linux consumer")
@@ -549,7 +548,6 @@ def guest(root):
 
 
 def run(source, library, output):
-    from ..server_vm_source import interop_source
     from .mihomo_lab import Guest, Session, install_tools, owned_network, prepare_tools
 
     report = {
@@ -589,7 +587,7 @@ def run(source, library, output):
                     {
                         "origin": origin.ipv4,
                         "consumer": consumer.ipv4,
-                        "source": interop_source(consumer, origin, report),
+                        "source": consumer.ipv4,
                         "control_token": secrets.token_urlsafe(),
                         "leaf_sha256": leaf,
                         "cases": ["reload-generation"],

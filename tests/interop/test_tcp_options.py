@@ -118,13 +118,10 @@ class SharedModuleBaselineTests(unittest.TestCase):
             commands = []
 
             class Guest:
-                def __init__(self, _root, _image, *, role, layout=None):
+                def __init__(self, _root, _image, *, role):
                     self.role = role
-                    self.layout = layout
                     self.name = "offline-" + role
-                    self.record = (
-                        {"backend": "ssh-vm"} if role == "protocol-peer" else {}
-                    )
+                    self.record = {}
                     self.ipv4 = "192.0.2.2" if role == "protocol-peer" else "192.0.2.3"
 
                 def __enter__(self):
@@ -135,19 +132,7 @@ class SharedModuleBaselineTests(unittest.TestCase):
 
                 def execute(self, argv, log, **_kwargs):
                     commands.append(argv)
-                    if argv == ["ip", "-j", "route", "get", "192.0.2.2"]:
-                        log.write_text(
-                            json.dumps(
-                                [
-                                    {
-                                        "dst": "192.0.2.2",
-                                        "dev": "eth0",
-                                        "gateway": "192.0.2.1",
-                                    }
-                                ]
-                            )
-                        )
-                    elif self.role == "protocol-peer":
+                    if self.role == "protocol-peer" and "nohup" in argv[-1]:
                         (root / "tcp-options-peer-result.json").write_text(
                             json.dumps({"status": "PASS"})
                         )
@@ -180,9 +165,6 @@ class SharedModuleBaselineTests(unittest.TestCase):
                 patch.object(fixture, "prepare_peers"),
                 patch.object(fixture, "wait_for"),
                 patch.object(
-                    fixture, "watch_server_files", return_value=contextlib.nullcontext()
-                ),
-                patch.object(
                     fixture,
                     "multipath_environment",
                     return_value=contextlib.nullcontext({}),
@@ -194,14 +176,7 @@ class SharedModuleBaselineTests(unittest.TestCase):
                 ) as modules,
                 patch(
                     "container_benchmark.linux_builder.LinuxGuest", side_effect=Guest
-                ) as client,
-                patch(
-                    "container_benchmark.server_vm.ServerGuest", side_effect=Guest
-                ) as server,
-                patch(
-                    "container_benchmark.server_vm_source.interop_source",
-                    return_value="192.0.2.3",
-                ),
+                ) as container,
                 patch("container_benchmark.interop.mihomo_lab.install_tools"),
             ):
                 fixture.run(
@@ -215,22 +190,23 @@ class SharedModuleBaselineTests(unittest.TestCase):
                         "brutal-h2mux-local-absent",
                     ],
                 )
-            client.assert_called_once_with(root, "image", role="core")
-            server.assert_called_once_with(
-                root, "image", role="protocol-peer", layout="interop"
-            )
+            container.assert_any_call(root, "image", role="core")
+            container.assert_any_call(root, "image", role="protocol-peer")
             report = json.loads(output.read_text())
             self.assertEqual(report["status"], "PARTIAL")
             self.assertEqual(session.status, "PARTIAL")
             self.assertEqual(
                 {case["id"] for case in report["results"][0]["cases"]},
-                {"mptcp-negotiated", "brutal-h2mux-server-disabled"},
+                {
+                    "mptcp-negotiated",
+                    "mptcp-two-subflows",
+                    "brutal-h2mux-server-disabled",
+                },
             )
             self.assertEqual(
                 {case["id"] for case in report["not_applicable_cases"]},
-                {"brutal-h2mux-local-absent", "mptcp-two-subflows"},
+                {"brutal-h2mux-local-absent"},
             )
-            self.assertFalse(report["multipath_peer_route"]["on_link"])
             self.assertTrue(
                 all(call.kwargs.get("enabled", True) for call in modules.call_args_list)
             )

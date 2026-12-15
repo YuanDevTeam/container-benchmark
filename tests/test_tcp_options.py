@@ -10,56 +10,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
-from container_benchmark import pressure_batch, tcp_options
-from container_benchmark.pressure_catalog import catalogue
-from container_benchmark.pressure_peers import PeerLab
+from container_benchmark import tcp_options
 
 
 class TcpOptionsTests(unittest.TestCase):
-    def test_batch_keeps_mptcp_global_state_out_of_brutal_process(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary) / "pressure-peers"
-            (root / "peer").mkdir(parents=True)
-            (root / "artifacts").mkdir()
-            for name in ("cert.pem", "key.pem"):
-                (root / "peer" / name).write_text("fixture")
-            guest = Mock(ipv4="192.0.2.2", record={})
-            owner = PeerLab(root, guest, "pin", SimpleNamespace(ipv4="192.0.2.3"))
-            owner.prepare, owner.start, owner.stop = Mock(), Mock(), Mock()
-            profiles = [
-                catalogue()[name]
-                for name in (tcp_options.BRUTAL_PROFILE, tcp_options.MPTCP_PROFILE)
-            ]
-            with pressure_batch.serving(owner, profiles) as peers:
-                commands = owner.start.call_args.args[0]
-                self.assertEqual(
-                    sum(
-                        any(arg.endswith("/mihomo") for arg in command["argv"])
-                        for command in commands
-                    ),
-                    2,
-                )
-                config = json.loads((root / "peer/batch-mihomo.json").read_text())
-                self.assertFalse(config["inbound-mptcp"])
-                self.assertEqual(len(config["listeners"]), 1)
-                server = config["listeners"][0]["mux-option"]["brutal"]
-                self.assertTrue(server["enabled"])
-                self.assertEqual(server["up"], "3 Gbps")
-                private = json.loads(
-                    (
-                        root
-                        / "profiles"
-                        / tcp_options.MPTCP_PROFILE
-                        / "peer/batch-custom.json"
-                    ).read_text()
-                )
-                self.assertTrue(private["inbound-mptcp"])
-                self.assertNotIn("mux-option", private["listeners"][0])
-                self.assertTrue(peers[tcp_options.MPTCP_PROFILE]["node"]["mptcp"])
-                client = peers[tcp_options.BRUTAL_PROFILE]["node"]["smux"]
-                self.assertEqual(client["protocol"], "h2mux")
-                self.assertEqual(client["brutal-opts"]["down"], server["up"])
-
     def test_module_cleanup_runs_after_partial_load_but_never_for_probe(self):
         for enabled in (True, False):
             with (
@@ -111,44 +65,6 @@ class TcpOptionsTests(unittest.TestCase):
                         with tcp_options.module_context(guest, enabled=False) as record:
                             self.assertFalse(record["module_loaded"])
                         self.assertEqual(actions, ["probe"])
-
-    def test_vm_brutal_module_is_observed_and_left_preloaded(self):
-        proof = {
-            "status": "PASS",
-            "kernelRelease": "7.3.0-11-generic",
-            "brutalVersion": "2.0.1",
-            "mptcpEnabled": 1,
-            "moduleSignatureEnforced": True,
-            "congestionControl": "bbr",
-        }
-        with tempfile.TemporaryDirectory() as temporary:
-            guest = SimpleNamespace(
-                record={"backend": "ssh-vm", "kernelPreflight": proof},
-                root=Path(temporary),
-                execute=Mock(),
-            )
-
-            def observe(argv, output, *, timeout):
-                self.assertIn("import kernel_proof", argv[-1])
-                self.assertEqual(timeout, 15)
-                output.write_text(json.dumps(proof))
-
-            guest.execute.side_effect = observe
-            with tcp_options.module_context(guest) as record:
-                self.assertTrue(record["module_loaded"])
-                self.assertFalse(record["loaded_by_fixture"])
-                self.assertNotIn("cleanup", record)
-            self.assertEqual(record["cleanup"], "PASS")
-            self.assertEqual(guest.execute.call_count, 2)
-            self.assertTrue(record["default_congestion_control"]["unchanged"])
-
-            guest.record["kernelPreflight"] = proof | {"moduleSignatureEnforced": False}
-            with (
-                self.assertRaisesRegex(RuntimeError, "verified native VM"),
-                tcp_options.module_context(guest),
-            ):
-                self.fail("untrusted module cannot enter the VM fixture")
-            self.assertEqual(guest.execute.call_count, 2)
 
     def test_module_preflight_checks_registration_without_tcp_close_sockopts(self):
         with (

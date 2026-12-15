@@ -22,7 +22,6 @@ import stat
 import subprocess
 import sys
 import time
-import tomllib
 import uuid
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
@@ -33,20 +32,19 @@ from .mac_driver import _save_private
 from .mac_full_acceptance import ACTUAL_IO_QUALIFICATION, RAW_DELIVERY_POLICY
 from .mac_full_plan import WORKLOAD_VERSION, digest, planned_udp_packets, workload
 from .mac_http_h2_source import h2_source, is_registry_h2
-from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
+from .native_load_generator_build import (
+    COMMON,
+    FIXTURE,
+    shared_sources,
+    stage_generator,
+    validate_lock,
+)
+from .native_load_generator_build import (
+    PACKAGE as LOAD_GENERATOR_NAME,
+)
+from .paths import BENCHMARK_ROOT
 from .port_budget import validate_case_ports
 
-SHARED_TOPLEVEL = (
-    "full_client.rs",
-    "full_control.rs",
-    "full_pacer.rs",
-    "full_udp.rs",
-    "compound_dns.rs",
-    "critical_timer.rs",
-    "generator_policy_observation.rs",
-)
-FIXTURE = FIXTURE_ROOT / "mac_full_reference"
-LOAD_GENERATOR_NAME = "vole-load-generator"
 LOAD_GENERATOR_ARTIFACT = f"artifacts/{LOAD_GENERATOR_NAME}"
 CLIENT_ADDRESS = "198.18.0.2"
 CONTROLLER = "127.0.0.1:29090"
@@ -54,7 +52,10 @@ DOCKER_CONTROL_CARRIER = "docker-netns-fd"
 MAX_JSON_BYTES = 8 * 1024 * 1024
 NATIVE_RUNTIME_ROOT = Path("/run")
 ROUTING_WAIT_NS = 60_000_000_000
-ROUTING_GUARD_NS = 1_100_000_000
+ROUTING_EARLY_WINDOW_NS = 8_000_000_000
+ROUTING_REQUEST_TIMEOUT_NS = 250_000_000
+ROUTING_GUARD_NS = 350_000_000
+ROUTING_MAX_QUERIES = 240
 DIFFERENCES = {
     "samePlatform": False,
     "referenceClient": "mihomo",
@@ -112,36 +113,6 @@ def _private_address(value):
     ):
         raise ValueError("reference requires explicit owned RFC1918 targets")
     return value
-
-
-def shared_sources(directory):
-    """Freeze the actual common modules, including their nested implementations."""
-    directory = Path(directory).resolve(strict=True)
-    paths = [directory / name for name in SHARED_TOPLEVEL]
-    paths += sorted((directory / "full_client").rglob("*.rs"))
-    if not (directory / "full_client/report.rs").is_file():
-        raise ValueError("common full client source tree is incomplete")
-    result = {}
-    for path in paths:
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("common reference source is missing or is a symlink")
-        result[path.relative_to(directory).as_posix()] = sha256(path)
-    return result
-
-
-def _validate_reference_lock(original_path, resolved_path):
-    def identities(path):
-        return {
-            (row["name"], row["version"], row.get("source"), row.get("checksum"))
-            for row in tomllib.loads(Path(path).read_text())["package"]
-        }
-
-    if identities(resolved_path) - identities(original_path) != {
-        (LOAD_GENERATOR_NAME, "0.1.0", None, None)
-    }:
-        raise ValueError(
-            "reference resolution changed approved Core/Mac dependency identities"
-        )
 
 
 def _validate_reference_h2_graph(metadata, selection):
@@ -207,15 +178,14 @@ def build_reference(
         driver_feature == "linux-vole" and mac_build_record is not None
     ):
         raise ValueError("select the raw reference or strict Vole client build")
-    shared_source = Path(shared_source or FIXTURE_ROOT / "mac_http/src").resolve(
-        strict=True
-    )
-    source_files = shared_sources(shared_source)
+    shared_source = Path(shared_source or COMMON).resolve(strict=True)
     source = Path(source).resolve(strict=True)
     core_source = source_identity(source)
     selected_h2 = h2_source(source)
     benchmark = source_identity(BENCHMARK_ROOT)
-    if benchmark.get("dirty") is not False or core_source.get("dirty") is not False:
+    if core_source["dirty"] or subprocess.check_output(
+        ["git", "status", "--porcelain", "--", str(FIXTURE)], cwd=BENCHMARK_ROOT
+    ):
         raise ValueError(
             "commit Core and benchmark common sources before the reference build"
         )
@@ -223,16 +193,8 @@ def build_reference(
     if root.exists():
         raise ValueError("reference build requires a fresh owned root")
     root.mkdir(mode=0o700, parents=True)
-    (root / "shared").mkdir(mode=0o700)
-    for relative, expected in source_files.items():
-        target = root / "shared" / relative
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        shutil.copyfile(shared_source / relative, target)
-        if sha256(target) != expected:
-            raise ValueError("common workload source changed while staging")
     crate = root / "reference"
-    shutil.copytree(FIXTURE / "src", crate / "src")
-    shutil.copyfile(FIXTURE / "Cargo.toml.in", crate / "Cargo.toml")
+    source_files = stage_generator(crate, shared_source)
     original_lock = Path(lockfile) if lockfile is not None else source / "Cargo.lock"
     seed = sha256(original_lock)
     shutil.copyfile(original_lock, crate / "Cargo.lock")
@@ -253,7 +215,7 @@ def build_reference(
             root / "lock.log",
             timeout=120,
         )
-        _validate_reference_lock(original_lock, crate / "Cargo.lock")
+        validate_lock(original_lock, crate / "Cargo.lock")
         builder.execute(
             [
                 "/bin/sh",
@@ -304,7 +266,7 @@ def build_reference(
         raise RuntimeError("reference builder did not join")
     if (
         shared_sources(shared_source) != source_files
-        or source_identity(BENCHMARK_ROOT) != benchmark
+        or sha256(FIXTURE / "Cargo.toml") != sha256(crate / "Cargo.toml")
         or source_identity(source) != core_source
     ):
         raise RuntimeError("common workload sources changed during the reference build")
@@ -399,8 +361,9 @@ def prepare_reference(
     expected_origin_source_ipv4,
     proxy_node=None,
     reference_ids=None,
+    dns_source_ipv4=None,
 ):
-    """Create a distinct raw reference manifest without weakening the Mac one.
+    """Create a distinct raw reference manifest without weakening the Vole one.
 
     ``proxy_node`` must be the actual Linux-client node, with path-valued fields
     already under this caller's mounted input root. Mac private paths are rejected.
@@ -410,7 +373,7 @@ def prepare_reference(
         manifest.get("mode") not in ("js", "mixed")
         or manifest.get("workloadVersion") != WORKLOAD_VERSION
     ):
-        raise ValueError("reference requires a frozen new-scope js/mixed Mac manifest")
+        raise ValueError("reference requires a frozen ordinary js/mixed Vole manifest")
     if manifest.get("referenceClient") is not None:
         raise ValueError("a reference manifest cannot be used as its own original")
     run_id, window_id = new_reference_ids() if reference_ids is None else reference_ids
@@ -491,6 +454,42 @@ def prepare_reference(
     shutil.copyfile(origin_ca, root / "origin-ca.pem")
     value = deepcopy(manifest)
     value.pop("nativeHopAckWitness", None)
+    # The shared CLI deliberately rejects raw manifests that still select the
+    # strict Vole driver. Neither its control credentials nor CA are needed here.
+    for field in (
+        "executionDriver",
+        "controllerToken",
+        "controllerPort",
+        "acceptanceManifestFile",
+    ):
+        value.pop(field, None)
+    if dns_source_ipv4 is not None:
+        value["dnsCarrier"]["sourceIPv4"] = _private_address(dns_source_ipv4)
+    differences = DIFFERENCES.copy()
+    if manifest.get("executionDriver") == "linux-vole" or manifest.get("path") in (
+        "windows-uwp",
+        "android-vpnservice-real-tun",
+    ):
+        differences.pop("macPacketPath")
+        differences.update(
+            samePlatform=manifest["path"] == "linux-real-tun",
+            volePacketPath=manifest["path"],
+            scheduling="independent guest, inherited Linux thread policy",
+            memory="Mihomo Linux RSS for observation only",
+            dns="same owned CN origin with a distinct source and nonce",
+        )
+    if manifest.get("path") == "windows-uwp":
+        value.pop("udpSourceBasePort", None)
+        differences["udpSourceBasePort"] = 54000
+    if manifest.get("path") == "android-vpnservice-real-tun":
+        # The phone sees two port ranges on a single wired address. The
+        # reference guest reaches the very same listeners by private IP.
+        from .android_matrix import map_reference_origins
+
+        map_reference_origins(value, inputs_root)
+        differences["publication"] = (
+            "same Apple Container servers via their private IPs"
+        )
     original_mode = value["mode"]
     original_window = value["windowID"]
     declared_server_runs = {
@@ -500,6 +499,7 @@ def prepare_reference(
     value.update(
         {
             "mode": "off",
+            "mitmEnabled": False,
             "referenceClient": "mihomo",
             "referenceMeasurementPolicy": RAW_DELIVERY_POLICY,
             "referenceForProcessingMode": original_mode,
@@ -509,12 +509,12 @@ def prepare_reference(
             "token": os.urandom(32).hex(),
             "path": "linux-real-tun",
             "fixtureClientIPv4": CLIENT_ADDRESS,
-            "samePlatform": False,
+            "samePlatform": differences["samePlatform"],
             "generatorThreadPolicy": "inherit",
             "generatorTimerBackend": "ordinary",
             "generatorTimerScheduling": "qos",
             "generatorDnsRuntime": "dedicated",
-            "referenceDifferences": DIFFERENCES,
+            "referenceDifferences": differences,
             "declaredOriginServerRunIDs": declared_server_runs,
         }
     )
@@ -637,15 +637,15 @@ def prepare_reference(
         "metricPolicy": RAW_DELIVERY_POLICY,
         "referenceForProcessingMode": original_mode,
         "referenceForDriverWindowID": original_window,
-        "samePlatform": False,
+        "samePlatform": value["samePlatform"],
         "mode": "off",
         "frozenInputs": frozen,
         "inputsSHA256": digest(frozen),
-        "differences": DIFFERENCES,
+        "differences": differences,
         "geoDataSHA256": geodata,
         "referenceDriverRunID": value["runID"],
         "declaredOriginServerRunIDs": declared_server_runs,
-        "macManifestSHA256": digest(manifest),
+        "voleManifestSHA256": digest(manifest),
         "networkExecuted": False,
     }
     save(root / "reference-preparation.json", record)
@@ -845,6 +845,8 @@ def run_reference(client_guest, root, prepared, reference_build, *, mihomo=None)
             raise ValueError("frozen reference input changed")
     if reference_build.get("builderJoinedBeforeLoad") is not True:
         raise ValueError("reference builder must stop before runtime load")
+    if reference_build.get("executionDriver") == "linux-vole":
+        raise ValueError("the strict Vole generator cannot measure raw delivery")
     if (
         shared_sources(reference_build["sharedSourceRoot"])
         != reference_build["sharedSources"]
@@ -1094,6 +1096,45 @@ def _routing_connection(manifest, connection):
     }
 
 
+def _unmatched_udp_sample(manifest, connection, samples):
+    """Keep one diagnostic per owned origin without retaining any unknown host."""
+    metadata = _mapping(connection.get("metadata"))
+    try:
+        source = int(metadata["sourcePort"])
+        destination = int(metadata["destinationPort"])
+    except (KeyError, TypeError, ValueError):
+        return
+    for flow in _rows(manifest.get("fullFlows")):
+        branch = flow.get("cnBranch")
+        if branch not in ("hit", "miss") or branch in samples:
+            continue
+        if flow.get("family") != "udp" or source != 54000 + flow["flow"]:
+            continue
+        chains = connection.get("chains")
+        host = metadata.get("host")
+        samples[branch] = {
+            "sourcePort": source,
+            "destinationPort": destination,
+            "ipMatchesOrigin": any(
+                t.get("cnBranch") == branch
+                and t.get("ipv4") == metadata.get("destinationIP")
+                for t in _rows(manifest.get("targets"))
+            ),
+            "hostPresent": bool(host),
+            "hostMatchesOrigin": bool(host)
+            and any(
+                t.get("cnBranch") == branch and t.get("host") == host
+                for t in _rows(manifest.get("targets"))
+            ),
+            "matchedGeoSiteCN": str(connection.get("rule")).lower() == "geosite"
+            and str(connection.get("rulePayload")).lower() == "cn",
+            "groups": [
+                g for g in ("CN", "OTHER") if isinstance(chains, list) and g in chains
+            ],
+        }
+        return
+
+
 def _required_routes(manifest):
     return {row["family"] + "-" + row["cnBranch"] for row in manifest["targets"]} | {
         "udp-" + str(row["flow"])
@@ -1103,7 +1144,9 @@ def _required_routes(manifest):
 
 
 def _controller_connections(*, authorization=None):
-    connection = http.client.HTTPConnection(CONTROLLER, timeout=0.5)
+    connection = http.client.HTTPConnection(
+        CONTROLLER, timeout=ROUTING_REQUEST_TIMEOUT_NS / 1e9
+    )
     try:
         headers = {"Connection": "close"}
         if authorization is not None:
@@ -1130,7 +1173,7 @@ def _observe_routes(manifest, process, launch_monotonic_ns, *, fetch_connections
     if fetch_connections is None:
         fetch_connections = _controller_connections
     wait_cutoff = launch_monotonic_ns + ROUTING_WAIT_NS
-    early_cutoff = launch_monotonic_ns + 5_000_000_000
+    early_cutoff = launch_monotonic_ns + ROUTING_EARLY_WINDOW_NS
     result = {
         "kind": "linux-real-tun-controller-preparation-v2",
         "started": True,
@@ -1146,7 +1189,7 @@ def _observe_routes(manifest, process, launch_monotonic_ns, *, fetch_connections
         "cutoffUnixNS": None,
         "preparationBarrier": None,
         "clockProjection": None,
-        "requestTimeoutNS": 500_000_000,
+        "requestTimeoutNS": ROUTING_REQUEST_TIMEOUT_NS,
         "admissionGuardNS": ROUTING_GUARD_NS,
         "sourceRepresentation": "actual Linux namespace tuples; no normalization",
         "queries": [],
@@ -1200,6 +1243,10 @@ def _observe_routes(manifest, process, launch_monotonic_ns, *, fetch_connections
                         else "unmatchedUDPTupleOrShape"
                     )
                     counts[key] += 1
+                    if key == "unmatchedUDPTupleOrShape":
+                        samples = result.setdefault("firstUnmatchedUDP", {})
+                        if len(samples) < 2:
+                            _unmatched_udp_sample(manifest, connection, samples)
                 continue
             counts["matchedUDPTuples" if network == "udp" else "matchedHTTPTuples"] += 1
             if network == "udp" and not row["valid"]:
@@ -1227,11 +1274,11 @@ def _observe_routes(manifest, process, launch_monotonic_ns, *, fetch_connections
             if barrier is not None:
                 result["preparationBarrier"] = barrier
                 break
-            # Retain the old short-lived HTTP witnesses. Reserve at least one
-            # of the same 80-query bound for the post-preparation supplement.
+            # Retain short-lived HTTP witnesses across the 8 s preparation lead
+            # window while reserving at least one query after native barrier.
             if (
                 now + ROUTING_GUARD_NS < early_cutoff
-                and len(result["queries"]) < 79
+                and len(result["queries"]) < ROUTING_MAX_QUERIES - 1
                 and not required.issubset(covered)
             ):
                 query = sample(now, time.time_ns(), "early-preparation")
@@ -1253,7 +1300,7 @@ def _observe_routes(manifest, process, launch_monotonic_ns, *, fetch_connections
         result.update(cutoffMonotonicNS=cutoff, cutoffUnixNS=cutoff_unix)
         if after < before or before < launch_monotonic_ns or before >= wait_cutoff:
             return result
-        for _ in range(80 - len(result["queries"])):
+        for _ in range(ROUTING_MAX_QUERIES - len(result["queries"])):
             if required <= covered:
                 break
             began = time.monotonic_ns()
@@ -1326,9 +1373,11 @@ def _routing_checks(report, manifest):
         and observation.get("windowID") == manifest.get("windowID")
         and _count(launch)
         and projected
-        and 0 < len(queries) <= 80
-        and sum(row.get("phase") == "early-preparation" for row in queries) <= 79
-        and observation.get("earlyCutoffMonotonicNS") == launch + 5_000_000_000
+        and 0 < len(queries) <= ROUTING_MAX_QUERIES
+        and sum(row.get("phase") == "early-preparation" for row in queries)
+        <= ROUTING_MAX_QUERIES - 1
+        and observation.get("earlyCutoffMonotonicNS")
+        == launch + ROUTING_EARLY_WINDOW_NS
         and declaration
         == _mapping(_mapping(driver.get("preparation")).get("measurementBarrier"))
         and declaration.get("schemaVersion") == 1
@@ -1343,7 +1392,7 @@ def _routing_checks(report, manifest):
         and observation.get("preparationWaitCutoffMonotonicNS")
         == launch + ROUTING_WAIT_NS
         and observation.get("admissionGuardNS") == ROUTING_GUARD_NS
-        and observation.get("requestTimeoutNS") == 500_000_000
+        and observation.get("requestTimeoutNS") == ROUTING_REQUEST_TIMEOUT_NS
         and owner.get("createdFresh") is True
         and owner.get("cleanup") is True
         and owner.get("identity") == barrier.get("parentIdentity")
@@ -1370,8 +1419,8 @@ def _routing_checks(report, manifest):
             and (
                 (
                     query.get("phase") == "early-preparation"
-                    and launch <= begin <= end < launch + 5_000_000_000
-                    and begin + ROUTING_GUARD_NS < launch + 5_000_000_000
+                    and launch <= begin <= end < launch + ROUTING_EARLY_WINDOW_NS
+                    and begin + ROUTING_GUARD_NS < launch + ROUTING_EARLY_WINDOW_NS
                 )
                 or (
                     query.get("phase") == "after-native-barrier"
@@ -2230,8 +2279,8 @@ def _guest_run(root, *, tun_factory=None, origin_network_fd=None):
         "status": "ERROR",
         "referenceClient": "mihomo",
         "referenceForProcessingMode": manifest["referenceForProcessingMode"],
-        "samePlatform": False,
-        "differences": DIFFERENCES,
+        "samePlatform": manifest["samePlatform"],
+        "differences": manifest["referenceDifferences"],
         "measurementValid": False,
         "referenceUsable": False,
         "workload": {},
@@ -2248,6 +2297,10 @@ def _guest_run(root, *, tun_factory=None, origin_network_fd=None):
             "official_release_binary"
         )
         is True,
+        "officialMihomo": {
+            key: request["officialMihomo"].get(key)
+            for key in ("release", "asset", "binary_sha256", "archive_sha256")
+        },
         "runInputs": {
             key: value for key, value in request.items() if key.endswith("SHA256")
         },

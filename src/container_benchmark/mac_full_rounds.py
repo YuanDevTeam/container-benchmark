@@ -10,7 +10,6 @@ from copy import deepcopy
 
 from .mac_full_acceptance import SUCCESS_STATUSES, automatic_relative_min_candidates
 from .mac_full_plan import (
-    ANDROID_PACKET_PATH,
     MAX_PRODUCTION_CANDIDATES,
     PROCESSING_MODES,
     WINDOWS_PACKET_PATH,
@@ -86,11 +85,9 @@ class CandidateLedger:
             },
         )
         attempts = entry["attempts"]
-        continued = (
-            manifest["packetPath"] in (WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH)
-            and candidate.get("targetWindowID") == manifest["windowID"]
-            and is_sha256(candidate.get("failedRelativeReportSHA256"))
-        )
+        continued = candidate.get("targetWindowID") == manifest[
+            "windowID"
+        ] and is_sha256(candidate.get("failedRelativeReportSHA256"))
         if len(attempts) >= MAX_PRODUCTION_CANDIDATES or (
             entry["closure"] is not None and not continued
         ):
@@ -186,7 +183,7 @@ class RoundLedger:
             "workloadVersion": WORKLOAD_VERSION,
             "planSHA256": digest(plan),
             "currentBuildIdentity": build_identity,
-            "executionRound": 1,
+            "executionRound": plan["rounds"][0]["executionRound"],
             "status": "MEASURING",
             "nextRoundAllowed": False,
             "primaryMeasurements": {},
@@ -293,11 +290,15 @@ class RoundLedger:
         return deepcopy(row)
 
     def _round(self):
-        return self.plan["rounds"][self.state["executionRound"] - 1]
+        return next(
+            row
+            for row in self.plan["rounds"]
+            if row["executionRound"] == self.state["executionRound"]
+        )
 
     def _accepted(self, assessment, packet_path):
         gates = assessment.get("gates", {})
-        reference_memory = packet_path in (WINDOWS_PACKET_PATH, ANDROID_PACKET_PATH)
+        reference_memory = packet_path != "macos-ne-utun"
         required = (
             "input",
             "tcpIntegrity",
@@ -416,7 +417,7 @@ class RoundLedger:
         current = self._round()
         expected = current["windowIDs"]
         if platform_unsupported and (
-            self.plan.get("scheduleVersion") != "windows-v3"
+            self.plan.get("scheduleVersion") != "matrix-v1"
             or current["name"] != "tcp-mptcp-brutal"
             or tuple(platform_unsupported) != tuple(expected)
             or any(
@@ -502,7 +503,7 @@ class RoundLedger:
 
     def retain_passed_windows(self):
         """Keep the latest formal qualification with its actual build and report."""
-        if self.plan.get("scheduleVersion") != "windows-v3":
+        if self.plan.get("scheduleVersion") != "matrix-v1":
             raise ValueError("carried formal passes require the Windows v3 schedule")
         latest = {
             row["windowID"]: row
@@ -567,7 +568,7 @@ class RoundLedger:
                 "measure all current-round primary windows before optimization"
             )
         passed = set(self.state["currentPasses"])
-        windows_standard = self.plan.get("scheduleVersion") == "windows-v3"
+        windows_standard = self.plan.get("scheduleVersion") == "matrix-v1"
         if target_window_id is not None:
             pending = set(self.state["pendingRegression"])
             previous = self.state["candidates"][-1] if self.state["candidates"] else {}
@@ -679,7 +680,7 @@ class RoundLedger:
 
     def prepare_final_revalidation(self) -> list[str]:
         """Queue every old-build PASS without discarding its historical proof."""
-        if self.state["executionRound"] != len(self.plan["rounds"]):
+        if self.state["executionRound"] != self.plan["rounds"][-1]["executionRound"]:
             raise ValueError("final revalidation starts only after the final round")
         if len(self.state["primaryMeasurements"]) != len(self.windows):
             raise ValueError("all exact primary windows must be measured first")
@@ -740,9 +741,13 @@ class RoundLedger:
             raise ValueError(
                 "current optimization and regression queues must close first"
             )
-        if self.state["executionRound"] >= len(self.plan["rounds"]):
+        if self.state["executionRound"] >= self.plan["rounds"][-1]["executionRound"]:
             raise ValueError("final round already reached; request final qualification")
-        self.state["executionRound"] += 1
+        self.state["executionRound"] = next(
+            r["executionRound"]
+            for r in self.plan["rounds"]
+            if r["executionRound"] > self.state["executionRound"]
+        )
         self.state.update(status="MEASURING", nextRoundAllowed=False)
         return self.state["executionRound"]
 
@@ -790,7 +795,8 @@ class RoundLedger:
             not missing
             and not pending
             and artifact_evidence
-            and self.state["executionRound"] == len(self.plan["rounds"])
+            and self.state["executionRound"]
+            == self.plan["rounds"][-1]["executionRound"]
             and len(self.state["primaryMeasurements"]) == len(self.windows)
             and self.close_round()["status"] == "ROUND_PASSED"
         )
@@ -853,12 +859,14 @@ class RoundLedger:
         instance = cls(plan, build_identity=snapshot.get("currentBuildIdentity"))
         if (
             snapshot.get("retainPassedWindows") is True
-            and plan.get("scheduleVersion") == "windows-v3"
+            and plan.get("scheduleVersion") == "matrix-v1"
         ):
             instance.state["retainPassedWindows"] = True
         if set(snapshot) != set(instance.state):
             raise ValueError("saved ledger fields differ from the explicit schema")
-        if not 1 <= snapshot.get("executionRound", 0) <= len(plan["rounds"]):
+        if snapshot.get("executionRound") not in {
+            r["executionRound"] for r in plan["rounds"]
+        }:
             raise ValueError("invalid saved execution round")
         for field in ("pendingRegression", "optimizationTasks"):
             if not set(snapshot[field]) <= set(instance.windows):

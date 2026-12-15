@@ -20,7 +20,6 @@ import threading
 import time
 from pathlib import Path
 
-from ..server_vm import watch_server_files
 from . import mihomo_interop as reference
 from .mihomo_lab import save, sha256
 from .processes import OwnedProcess
@@ -541,7 +540,7 @@ def guest(root):
                 finally:
                     record["tun"] = tun.record()
                     save(output, report)
-                from .h3_pressure import validate_tun_result
+                from ..tun_workload import validate_tun_result
 
                 validate_tun_result(record)
                 record["status"] = "PASS"
@@ -630,7 +629,6 @@ def dns_origin(root):
 
 
 def run(source, binary, output, selected=None):
-    from ..server_vm_source import interop_source
     from .mihomo_lab import (
         Guest,
         Session,
@@ -705,7 +703,7 @@ def run(source, binary, output, selected=None):
                         "origin": origin.ipv4,
                         "peer": peer.ipv4,
                         "consumer": consumer.ipv4,
-                        "source": interop_source(consumer, origin, report),
+                        "source": consumer.ipv4,
                         "dns_token": secrets.token_hex(16),
                         "cases": report["requested_cases"],
                     },
@@ -783,23 +781,19 @@ def run(source, binary, output, selected=None):
                     )
                 reference._wait_tcp(origin.ipv4, 24500)
                 reference._wait_tcp(origin.ipv4, DNS_PORT)
-                with (
-                    watch_server_files(origin, "egress-dns.ready"),
-                    watch_server_files(peer, "peer/ready", "peer/status.json"),
+                deadline = time.monotonic() + 30
+                while (
+                    not (root / "peer/ready").is_file()
+                    or not (root / "egress-dns.ready").is_file()
                 ):
-                    deadline = time.monotonic() + 30
-                    while (
-                        not (root / "peer/ready").is_file()
-                        or not (root / "egress-dns.ready").is_file()
+                    if (
+                        time.monotonic() >= deadline
+                        or (root / "peer/status.json").is_file()
                     ):
-                        if (
-                            time.monotonic() >= deadline
-                            or (root / "peer/status.json").is_file()
-                        ):
-                            raise RuntimeError(
-                                "egress controlled peers did not become ready"
-                            )
-                        time.sleep(0.05)
+                        raise RuntimeError(
+                            "egress controlled peers did not become ready"
+                        )
+                    time.sleep(0.05)
                 consumer.execute(
                     [
                         "env",

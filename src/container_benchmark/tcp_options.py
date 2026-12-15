@@ -87,6 +87,8 @@ def kind(profile):
 
 def configure_peer(profile, inbound, config, command):
     option = kind(profile)
+    if option:
+        command["tcp_option"] = option
     if option == "mptcp":
         config["inbound-mptcp"] = True
         # This process-global option must not affect ordinary Brutal listeners.
@@ -226,82 +228,9 @@ def module_action(action, state_path, expected=None):
 
 
 @contextlib.contextmanager
-def _vm_module_context(guest, enabled, label):
-    expected = guest.record.get("kernelPreflight", {})
-    if (
-        expected.get("status") != "PASS"
-        or not expected.get("kernelRelease")
-        or not expected.get("brutalVersion")
-        or expected.get("mptcpEnabled") != 1
-        or expected.get("moduleSignatureEnforced") is not True
-        or expected.get("congestionControl") != "bbr"
-    ):
-        raise RuntimeError("TCP Brutal requires verified native VM kernel evidence")
-
-    def observe(phase):
-        output = Path(guest.root) / f"{label}-vm-module-{phase}.json"
-        guest.execute(
-            [
-                "env",
-                "PYTHONPATH=/src/benchmark/src",
-                "python3",
-                "-B",
-                "-c",
-                "import json; from container_benchmark.server_vm_runtime "
-                "import kernel_proof; print(json.dumps(kernel_proof()))",
-            ],
-            output,
-            timeout=15,
-        )
-        actual = json.loads(output.read_text())
-        if any(
-            actual.get(field) != expected.get(field)
-            for field in (
-                "status",
-                "kernelRelease",
-                "brutalVersion",
-                "mptcpEnabled",
-                "moduleSignatureEnforced",
-                "congestionControl",
-            )
-        ):
-            raise RuntimeError("server VM TCP Brutal evidence changed")
-        return actual
-
-    before = observe("before")
-    record = guest.record[label] = {
-        "backend": "ssh-vm",
-        "kernel": before["kernelRelease"],
-        "brutalVersion": before["brutalVersion"],
-        "moduleSignatureEnforced": True,
-        "module_loaded": True,
-        "loaded_by_fixture": False,
-        "requested": enabled,
-        "probe_scope": (
-            "preloaded module registration; parameters/version require connected "
-            "data sockets"
-        ),
-    }
-    try:
-        yield record
-    finally:
-        after = observe("after")
-        record["default_congestion_control"] = {
-            "before": before["congestionControl"],
-            "after": after["congestionControl"],
-            "unchanged": True,
-        }
-        record["cleanup"] = "PASS"
-
-
-@contextlib.contextmanager
 def module_context(guest, *, enabled=True, label="tcp-brutal"):
     if not re.fullmatch(r"[a-z0-9-]{1,48}", label):
         raise ValueError("unsafe TCP module ownership label")
-    if guest.record.get("backend") == "ssh-vm":
-        with _vm_module_context(guest, enabled, label) as record:
-            yield record
-        return
     if architecture() != "arm64":
         raise RuntimeError(
             "TCP option fixtures require the verified ARM64 guest kernel and module"
@@ -525,7 +454,19 @@ def observe_socket(pid, node, expected_kind):
                         port and selected_port != port
                     ):
                         continue
-                    rows.append(socket_record(stream))
+                    sample = socket_record(stream)
+                    if node.get("observeEgress"):
+                        sample["boundDevice"] = (
+                            stream.getsockopt(
+                                socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 16
+                            )
+                            .rstrip(b"\0")
+                            .decode()
+                        )
+                        sample["mark"] = stream.getsockopt(
+                            socket.SOL_SOCKET, socket.SO_MARK
+                        )
+                    rows.append(sample)
                     if len(rows) == 16:
                         break
             except OSError as error:
@@ -558,7 +499,8 @@ def observe_socket(pid, node, expected_kind):
 class SocketEvidence:
     """Sample outside Core with a finite deadline; never retain borrowed fds."""
 
-    def __init__(self, pid, node, *, expected_kind, delay=0.2):
+    def __init__(self, pid, node, *, expected_kind, delay=0.2, required=True):
+        self.required = required
         self.pid, self.node, self.expected = pid, node, expected_kind
         self.identity = process_identity(pid)
         self.delay = delay
@@ -591,7 +533,7 @@ class SocketEvidence:
         self.thread.join(5)
         if self.thread.is_alive():
             raise RuntimeError("TCP evidence observer did not join")
-        if exc_type is None and self.record["status"] != "PASS":
+        if self.required and exc_type is None and self.record["status"] != "PASS":
             raise RuntimeError(
                 "TCP option not witnessed on an actual data socket: "
                 + json.dumps(self.record)

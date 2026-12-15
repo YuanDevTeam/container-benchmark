@@ -810,8 +810,7 @@ def stop_held(core, tun, root, mitm, record):
 
 
 def guest(root):
-    from ..tun_workload import RealTunWorkload
-    from .h3_pressure import validate_tun_result
+    from ..tun_workload import RealTunWorkload, validate_tun_result
 
     if sys.platform != "linux" or os.environ.get("VOLE_INTEROP_ISOLATED") != "1":
         raise RuntimeError("owned Linux HTTP consumer required")
@@ -1176,7 +1175,6 @@ def certificates(root, *, directory_name="cert", domains=None):
 
 
 def run(source, binary, output, cases=CASES, *, library=None):
-    from ..server_vm_source import interop_source
     from .http_content import PORTS as CONTENT_PORTS
     from .mihomo_lab import (
         Guest,
@@ -1231,7 +1229,7 @@ def run(source, binary, output, cases=CASES, *, library=None):
                     {
                         "origin": peer.ipv4,
                         "consumer": consumer.ipv4,
-                        "source": interop_source(consumer, peer, report),
+                        "source": consumer.ipv4,
                         "control_token": secrets.token_urlsafe(),
                         "leaf_sha256": leaf,
                         "cases": list(cases),

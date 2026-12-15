@@ -56,11 +56,17 @@ def _stage_tls_paths(node, root, case, destination):
         if not isinstance(value, str) or not value.startswith("/"):
             continue
         source = _host_material_path(value, root, case)
+        if os.name == "nt":
+            from .windows_private import private_windows_path
+
+            private_windows_path(source)
+            private_windows_path(material_dir)
         info = source.lstat()
         if (
             not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o022
+            or (
+                os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o022)
+            )
             or not 0 < info.st_size <= 1024 * 1024
         ):
             raise ValueError(

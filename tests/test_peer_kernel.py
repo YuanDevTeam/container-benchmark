@@ -1,24 +1,18 @@
 """Universal kernel plumbing and explicit-image identity; managers are mocked."""
 
-import contextlib
 import hashlib
-import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
+from container_benchmark import guest_architecture as arch
 from container_benchmark import (
-    core_comparison,
     kernel_environment,
     linux_builder,
-    pressure_peers,
-    workload,
 )
-from container_benchmark import guest_architecture as arch
-from container_benchmark import pressure_campaign as campaign
 
 
 class PeerKernelTests(unittest.TestCase):
@@ -26,46 +20,6 @@ class PeerKernelTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.kernel = self.root / "vmlinux"
         self.kernel.write_bytes(b"explicit synthetic kernel")
-
-    def arguments(self, *, stress=False, extra=()):
-        return core_comparison.parse_args(
-            [
-                "--source",
-                "vole=" + str(self.root),
-                "--protocols",
-                "vless-tcp-plain-mptcp",
-                "--rates",
-                "1000",
-                "--transports",
-                "udp",
-                *extra,
-            ],
-            stress=stress,
-        )
-
-    def test_compare_and_stress_require_an_explicit_existing_kernel_file(self):
-        for stress in (False, True):
-            self.assertIsNone(self.arguments(stress=stress).peer_kernel)
-            self.assertEqual(
-                self.arguments(
-                    stress=stress, extra=["--peer-kernel", str(self.kernel)]
-                ).peer_kernel,
-                self.kernel.resolve(),
-            )
-        empty = self.root / "empty"
-        empty.touch()
-        for path in (self.root / "missing", self.root, empty):
-            with (
-                self.subTest(path=path),
-                contextlib.redirect_stderr(io.StringIO()),
-                self.assertRaises(SystemExit),
-            ):
-                self.arguments(extra=["--peer-kernel", str(path)])
-        with (
-            contextlib.redirect_stderr(io.StringIO()),
-            self.assertRaises(SystemExit),
-        ):
-            core_comparison.parse_args(["--list", "--peer-kernel", str(self.kernel)])
 
     def guest_commands(self, *, uname="7.3.0-test", mutate=False, machine=None):
         calls = []
@@ -393,79 +347,3 @@ class PeerKernelTests(unittest.TestCase):
                 ):
                     self.fail("invalid kernel observation admitted a guest")
                 self.assertEqual(peer.stop.call_count, 1)
-
-    def test_matrix_and_campaign_forward_kernel_without_changing_core_guest(self):
-        parsed = self.arguments(extra=["--peer-kernel", str(self.kernel)])
-        parsed.core = ["mihomo"]
-        assets = self.root / "rules/cn"
-        for name in ("artifacts", "rules/cn"):
-            (self.root / name).mkdir(parents=True, exist_ok=True)
-        guest = MagicMock(record={})
-        guest.__enter__.return_value = guest
-        owner = Mock()
-        owner.serving.return_value = contextlib.nullcontext({"environment": {}})
-        with (
-            patch.object(
-                workload,
-                "origins",
-                side_effect=lambda *_: contextlib.nullcontext(
-                    ([], SimpleNamespace(ipv4="192.0.2.2"), [])
-                ),
-            ),
-            patch.object(
-                linux_builder, "LinuxGuest", return_value=guest
-            ) as matrix_guest,
-            patch.object(campaign, "LinuxGuest", return_value=guest) as group_guest,
-            patch.object(linux_builder, "install_tools"),
-            patch.object(campaign, "install_tools"),
-            patch.object(core_comparison, "_comparison_context", return_value={}),
-            patch.object(core_comparison, "_run_window", return_value={}),
-            patch.object(
-                pressure_peers,
-                "lab",
-                side_effect=lambda *_args, **_kwargs: contextlib.nullcontext(owner),
-            ) as lab,
-            patch(
-                "container_benchmark.pressure_batch.serving",
-                return_value=contextlib.nullcontext({}),
-            ),
-        ):
-            core_comparison._run_matrix(
-                self.root, parsed, {"runs": {}}, "ubuntu", assets, {}, Mock()
-            )
-            with campaign.Group(0, self.root, parsed, {}, "ubuntu", assets, {}, Mock()):
-                pass
-        self.assertEqual(lab.call_count, 2)
-        self.assertTrue(
-            all(
-                call.kwargs == {"kernel": self.kernel.resolve()}
-                for call in lab.call_args_list
-            )
-        )
-        matrix_guest.assert_called_once_with(self.root, "ubuntu", role="core")
-        group_guest.assert_called_once_with(
-            self.root / "group-0", "ubuntu", role="core"
-        )
-
-    def test_peer_lab_passes_kernel_only_to_its_protocol_peer(self):
-        (self.root / "artifacts").mkdir()
-
-        class StopBeforeStarting(Exception):
-            pass
-
-        with (
-            patch.object(pressure_peers.reference, "_certificate", return_value="pin"),
-            patch.object(
-                pressure_peers, "ServerGuest", side_effect=StopBeforeStarting
-            ) as guest,
-            self.assertRaises(StopBeforeStarting),
-            pressure_peers.lab(self.root, "ubuntu", {}, [], None, kernel=self.kernel),
-        ):
-            self.fail("offline test must stop before any guest operation")
-        guest.assert_called_once_with(
-            self.root,
-            "ubuntu",
-            role="protocol-peer",
-            kernel=self.kernel,
-            upload_paths=(),
-        )

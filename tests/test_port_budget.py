@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from container_benchmark import port_budget, pressure_batch
+from container_benchmark import port_budget
 from container_benchmark.interop import hysteria2_interop
 from container_benchmark.pressure_catalog import Profile, catalogue
 from container_benchmark.pressure_peers import PeerLab
@@ -62,11 +62,8 @@ class PortBudgetTests(unittest.TestCase):
                 self.assertLessEqual(len(candidates), 50)
                 self.assertEqual(bool(candidates), profile.backend != "direct")
 
-    def test_fixed_or_rebased_primary_overflow_rejects_before_any_io(self):
+    def test_fixed_primary_overflow_rejects_before_any_io(self):
         added = Profile("fifty-plus-primary", "custom", {"ports": "25000-25049"})
-        rebased = Profile(
-            "fifty-with-primary", "custom", {"port": 20000, "ports": "20000-20049"}
-        )
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             guest = SimpleNamespace(ipv4="192.0.2.10", execute=Mock(), record={})
@@ -79,11 +76,6 @@ class PortBudgetTests(unittest.TestCase):
                 owner.serving(added),
             ):
                 self.fail("overflow profile was served")
-            with (
-                self.assertRaisesRegex(ValueError, "exceeds 50"),
-                pressure_batch.serving(owner, [Profile("direct", "direct"), rebased]),
-            ):
-                self.fail("overflow batch was served")
             self.assertEqual(list(root.iterdir()), [])
             for action in (owner.prepare, owner.start, owner.stop, guest.execute):
                 action.assert_not_called()

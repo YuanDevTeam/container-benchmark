@@ -157,7 +157,9 @@ def _replace_installed(app):
         absent = status.returncode == 1 and "No service" in (
             status.stdout + status.stderr
         )
-        if not absent and (status.returncode != 0 or not state or state[0] != "Disconnected"):
+        if not absent and (
+            status.returncode != 0 or not state or state[0] != "Disconnected"
+        ):
             raise ValueError(
                 "the installed benchmark VPN must be disconnected during its update"
             )

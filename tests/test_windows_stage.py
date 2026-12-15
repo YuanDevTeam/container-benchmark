@@ -256,6 +256,16 @@ class WindowsStageTests(unittest.TestCase):
                 side_effect=Path,
             ),
             patch.object(windows.device_window, "core_source", side_effect=Path),
+            patch.object(
+                windows.device_window,
+                "device_binding",
+                return_value=lambda w: {
+                    "inputs": "stage-fixture",
+                    "coreCommit": "a" * 40,
+                    "coreSHA256": "b" * 64,
+                    "benchmarkCommit": "c" * 40,
+                },
+            ),
             patch.object(windows.device_window, "device_summary", return_value={}),
             patch.object(windows, "run_window", side_effect=run),
             redirect_stdout(StringIO()),

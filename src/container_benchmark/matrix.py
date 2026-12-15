@@ -254,7 +254,7 @@ def execute_queue(args, plan, rows, run, bind):
         result = attempt(w, False, binding)
         if result["execution"] == "ERROR":
             return 1
-        if not result["passed"] and result["httpEarlyClose"]:
+        if not args.weak and not result["passed"] and result["httpEarlyClose"]:
             result = attempt(w, False, binding, True)
             if result["httpEarlyClose"] or result["execution"] == "ERROR":
                 return 1
@@ -340,19 +340,22 @@ def main(argv=None):
 
 
 def device(args, plan, rows, options):
-    from . import mac_full_runtime
+    from . import device_window, mac_full_runtime
 
     if args.platform == "macos":
         from .macos_ne_direct import main as run
-
-        if args.weak != ("--weak-kernel" in options):
-            raise ValueError("macOS weak measurements require --weak and --weak-kernel")
     elif args.platform == "android":
         from .android_matrix import main as run
     else:
         from .windows_uwp_compound import main as run
     if not args.root:
         raise ValueError("use --root for the owned campaign")
+    bind = device_window.device_binding(
+        args.platform,
+        options,
+        weak=args.weak,
+        preflight_only=args.preflight_only,
+    )
     if args.platform == "windows-uwp":
         from .windows_private import private_windows_path
 
@@ -361,7 +364,7 @@ def device(args, plan, rows, options):
         root = mac_full_runtime._run_root(args.root)
     root.mkdir(mode=0o700, parents=True)
     args.conclusions = BENCHMARK_ROOT / "conclusions" / root.name
-    args.conclusions.mkdir(mode=0o700)
+    args.conclusions.mkdir(mode=0o700, parents=True, exist_ok=False)
 
     def execute(w, name, preflight):
         path = root / name
@@ -371,19 +374,16 @@ def device(args, plan, rows, options):
             launch.append("--preflight-only")
         elif args.platform == "windows-uwp" and args.stage is not None:
             launch += ["--stage", str(args.stage)]
+        weak_dir = args.conclusions / "weak" / name if args.weak else None
         if args.platform == "macos":
-            run(launch, scheduled=w)
+            run(launch, scheduled=w, weak_conclusions=weak_dir)
         else:
             run(launch)
         files = sorted(
             path.rglob("public-report.json"), key=lambda p: p.stat().st_mtime_ns
         )[-1:]
-        if args.weak and not files:
-            files = [
-                p
-                for p in (args.conclusions.parent / name).glob("*.json")
-                if p.name != "summary.json"
-            ]
+        if weak_dir is not None and not files:
+            files = [p for p in weak_dir.glob("*.json") if p.name != "summary.json"]
         if len(files) != 1:
             raise ValueError("missing independent device report")
         record = _load(files[0])
@@ -391,4 +391,4 @@ def device(args, plan, rows, options):
         save(out, record)
         return record, out
 
-    return execute_queue(args, plan, rows, execute, lambda w: digest(options))
+    return execute_queue(args, plan, rows, execute, bind)

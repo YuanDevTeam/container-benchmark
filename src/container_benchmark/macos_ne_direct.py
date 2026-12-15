@@ -1046,7 +1046,15 @@ def _invalid_window(summary):
     )
 
 
-def _run_queue(root, queue, summaries, execute, *, weak_conclusions=None):
+def _run_queue(
+    root,
+    queue,
+    summaries,
+    execute,
+    *,
+    weak_conclusions=None,
+    allow_http_retry=True,
+):
     weak_network = weak_conclusions is not None
     completed = {(row["preflight"], row["windowID"]) for row in summaries}
     current_round = None
@@ -1113,6 +1121,7 @@ def _run_queue(root, queue, summaries, execute, *, weak_conclusions=None):
                 return 1
             if (
                 weak_network
+                or not allow_http_retry
                 or first_attempt is not None
                 or not summary["httpPrematureTerminations"]
             ):
@@ -1125,7 +1134,7 @@ def _run_queue(root, queue, summaries, execute, *, weak_conclusions=None):
     )
 
 
-def main(argv=None, *, scheduled=None):
+def main(argv=None, *, scheduled=None, weak_conclusions=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in (
         "source",
@@ -1360,13 +1369,23 @@ def main(argv=None, *, scheduled=None):
                 generator_build=generator_build,
             )
 
-        weak_conclusions = None
         if weak_network:
-            weak_conclusions = BENCHMARK_ROOT / "conclusions" / root.name
+            weak_conclusions = (
+                BENCHMARK_ROOT / "conclusions" / root.name
+                if weak_conclusions is None
+                else Path(weak_conclusions)
+            )
             weak_conclusions.mkdir(mode=0o700, parents=True, exist_ok=False)
+        else:
+            weak_conclusions = None
         try:
             return _run_queue(
-                root, queue, summaries, execute, weak_conclusions=weak_conclusions
+                root,
+                queue,
+                summaries,
+                execute,
+                weak_conclusions=weak_conclusions,
+                allow_http_retry=scheduled is None,
             )
         finally:
             if errors := ownership.cleanup(root):

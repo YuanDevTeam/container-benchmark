@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import platform as host_platform
+import re
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
-from . import mac_full_runtime
+from . import mac_full_runtime, macos_ne_proxy
 from .inputs import sha256, source_identity
 from .mac_driver import _json, verify_inputs
 from .mac_full_collect import _device_dns_origin
 from .mac_full_peer import observe_native_hop_ports, observe_peer_window
-from .mac_full_plan import ANDROID_PACKET_PATH, build_plan
+from .mac_full_plan import ANDROID_PACKET_PATH, build_plan, digest
 from .native_load_generator_build import COMMON, shared_sources
-from .paths import BENCHMARK_ROOT
+from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
+from .peer_binary_cache import source_files
 from .port_budget import validate_profile_ports
+from .pressure_catalog import catalogue
 
 
 def core_source(value):
@@ -29,20 +37,9 @@ def selected_group(packet_path, profile):
 
 def device_record(source, profile, mode, build_path, preflight_only):
     ports = list(validate_profile_ports(profile))
-    build = _json(build_path)
-    if (
-        build["source"] != source_identity(source)
-        or build["benchmarkSource"] != source_identity(BENCHMARK_ROOT)
-        or build["profile"] != "release"
-        or build["builderJoinedBeforeLoad"] is not True
-        or build["sharedSources"] != shared_sources(COMMON)
-        or sha256(Path(build["binaryPath"])) != build["binarySHA256"]
-        or not all(
-            build["fixtureSources"].get("src/" + name) == checksum
-            for name, checksum in build["sharedSources"].items()
-        )
-    ):
-        raise ValueError("device build does not match the selected source or generator")
+    build = _verified_device_build(
+        build_path, source_identity(source), source_identity(BENCHMARK_ROOT)
+    )
     return {
         "schemaVersion": 1,
         "profileID": profile.name,
@@ -220,3 +217,336 @@ def compare(root, image, record, manifest, origins, peer, reservation, build, co
         reservation.stack.close()
     if reservation.guest.record.get("joined") is not True:
         raise RuntimeError("Linux reference owner failed to join")
+
+
+def _clean_sources(source_path):
+    source = source_identity(Path(source_path).resolve(strict=True))
+    benchmark = source_identity(BENCHMARK_ROOT)
+    if source.get("dirty") is not False or benchmark.get("dirty") is not False:
+        raise ValueError("formal runs require clean, frozen Core and benchmark sources")
+    return source, benchmark
+
+
+def _verified_device_build(build_path, source, benchmark, *, kind=None):
+    build = _json(build_path)
+    if (
+        build.get("source") != source
+        or build.get("benchmarkSource") != benchmark
+        or build.get("profile") != "release"
+        or build.get("builderJoinedBeforeLoad") is not True
+        or build.get("sharedSources") != shared_sources(COMMON)
+        or (kind is not None and build.get("kind") != kind)
+        or sha256(Path(build["binaryPath"]).resolve(strict=True))
+        != build.get("binarySHA256")
+        or not all(
+            (build.get("fixtureSources") or {}).get("src/" + name) == checksum
+            for name, checksum in build["sharedSources"].items()
+        )
+    ):
+        raise ValueError("device build does not match the selected source or generator")
+    return build
+
+
+def _verified_binary_record(record_path):
+    record = _json(record_path)
+    binary = Path(record["binaryPath"]).resolve(strict=True)
+    if record.get("builderJoinedBeforeLoad") is not True or sha256(
+        binary
+    ) != record.get("binarySHA256"):
+        raise ValueError("an executable does not match its joined build record")
+    return record, sha256(record_path)
+
+
+def _verified_origin_build(record_path):
+    record, record_sha = _verified_binary_record(record_path)
+    if source_files(FIXTURE_ROOT / "mac_full_origin") != record.get("sources"):
+        raise ValueError("origin fixture sources changed since the build")
+    return record, record_sha
+
+
+def _geo_digests(directory):
+    root = Path(directory).resolve(strict=True)
+    return {
+        name: sha256((root / name).resolve(strict=True))
+        for name in ("geoip.dat", "geosite.dat")
+    }
+
+
+def _verified_publisher(entry):
+    if entry is None:
+        return None
+    binary = Path(entry["binary"]).resolve(strict=True)
+    if sha256(binary) != entry.get("binarySHA256"):
+        raise ValueError("Android publisher executable differs from its build record")
+    return entry["binarySHA256"]
+
+
+def _verified_windows_package(lab_root, version, source):
+    from . import windows_uwp_lab as lab
+
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version):
+        raise ValueError("supply the installed four-part package version")
+    packages = Path(lab_root).resolve(strict=True) / "packages"
+    archive = (packages / f"{lab.PACKAGE_NAME}_{version}_x64.msix").resolve(strict=True)
+    receipt_path = (packages / f"{lab.PACKAGE_NAME}_{version}_x64.msix.json").resolve(
+        strict=True
+    )
+    with zipfile.ZipFile(archive) as package:
+        manifest = ET.fromstring(package.read("AppxManifest.xml"))
+        identity = manifest.find("{*}Identity")
+        if identity is None or (
+            identity.get("Name"),
+            identity.get("Version"),
+            identity.get("ProcessorArchitecture"),
+        ) != (lab.PACKAGE_NAME, version, "x64"):
+            raise ValueError(
+                "the MSIX manifest does not match the requested package identity"
+            )
+        with package.open("vole.dll") as core:
+            core_sha = hashlib.file_digest(core, "sha256").hexdigest()
+    package_sha = sha256(archive)
+    receipt = _json(receipt_path)
+    if (
+        receipt.get("coreSHA256") != core_sha
+        or receipt.get("packageSHA256") != package_sha
+        or receipt.get("coreCommit") != source["commit"]
+        or receipt.get("target") != "x86_64-pc-windows-msvc"
+        or receipt.get("features")
+        != "ffi,windows-uwp,interop-test,interop-test-hy2-hop"
+    ):
+        raise ValueError("MSIX does not match the selected scoped Vole build")
+    if host_platform.system() == "Windows":
+        installed = lab.verified_package(Path(lab_root).resolve(strict=True), version)
+        if (
+            installed["packageSha256"] != package_sha
+            or installed["corePayloadSha256"] != core_sha
+        ):
+            raise ValueError("installed Windows package differs from the MSIX receipt")
+    return core_sha, package_sha, sha256(receipt_path)
+
+
+def _device_bind_fn(frozen, source, benchmark, core_sha, peer_inventory):
+    profiles = catalogue()
+
+    def bind(window):
+        profile = profiles[window["profileID"]]
+        if profile.name == "direct":
+            peers = {}
+        else:
+            if peer_inventory is None:
+                raise ValueError("proxy profiles require --peer-artifacts")
+            peers = macos_ne_proxy.required_executables(profile, peer_inventory)
+        return {
+            "inputs": digest(frozen | {"peers": peers}),
+            "coreCommit": source["commit"],
+            "coreSHA256": core_sha,
+            "benchmarkCommit": benchmark["commit"],
+        }
+
+    return bind
+
+
+def _parse_device_options(parser, options):
+    parsed, unknown = parser.parse_known_args(options)
+    if unknown:
+        raise ValueError("unknown device options: " + " ".join(unknown))
+    return parsed
+
+
+def _macos_binding(options, *, weak, preflight_only=False):
+    from . import macos_ne_direct
+    from .macos_ne_host_build import HY2_HOP_WITNESS_FEATURE
+
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    for flag in (
+        "source",
+        "host",
+        "ne-build",
+        "generator-build",
+        "origin",
+        "assets",
+    ):
+        parser.add_argument("--" + flag, required=True, type=Path)
+    parser.add_argument("--apple-container-image", required=True)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--hy2-hop-witness", action="store_true")
+    parser.add_argument("--weak-kernel", type=Path)
+    parser.add_argument("--peer-artifacts", type=Path)
+    parser.add_argument("--reference-build", type=Path)
+    parser.add_argument("--reference-image")
+    parsed = _parse_device_options(parser, options)
+    if weak != (parsed.weak_kernel is not None):
+        raise ValueError("macOS weak measurements require --weak and --weak-kernel")
+    if weak and (
+        preflight_only
+        or parsed.hy2_hop_witness
+        or parsed.reference_build
+        or parsed.reference_image
+    ):
+        raise ValueError("weak memory runs require formal windows with Apple Container")
+    if bool(parsed.reference_build) != bool(parsed.reference_image):
+        raise ValueError(
+            "a Linux reference requires both --reference-build and --reference-image"
+        )
+    source, benchmark = _clean_sources(parsed.source)
+    ne_build, _ = macos_ne_direct._build_record(
+        parsed.ne_build, parsed.source, generator=False
+    )
+    if parsed.hy2_hop_witness != (
+        ne_build.get("hy2HopWitnessFeature") == HY2_HOP_WITNESS_FEATURE
+    ):
+        raise ValueError("the signed NE build and requested HY2 hop witness differ")
+    host = parsed.host.resolve(strict=True)
+    if Path(ne_build["hostPath"]) != host or sha256(host) != ne_build["hostSHA256"]:
+        raise ValueError("controller host differs from the signed benchmark build")
+    generator_build, _ = macos_ne_direct._build_record(
+        parsed.generator_build, parsed.source, generator=True
+    )
+    origin, peers_dir = macos_ne_direct._server_artifacts(
+        parsed.origin, parsed.peer_artifacts, "aarch64"
+    )
+    peer_inventory = (
+        macos_ne_proxy.artifact_inventory(peers_dir) if peers_dir is not None else None
+    )
+    reference_sha = reference_record_sha = None
+    if parsed.reference_build is not None:
+        reference, reference_record_sha = _verified_binary_record(
+            parsed.reference_build
+        )
+        reference_sha = reference["binarySHA256"]
+    frozen = {
+        "neRecordSHA256": sha256(parsed.ne_build),
+        "hostSHA256": ne_build["hostSHA256"],
+        "generatorSHA256": generator_build["binarySHA256"],
+        "generatorRecordSHA256": sha256(parsed.generator_build),
+        "originSHA256": sha256(origin),
+        "appleContainerImage": parsed.apple_container_image,
+        "revision": parsed.revision,
+        "geo": _geo_digests(parsed.assets),
+        "referenceSHA256": reference_sha,
+        "referenceRecordSHA256": reference_record_sha,
+        "referenceImage": parsed.reference_image,
+        "weakKernelSHA256": sha256(parsed.weak_kernel.resolve(strict=True))
+        if weak
+        else None,
+        "hy2HopWitness": parsed.hy2_hop_witness,
+    }
+    return _device_bind_fn(
+        frozen, source, benchmark, ne_build["binarySHA256"], peer_inventory
+    )
+
+
+def _android_binding(options):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--source", required=True, type=core_source)
+    for flag in ("image", "revision", "serial", "lan", "phone"):
+        parser.add_argument("--" + flag, required=True)
+    for flag in ("app-build", "origin-build", "geodata"):
+        parser.add_argument("--" + flag, required=True, type=Path)
+    for flag in ("peer-artifacts", "kernel-manifest", "linux-reference-build"):
+        parser.add_argument("--" + flag, type=Path)
+    parsed = _parse_device_options(parser, options)
+    source, benchmark = _clean_sources(parsed.source)
+    app_build = _verified_device_build(
+        parsed.app_build, source, benchmark, kind="android-matrix"
+    )
+    core_sha = app_build.get("coreSHA256")
+    if not isinstance(core_sha, str) or not core_sha:
+        raise ValueError("Android build record is missing coreSHA256")
+    origin_build, origin_record_sha = _verified_origin_build(parsed.origin_build)
+    reference_sha = reference_record_sha = None
+    if parsed.linux_reference_build is not None:
+        reference, reference_record_sha = _verified_binary_record(
+            parsed.linux_reference_build
+        )
+        reference_sha = reference["binarySHA256"]
+    peer_inventory = (
+        macos_ne_proxy.artifact_inventory(parsed.peer_artifacts)
+        if parsed.peer_artifacts is not None
+        else None
+    )
+    frozen = {
+        "appSHA256": app_build["binarySHA256"],
+        "appRecordSHA256": sha256(parsed.app_build),
+        "generatorSHA256": app_build.get("generatorSHA256"),
+        "udpPublisherSHA256": _verified_publisher(app_build.get("udpPublisher")),
+        "realmPublisherSHA256": _verified_publisher(app_build.get("realmPublisher")),
+        "originSHA256": origin_build["binarySHA256"],
+        "originRecordSHA256": origin_record_sha,
+        "image": parsed.image,
+        "revision": parsed.revision,
+        "serial": parsed.serial,
+        "lan": parsed.lan,
+        "phone": parsed.phone,
+        "geo": _geo_digests(parsed.geodata),
+        "kernelManifestSHA256": sha256(parsed.kernel_manifest.resolve(strict=True))
+        if parsed.kernel_manifest is not None
+        else None,
+        "referenceSHA256": reference_sha,
+        "referenceRecordSHA256": reference_record_sha,
+    }
+    return _device_bind_fn(frozen, source, benchmark, core_sha, peer_inventory)
+
+
+def _windows_binding(options):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--source", required=True, type=core_source)
+    for flag in ("image", "revision", "package-version", "system-dns"):
+        parser.add_argument("--" + flag, required=True)
+    for flag in ("origin-build", "generator-build", "geodata", "lab-root"):
+        parser.add_argument("--" + flag, required=True, type=Path)
+    for flag in ("peer-artifacts", "kernel-manifest", "linux-reference-build"):
+        parser.add_argument("--" + flag, type=Path)
+    parsed = _parse_device_options(parser, options)
+    source, benchmark = _clean_sources(parsed.source)
+    generator_build = _verified_device_build(
+        parsed.generator_build,
+        source,
+        benchmark,
+        kind="windows-uwp-native-generator",
+    )
+    core_sha, package_sha, receipt_sha = _verified_windows_package(
+        parsed.lab_root, parsed.package_version, source
+    )
+    origin_build, origin_record_sha = _verified_origin_build(parsed.origin_build)
+    reference_sha = reference_record_sha = None
+    if parsed.linux_reference_build is not None:
+        reference, reference_record_sha = _verified_binary_record(
+            parsed.linux_reference_build
+        )
+        reference_sha = reference["binarySHA256"]
+    peer_inventory = (
+        macos_ne_proxy.artifact_inventory(parsed.peer_artifacts)
+        if parsed.peer_artifacts is not None
+        else None
+    )
+    frozen = {
+        "packageVersion": parsed.package_version,
+        "packageSHA256": package_sha,
+        "packageReceiptSHA256": receipt_sha,
+        "generatorSHA256": generator_build["binarySHA256"],
+        "generatorRecordSHA256": sha256(parsed.generator_build),
+        "originSHA256": origin_build["binarySHA256"],
+        "originRecordSHA256": origin_record_sha,
+        "image": parsed.image,
+        "revision": parsed.revision,
+        "systemDNS": parsed.system_dns,
+        "geo": _geo_digests(parsed.geodata),
+        "kernelManifestSHA256": sha256(parsed.kernel_manifest.resolve(strict=True))
+        if parsed.kernel_manifest is not None
+        else None,
+        "referenceSHA256": reference_sha,
+        "referenceRecordSHA256": reference_record_sha,
+    }
+    return _device_bind_fn(frozen, source, benchmark, core_sha, peer_inventory)
+
+
+def device_binding(platform_name, options, *, weak=False, preflight_only=False):
+    """Verify actual device inputs and return a per-window content binding."""
+    if platform_name == "macos":
+        return _macos_binding(options, weak=weak, preflight_only=preflight_only)
+    if platform_name == "android":
+        return _android_binding(options)
+    if platform_name == "windows-uwp":
+        return _windows_binding(options)
+    raise ValueError(f"unsupported device platform: {platform_name}")

@@ -146,15 +146,35 @@ def _replace_installed(app):
         subprocess.run(
             ["/usr/bin/ditto", str(app), str(candidate)], check=True, timeout=60
         )
-        state = subprocess.check_output(
+        status = subprocess.run(
             ["/usr/sbin/scutil", "--nc", "status", "Vole macOS NE Benchmark"],
+            capture_output=True,
             text=True,
             timeout=10,
-        ).splitlines()
-        if not state or state[0] != "Disconnected":
+            check=False,
+        )
+        state = status.stdout.splitlines()
+        absent = status.returncode == 1 and "No service" in (
+            status.stdout + status.stderr
+        )
+        if not absent and (status.returncode != 0 or not state or state[0] != "Disconnected"):
             raise ValueError(
                 "the installed benchmark VPN must be disconnected during its update"
             )
+        if absent:
+            services = subprocess.check_output(
+                ["/usr/sbin/scutil", "--nc", "list"],
+                text=True,
+                timeout=10,
+            ).splitlines()
+            if not services or not all(
+                "(Disconnected)" in line[:32] or "(Invalid)" in line[:32]
+                for line in services[1:]
+                if line.strip()
+            ):
+                raise ValueError(
+                    "existing system VPN state must be disconnected during update"
+                )
         swap(target, candidate)
         keep_backup = True
         try:

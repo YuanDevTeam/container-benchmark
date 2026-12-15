@@ -1,24 +1,45 @@
 """OpenWrt matrix selection, packet path and restart boundaries."""
 
+import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from container_benchmark import linux_matrix_tcp, openwrt_egress, tcp_options
+from container_benchmark import (
+    linux_compound,
+    linux_matrix_tcp,
+    mac_full_runtime,
+    matrix,
+    openwrt_egress,
+    tcp_options,
+)
 from container_benchmark.inputs import save, sha256
 from container_benchmark.linux_lan import tun_config
 from container_benchmark.mac_full_acceptance import automatic_relative_min_candidates
 from container_benchmark.mac_full_collect import _linux_tun_verified
+from container_benchmark.mac_full_linux_reference import shared_sources
 from container_benchmark.mac_full_plan import (
     LINUX_PATHS,
     OPENWRT_PACKET_PATH,
     build_plan,
+    digest,
+    scope_digest,
     validate_manifest,
 )
 from container_benchmark.matrix import _checkpoint, execute_queue
+from container_benchmark.paths import FIXTURE_ROOT
+from container_benchmark.peer_binary_cache import source_files
 from container_benchmark.port_budget import validate_profile_ports
 from container_benchmark.pressure_catalog import catalogue
+
+if __package__:
+    from . import test_mac_full_acceptance as acceptance_fixtures
+else:
+    import test_mac_full_acceptance as acceptance_fixtures
 
 
 class RouterMatrix(unittest.TestCase):
@@ -227,3 +248,207 @@ class RouterMatrix(unittest.TestCase):
             save(out / (calls[-1] + ".json"), {})
             with self.assertRaises(ValueError):
                 _checkpoint(args, self.plan)
+
+    def test_linux_resume_binds_stage_and_verifies_geodata_content(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        bench = root / "benchmark"
+        (bench / "conclusions").mkdir(parents=True)
+        core_src = root / "Vole"
+        core_src.mkdir()
+        core_id = {"path": str(core_src), "commit": "a" * 40, "dirty": False}
+        bench_id = {"path": str(bench), "commit": "b" * 40, "dirty": False}
+
+        def fake_identity(path):
+            return core_id if Path(path).resolve() == core_src else bench_id
+
+        core_bin = root / "vole-cli"
+        core_bin.write_bytes(b"vole-v1")
+        driver_bin = root / "driver"
+        driver_bin.write_bytes(b"driver-v1")
+        origin_bin = root / "origin"
+        origin_bin.write_bytes(b"origin-v1")
+        ref_bin = root / "ref"
+        ref_bin.write_bytes(b"ref-v1")
+        core_build = root / "core-build.json"
+        driver_build = root / "driver-build.json"
+        origin_build = root / "origin-build.json"
+        ref_build = root / "ref-build.json"
+        image = "localhost/vole-benchmark/ubuntu:img"
+        router_image = "localhost/vole-benchmark/openwrt:img"
+        save(
+            core_build,
+            {
+                "kind": "openwrt-musl-vole-cli",
+                "source": core_id,
+                "image": image,
+                "binaryPath": str(core_bin),
+                "binarySHA256": sha256(core_bin),
+                "builderJoinedBeforeLoad": True,
+            },
+        )
+        save(
+            driver_build,
+            {
+                "source": core_id,
+                "executionDriver": "linux-vole",
+                "binaryPath": str(driver_bin),
+                "binarySHA256": sha256(driver_bin),
+                "sharedSources": shared_sources(
+                    FIXTURE_ROOT / "native_load_generator/src"
+                ),
+                "fixtureSources": source_files(FIXTURE_ROOT / "native_load_generator"),
+                "builderJoinedBeforeLoad": True,
+            },
+        )
+        save(
+            origin_build,
+            {
+                "binaryPath": str(origin_bin),
+                "binarySHA256": sha256(origin_bin),
+                "sources": source_files(FIXTURE_ROOT / "mac_full_origin"),
+                "builderJoinedBeforeLoad": True,
+            },
+        )
+        save(
+            ref_build,
+            {
+                "binaryPath": str(ref_bin),
+                "binarySHA256": sha256(ref_bin),
+                "builderJoinedBeforeLoad": True,
+            },
+        )
+        assets = root / "assets"
+        assets.mkdir()
+        (assets / "geoip.dat").write_bytes(b"geoip-v1")
+        (assets / "geosite.dat").write_bytes(b"geosite-v1")
+
+        window = self.plan["windows"][0]
+        bound = dict(window)
+        bound["identity"] = {"inputsSHA256": "c" * 64}
+        stage_a = acceptance_fixtures.closed_relative_stage(bound, 2)
+        stage_b = acceptance_fixtures.closed_relative_stage(bound, 10)
+        stage_path = root / "stage.json"
+        save(stage_path, stage_a)
+
+        calls = []
+
+        def fake_run_window(run_root, launch, profile, mode, **kwargs):
+            calls.append((launch.preflight_only, launch.stage))
+            if launch.preflight_only:
+                record = {
+                    "windowID": window["windowID"],
+                    "preflightOnly": True,
+                    "executionStatus": "PREFLIGHT_PASSED",
+                    "diagnosticCheck": {"passed": True},
+                }
+            else:
+                stage = launch.stage
+                record = {
+                    "windowID": window["windowID"],
+                    "preflightOnly": False,
+                    "executionStatus": "MEASURED",
+                    "acceptanceManifest": bound,
+                    "acceptance": {
+                        "accepted": True,
+                        "status": "PASS_RELATIVE" if stage else "PASS_DEFAULT",
+                        "windowID": window["windowID"],
+                        "scopeSHA256": scope_digest(bound),
+                        "stage": stage,
+                    },
+                }
+            save(launch.conclusions / (run_root.name + ".json"), record)
+            return record
+
+        common = [
+            "--platform",
+            "openwrt-25",
+            "--profile",
+            "direct",
+            "--mode",
+            "js",
+            "--source",
+            f"vole={core_src}",
+            "--image",
+            image,
+            "--router-image",
+            router_image,
+            "--assets",
+            str(assets),
+            "--revision",
+            "rev-1",
+            "--core-build",
+            str(core_build),
+            "--driver-build",
+            str(driver_build),
+            "--origin-build",
+            str(origin_build),
+            "--reference-build",
+            str(ref_build),
+        ]
+
+        with (
+            patch.object(matrix, "BENCHMARK_ROOT", bench),
+            patch.object(linux_compound, "BENCHMARK_ROOT", bench),
+            patch.object(linux_compound, "source_identity", side_effect=fake_identity),
+            patch.object(mac_full_runtime, "_run_root", side_effect=Path),
+            patch.object(linux_compound.ownership, "initialize"),
+            patch.object(linux_compound.ownership, "cleanup", return_value=[]),
+            patch.object(linux_compound, "run_window", side_effect=fake_run_window),
+            redirect_stdout(StringIO()),
+        ):
+
+            def launch(name, *, resume=None, stage=None):
+                argv = [*common, "--root", str(root / name)]
+                if resume is not None:
+                    argv += ["--resume", str(resume)]
+                if stage is not None:
+                    argv += ["--stage", str(stage)]
+                self.assertEqual(matrix.main(argv), 0)
+                return bench / "conclusions" / name / "checkpoint.json"
+
+            # Run 1 with stage A -> preflight + formal(stage A).
+            cp1 = launch("run1", stage=stage_path)
+            self.assertEqual(calls, [(True, None), (False, stage_a)])
+            state = json.loads(cp1.read_text())
+            self.assertEqual(
+                state["windows"][window["windowID"]]["stageSHA256"], digest(stage_a)
+            )
+
+            # Run 2 with identical stage A & GeoData -> skips both preflight and formal.
+            cp2 = launch("run2", resume=cp1, stage=stage_path)
+            self.assertEqual(len(calls), 2)
+
+            # Run 3 removes --stage -> must rerun formal, reuse preflight.
+            cp3 = launch("run3", resume=cp2)
+            self.assertEqual(calls[2:], [(False, None)])
+
+            # Run 4 switches to stage B -> must rerun formal, reuse preflight.
+            save(stage_path, stage_b)
+            cp4 = launch("run4", resume=cp3, stage=stage_path)
+            self.assertEqual(calls[3:], [(False, stage_b)])
+
+            # Mutating GeoData content while keeping --revision unchanged forces rerun.
+            (assets / "geoip.dat").write_bytes(b"geoip-v2")
+            cp5 = launch("run5", resume=cp4, stage=stage_path)
+            self.assertEqual(calls[4:], [(True, None), (False, stage_b)])
+
+            # Corrupted (empty) GeoData fails closed before reusing passes.
+            (assets / "geosite.dat").write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "geosite.dat and geoip.dat"):
+                launch("run6", resume=cp5, stage=stage_path)
+            self.assertEqual(len(calls), 6)
+
+            # Unsupported platforms reject --stage instead of silently ignoring it.
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                matrix.main(
+                    [
+                        "--platform",
+                        "macos",
+                        "--profile",
+                        "direct",
+                        "--mode",
+                        "js",
+                        "--stage",
+                        str(stage_path),
+                    ]
+                )

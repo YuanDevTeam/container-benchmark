@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import (
     core_vole_adapter,
+    device_window,
     linux_matrix_tcp,
     linux_reference_pair,
     mac_full_inputs,
@@ -27,7 +28,7 @@ from .linux_compound_guest import CLEANUP_REQUIREMENTS
 from .mac_container_peer import _process_cleanup
 from .mac_driver import _json as _bounded_json
 from .mac_driver import _save_private, verify_inputs
-from .mac_full_acceptance import assess_window
+from .mac_full_acceptance import assess_window, valid_stage_receipts
 from .mac_full_collect import (
     _linux_tun_verified,
     _origins,
@@ -57,6 +58,34 @@ from .paths import BENCHMARK_ROOT, FIXTURE_ROOT
 from .peer_binary_cache import source_files
 from .port_budget import validate_profile_ports
 from .pressure_catalog import catalogue
+
+
+def read_stage(path, window):
+    stage = _json(path)
+    if not valid_stage_receipts(window, stage):
+        raise ValueError("Linux --stage requires audited, closed window receipts")
+    return stage
+
+
+def report_stage_digest(report):
+    """A checkpoint may reuse only the stage actually audited for this run."""
+    assessment = report.get("acceptance") or {}
+    stage = assessment.get("stage")
+    if stage is None:
+        if assessment.get("status") == "PASS_RELATIVE":
+            raise ValueError("relative Linux acceptance has no candidate receipts")
+        return None
+    bound = report.get("acceptanceManifest") or {}
+    if (
+        report.get("preflightOnly") is not False
+        or (assessment.get("accepted") and report.get("executionStatus") != "MEASURED")
+        or report.get("windowID") != bound.get("windowID")
+        or assessment.get("windowID") != bound.get("windowID")
+        or not valid_stage_receipts(bound, stage)
+        or stage.get("scopeSHA256") != assessment.get("scopeSHA256")
+    ):
+        raise ValueError("candidate stage does not match the Linux report")
+    return digest(stage)
 
 
 def build_core(root, image, source):
@@ -837,6 +866,7 @@ def execute(args, plan, rows, options):
                 "supply frozen GeoData, Core, driver, origin and reference builds"
             )
         args.assets = args.assets.resolve(strict=True)
+        geo = device_window.geo_digests(args.assets)
         core, driver, origin = map(
             _json, (args.core_build, args.driver_build, args.origin_build)
         )
@@ -867,10 +897,12 @@ def execute(args, plan, rows, options):
         )
         if args.reference_build_record:
             _artifact(args.reference_build_record)
+        args.stage_digest = None
         if args.stage:
             if len(rows) != 1 or args.preflight_only:
                 parser.error("select one measured window for a production candidate")
-            args.stage = _json(args.stage)
+            args.stage = read_stage(args.stage, rows[0])
+            args.stage_digest = digest(args.stage)
         profiles = catalogue()
         args.peer_inventory = (
             macos_ne_proxy.artifact_inventory(args.peer_artifacts)
@@ -885,6 +917,7 @@ def execute(args, plan, rows, options):
             "image": args.image,
             "router": args.router_image,
             "revision": args.revision,
+            "geo": geo,
             "reference": (args.reference_build_record or {}).get("binarySHA256"),
         }
 
@@ -919,6 +952,8 @@ def execute(args, plan, rows, options):
                 raise ValueError("frozen sources changed between windows")
             launch = argparse.Namespace(**vars(args))
             launch.preflight_only = preflight
+            if preflight:
+                launch.stage = None
             selected = selected_core(w)
             if selected is hop_core:
                 launch.core_build = args.hop_core_build

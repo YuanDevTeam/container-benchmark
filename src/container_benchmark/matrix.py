@@ -55,6 +55,21 @@ def _load(path):
     return json.loads(path.read_text())
 
 
+STAGE_PLATFORMS = ("windows-uwp", "linux", "openwrt-25")
+
+
+def _report_stage_digest(platform, report):
+    if platform == "windows-uwp":
+        from .windows_uwp_compound import report_stage_digest
+
+        return report_stage_digest(report)
+    if platform in ("linux", "openwrt-25"):
+        from .linux_compound import report_stage_digest
+
+        return report_stage_digest(report)
+    return None
+
+
 def _checkpoint(args, plan):
     identity = {
         "policy": POLICY,
@@ -84,11 +99,10 @@ def _checkpoint(args, plan):
 
         if valid is not True or report.get("preflightOnly") != row["preflight"]:
             raise ValueError("resume requires independently passed evidence")
-        if args.platform == "windows-uwp":
-            from .windows_uwp_compound import report_stage_digest
-
-            if report_stage_digest(report) != row.get("stageSHA256"):
-                raise ValueError("checkpoint candidate stage differs from the report")
+        if args.platform in STAGE_PLATFORMS and _report_stage_digest(
+            args.platform, report
+        ) != row.get("stageSHA256"):
+            raise ValueError("checkpoint candidate stage differs from the report")
     return previous
 
 
@@ -162,6 +176,10 @@ def _apply_review(args, plan, state, bind):
             or original["inputs"] != current["inputs"]
             or review.get("coreCommit") != current["coreCommit"]
             or review.get("benchmarkCommit") != current["benchmarkCommit"]
+            or (
+                args.platform in STAGE_PLATFORMS
+                and row.get("stageSHA256") != getattr(args, "stage_digest", None)
+            )
         ):
             raise ValueError("impact review cannot change test inputs, peers or target")
         row["impactReview"] = {
@@ -188,12 +206,12 @@ def execute_queue(args, plan, rows, run, bind):
         print(f"{name} starting", flush=True)
         record, path = run(w, name, preflight)
         result = _result(record, path, w, preflight, binding)
-        if args.platform == "windows-uwp":
-            from .windows_uwp_compound import report_stage_digest
-
+        if args.platform in STAGE_PLATFORMS and not (
+            result["execution"] == "ERROR" and not result["passed"]
+        ):
             expected = None if preflight else getattr(args, "stage_digest", None)
-            if report_stage_digest(record) != expected:
-                raise ValueError("Windows report differs from the requested stage")
+            if _report_stage_digest(args.platform, record) != expected:
+                raise ValueError("report differs from the requested candidate stage")
             if expected is not None:
                 result["stageSHA256"] = expected
         if preflight:
@@ -228,7 +246,7 @@ def execute_queue(args, plan, rows, run, bind):
         if (
             passed.get("passed")
             and (
-                args.platform != "windows-uwp"
+                args.platform not in STAGE_PLATFORMS
                 or passed.get("stageSHA256") == getattr(args, "stage_digest", None)
             )
             and (
@@ -290,6 +308,8 @@ def main(argv=None):
         parser.error("only macOS has a weak-network scenario")
     plan = build_plan(packet_path=PLATFORMS[args.platform], weak_network=args.weak)
     rows = selected(plan, args)
+    if args.stage is not None and args.platform not in STAGE_PLATFORMS:
+        parser.error("--stage is supported only on linux, openwrt-25 and windows-uwp")
     if args.platform == "windows-uwp" and args.stage is not None:
         if (
             len(rows) != 1

@@ -264,12 +264,15 @@ def _verified_origin_build(record_path):
     return record, record_sha
 
 
-def _geo_digests(directory):
+def geo_digests(directory):
     root = Path(directory).resolve(strict=True)
-    return {
-        name: sha256((root / name).resolve(strict=True))
-        for name in ("geoip.dat", "geosite.dat")
-    }
+    hashes = {}
+    for name in ("geoip.dat", "geosite.dat"):
+        path = root / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
+            raise ValueError("complete non-lite geosite.dat and geoip.dat are required")
+        hashes[name] = sha256(path)
+    return hashes
 
 
 def _verified_publisher(entry):
@@ -422,7 +425,7 @@ def _macos_binding(options, *, weak, preflight_only=False):
         "originSHA256": sha256(origin),
         "appleContainerImage": parsed.apple_container_image,
         "revision": parsed.revision,
-        "geo": _geo_digests(parsed.assets),
+        "geo": geo_digests(parsed.assets),
         "referenceSHA256": reference_sha,
         "referenceRecordSHA256": reference_record_sha,
         "referenceImage": parsed.reference_image,
@@ -478,7 +481,7 @@ def _android_binding(options):
         "serial": parsed.serial,
         "lan": parsed.lan,
         "phone": parsed.phone,
-        "geo": _geo_digests(parsed.geodata),
+        "geo": geo_digests(parsed.geodata),
         "kernelManifestSHA256": sha256(parsed.kernel_manifest.resolve(strict=True))
         if parsed.kernel_manifest is not None
         else None,
@@ -531,7 +534,7 @@ def _windows_binding(options):
         "image": parsed.image,
         "revision": parsed.revision,
         "systemDNS": parsed.system_dns,
-        "geo": _geo_digests(parsed.geodata),
+        "geo": geo_digests(parsed.geodata),
         "kernelManifestSHA256": sha256(parsed.kernel_manifest.resolve(strict=True))
         if parsed.kernel_manifest is not None
         else None,

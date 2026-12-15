@@ -1,6 +1,6 @@
 # Vole / Mihomo TUN benchmark
 
-本仓库提供协议互通检查、1 Gbps MITM＋JS 综合矩阵和 macOS 弱网内存专项。普通矩阵在默认性能未达标时追加 Linux Mihomo 容量对照。 [验收与优化](docs/validation-strategy.md) · [历史结果](docs/benchmark.md)
+本仓库提供协议互通检查、1 Gbps MITM＋JS 综合矩阵和 macOS 弱网内存专项。普通矩阵在默认性能未达标时追加 Linux Mihomo 容量对照。 [验收与优化](docs/validation-strategy.md)
 
 ## MITM＋JS 综合压测
 
@@ -15,8 +15,6 @@
 | [Windows UWP](docs/windows-docker.md) | 签名 Provider 和 Session Host，经真实 WinRT VPN | 两个进程的工作集和峰值，分别记录 |
 
 Windows UWP 第 13 轮的 4 窗保留编号，标为平台不支持。macOS 另有同一目录的 [350 窗弱网内存专项](docs/mac-full-pressure.md#macos-弱网内存专项)。iOS 和 tvOS 暂不接入。下方历史结果保留各自的版本及验收口径。
-
-本次出口与复用改动已在 **OpenWrt 25** 完成定向实测。Windows x64 [双出口自动切换专项](fixtures/windows_egress/README.md#跨机实测结果)已完成独立 Ubuntu 对端验证，Wintun 6 项通过，签名 UWP 诊断包 10 项通过。无线主传输的两项快速重连只确认恢复。见 [Windows 交接计划](docs/2026-12-13-vole-egress-and-reuse.md)。[现有 UWP 矩阵](docs/windows-docker.md)使用固定出口，全量矩阵保持暂停。
 
 ## 运行入口
 

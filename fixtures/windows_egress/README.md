@@ -2,7 +2,7 @@
 
 `container_benchmark.windows_egress` 对已启动的 Wintun 或签名 UWP 会话发送少量 DIRECT 合成探测。宿主负责启动、停止、切换和复原。观察器只读取 Windows 状态并打开自己的测试连接，不改路由、网卡、VPN、DNS 或防火墙。**普通 `-Egress` 签名包启动 VPN 时会向 Windows 分配系统 DNS，即使业务只捕获一个目标。** 仅在专用隔离环境使用，管理通道和无关流量必须独立。
 
-本机无业务发包的绑定专项和[独立 Ubuntu 虚拟机跨机实测](#跨机实测结果)分开记账。默认保持有线 A 在线，控制 Wi-Fi B 优先级及可用性。仅在需要 Wi-Fi 主传输时可选手动拔插有线网卡。双断、195 账本和全量压测保持暂停。专项独立于 `matrix` 和 Linux 容量对照。
+本机无业务发包的绑定专项和[独立 Ubuntu 虚拟机自动切换](#独立-ubuntu-虚拟机与自动切换)分开记账。默认保持有线 A 在线，控制 Wi-Fi B 优先级及可用性；仅在需要 Wi-Fi 主传输时可选手动拔插有线网卡。专项独立于 `matrix` 和 Linux 容量对照。
 
 从 benchmark 根目录离线查看场景和检查合成证据。列举场景时状态为 `NOT RUN`，以下命令均不启动测试资源。
 
@@ -13,22 +13,6 @@ uv run --locked python -m container_benchmark.windows_egress --list
 .\tests\test_egress_observer.ps1
 .\tests\test_windows_binding.ps1
 ```
-
-## 跨机实测结果
-
-2026-12-14，Windows x64，IPv4 DIRECT，`--via` 独立 Ubuntu 虚拟机。A 为有线，B 为 Wi-Fi。每个后端在同一会话内完成三轮优先级反转。表中 A、B 主传输仅限 UWP，按签名 Provider 实际记录判定。
-
-| 场景 | Wintun | UWP 有线主传输 | UWP 无线主传输 |
-| --- | --- | --- | --- |
-| 三轮优先级 | PASS | PASS | 不单列 |
-| 断开再连接 Wi-Fi | PASS | PASS | PASS，一次重建 |
-| 禁用再启用 Wi-Fi | PASS | PASS | PASS，一次重建 |
-| 快速重连，分别等 1 秒和 3 秒 | 2 PASS | 2 PASS | 2 PASS，仅确认恢复 |
-| 仅有线启动后恢复 Wi-Fi | PASS | PASS | 不单列 |
-
-16 项共 52 个正式阶段，TCP、UDP 和 DNS 格式新流各 52 份回包均核实。原先保持有线在线的 12 项中，4 次快速重连均在离线期间观察到有线 TCP 和 UDP 回包。签名诊断包 `Vole.BindingProbe.Dev 1.0.0.3` 的 6 个有线主传输场景各自保持一个会话。
-
-其余 4 项初测时业务已走 B，WinRT 仍选择 A。按下文手动拔插后，四项均确认 WinRT 主传输为 B，再恢复有线、使 Wi-Fi 失效。常规断开和禁用后均自动重建一次，经有线收发，Wi-Fi 恢复后新流切回无线。快速重连时，1 秒场景保持原会话并重新批准，3 秒场景自动重建一次。两项快速测试均未在无线离线期间取得可归属的有线回包，只确认业务恢复。连续探测存在超时、暂停及无法归属的回复。实际默认网关转发、系统 DNS、发布包及其他地址族另验。
 
 ## 独立 Ubuntu 虚拟机与自动切换
 
@@ -217,7 +201,7 @@ uv run --locked python -m container_benchmark.windows_egress --backend uwp --top
 
 1. **双卡在线，三轮优先级切换。** 一次 `priority` 调用只覆盖一轮。先等 `prefer-a` 完成。观察器提示 `waitingFor: prefer-b` 时，由外部在隔离测试机调整系统优先级，使 B 的路由与接口合计 metric 严格低于 A。看到该阶段 `completed` 并收到下一次 `prefer-a` 提示后，恢复 A 严格优先。两卡全程保持在线、有地址和默认网关。每段均需新连接和有效回包。保持同次 VPN 启动，另用 `-2.json`、`-3.json` 重复两轮，核对轮间身份连续。
 2. **手动断开和恢复有线。** 仅在进入 `failover` 并收到明确拔线提示后，才在 `b-only` 阶段拔下 A。等 B 回包且阶段完成，收到明确插线提示后才插回 A 并恢复 A 优先。Wi-Fi 全程保持在线。不手动重启 Core 或重新连接 VPN。工具输出的等待状态本身不授权拔插。
-3. **后续场景。** 快速切换需要单独的事件时间线，当前逐段等待模式不覆盖瞬时变化。单卡启动需在启动前确认只有目标卡在线，分别测 A 和 B。单次 `single` 只确认当时的路径。暂停所有双断操作。
+3. **后续场景。** 快速切换需要单独的事件时间线，当前逐段等待模式不覆盖瞬时变化。单卡启动需在启动前确认只有目标卡在线，分别测 A 和 B。单次 `single` 只确认当时的路径。双断 `recovery` 单独安排。
 4. **收尾。** 使用原宿主停止 Wintun，UWP 执行 `vole-egress.exe stop` 并用 `vole-egress.exe status` 复核。等待本次进程、会话和对端退出，恢复原有接口优先级、自动跃点及链路状态，核对路由、DNS 和 Profile。失败和超时也要收尾。原始 JSON 包含接口、地址和进程标识，留在私有工作目录，只保留脱敏结论和必要收据。
 
 每阶段默认限时 60 秒，`--phase-timeout` 可设为 1–600 秒。需要人工配合时预留操作时间。每轮结束检查各阶段和最终 `status`，分别保留失败及未执行记录。
@@ -227,7 +211,7 @@ uv run --locked python -m container_benchmark.windows_egress --backend uwp --top
 | `single` | 保持现有网络 | 仅验证当前路径，不证明切换 |
 | `priority` | 两卡均在线，合计 metric 依次让 A、B、A 严格优先 | 新连接依次走 A、B、A。同会话保持 A 上的旧 TCP 可收发。加 `--fixed` 仅用于显式绑定 A 的对照 |
 | `failover` | A 优先，断开 A 且保持 B，再恢复 A 优先 | 旧 A 的 TCP 不再处于已建立状态，新连接经 B 后回到 A |
-| `recovery` | 暂停 | 包含两卡同时断开的阶段，不用于本轮单卡故障恢复 |
+| `recovery` | 单独安排 | 包含两卡同时断开的阶段，不用于单卡故障恢复 |
 
 ## 证据范围
 

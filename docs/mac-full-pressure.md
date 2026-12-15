@@ -4,7 +4,7 @@ Linux、macOS、Android、Windows UWP 和 OpenWrt 25 使用相同的协议目录
 
 ## 运行入口
 
-在 benchmark 根目录使用 `container-benchmark matrix`。离线查看目录不会启动任何测试资源。以下示例选择本轮被测平台。
+在 benchmark 根目录使用 `container-benchmark matrix`。离线查看目录不会启动任何测试资源。以下示例以 OpenWrt 25 平台为例。
 
 ```sh
 uv run --locked container-benchmark matrix --platform openwrt-25 --list

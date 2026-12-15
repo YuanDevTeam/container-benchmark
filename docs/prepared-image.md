@@ -1,6 +1,6 @@
 # 共享依赖镜像
 
-通用编译、原站、协议对端、互通及 Linux 客户端使用预装依赖的 Ubuntu LTS 镜像。仅 [OpenWrt 25 被测客户端](openwrt-25.md#冻结输入)使用基于官方 ARM64 rootfs 的专用镜像。通用依赖在制作 Ubuntu 镜像时安装，后续 `install_tools` 只检查镜像标记和已安装工具。
+通用编译、原站、协议对端、互通及 Linux 客户端使用预装依赖的 Ubuntu LTS 镜像。仅 [OpenWrt 25 被测客户端](openwrt.md#冻结输入)使用基于官方 ARM64 rootfs 的专用镜像。通用依赖在制作 Ubuntu 镜像时安装，后续 `install_tools` 只检查镜像标记和已安装工具。
 
 ## 准备与复用
 

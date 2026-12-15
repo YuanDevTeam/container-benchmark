@@ -8,7 +8,7 @@
 
 | 客户端 | 业务路径 | 内存指标 |
 | --- | --- | --- |
-| [OpenWrt 25](docs/openwrt-25.md) | Apple Container 内的隔离 LAN 经 OpenWrt 转发至 Core 自建 TUN | Core RSS、VmHWM、系统可用内存，仅记录 |
+| [OpenWrt 25](docs/openwrt.md) | Apple Container 内的隔离 LAN 经 OpenWrt 转发至 Core 自建 TUN | Core RSS、VmHWM、系统可用内存，仅记录 |
 | Linux | Ubuntu 容器内的隔离 LAN 经 Vole CLI 自建 TUN，动态探测出口 | Core RSS、VmHWM，仅记录 |
 | macOS | 签名测试 App、独立 Network Extension 和真实 utun | NE 生命周期 `phys_footprint` 峰值 ≤45 MiB |
 | Android | 真机测试 App 和独立 `:vpn` 进程的 VpnService TUN | VPN 进程 PSS、RSS，仅记录 |
@@ -27,7 +27,7 @@ uv run --locked container-benchmark matrix --help
 uv run --locked container-benchmark interop --list
 ```
 
-- `matrix` 先建立完整目录，再按 `--round`、`--group`、`--profile` 或 `--mode` 缩小范围。用 `--all-rounds` 选择全量，用 `--resume` 从已核对的断点继续。构建与运行时显式提供 Core 源码路径，按平台冻结镜像、产物和规则输入。 [负载与轮次](docs/mac-full-pressure.md) · [OpenWrt 准备](docs/openwrt-25.md)
+- `matrix` 先建立完整目录，再按 `--round`、`--group`、`--profile` 或 `--mode` 缩小范围。用 `--all-rounds` 选择全量，用 `--resume` 从已核对的断点继续。构建与运行时显式提供 Core 源码路径，按平台冻结镜像、产物和规则输入。 [负载与轮次](docs/mac-full-pressure.md) · [OpenWrt 准备](docs/openwrt.md)
 - `interop` 用 `--protocol`、`--backend` 选择功能用例。互通结果、正式压力结果和容量对照分别记账。
 
 ## 环境

@@ -6,7 +6,7 @@
 
 | 平台 | 发生器与路径 |
 | --- | --- |
-| OpenWrt 25 | [独立 LAN 命名空间](openwrt-25.md#网络路径与前检)中的发生器通过 veth 访问 Core 自建 TUN。原站控制与业务分开路由 |
+| OpenWrt 25 | [独立 LAN 命名空间](openwrt.md#网络路径与前检)中的发生器通过 veth 访问 Core 自建 TUN。原站控制与业务分开路由 |
 | Linux | 容器命名空间中的原生发生器经真实 raw-IP TUN 发送。Core、发生器和容量对照分别记录 PID 与实际业务量 |
 | macOS | 原生发生器绑定[签名测试宿主](../fixtures/macos_ne)的真实 utun，控制和外层连接保持原出口 |
 | Android | [测试 App](../fixtures/android_matrix) 内的发生器使用测试 UID 与 VPN Network，独立 `:vpn` 进程持有 VpnService TUN |

@@ -18,7 +18,7 @@
 - `/proc/sys/net/mptcp/enabled` 为 `1`。
 - 匹配签名的 Brutal 模块已加载，算法已注册且版本正确。默认拥塞算法为 BBR。
 
-[OpenWrt 25 被测容器](openwrt-25.md)同样使用上述 ARM64 来宾内核。分别记录 rootfs 发布版本与实际运行的内核和模块，禁止加载为其他固件内核编译的模块。
+[OpenWrt 25 被测容器](openwrt.md)同样使用上述 ARM64 来宾内核。分别记录 rootfs 发布版本与实际运行的内核和模块，禁止加载为其他固件内核编译的模块。
 
 基础设施使用 `SYS_MODULE` 加载受信任模块。MPTCP 连接须另外验证协商，Brutal 场景须另外验证业务 socket。内核前检只证明环境能力。
 

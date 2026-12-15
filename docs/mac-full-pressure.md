@@ -11,7 +11,7 @@ uv run --locked container-benchmark matrix --platform openwrt-25 --list
 uv run --locked container-benchmark matrix --help
 ```
 
-运行时显式指定 Vole 源码与工作目录。根据平台准备并核验 Core、发生器、原站、协议对端和规则文件的来源与摘要。真实客户端路径、构建身份与收据必须归属同一窗口。 [OpenWrt 25](openwrt-25.md) · [macOS 测试宿主](../fixtures/macos_ne/README.md) · [Windows 容器](windows-docker.md)
+运行时显式指定 Vole 源码与工作目录。根据平台准备并核验 Core、发生器、原站、协议对端和规则文件的来源与摘要。真实客户端路径、构建身份与收据必须归属同一窗口。 [OpenWrt 25](openwrt.md) · [macOS 测试宿主](../fixtures/macos_ne/README.md) · [Windows 容器](windows-docker.md)
 
 Windows 普通矩阵使用 `matrix --platform windows-uwp` 和[固定出口签名宿主](../fixtures/windows_uwp/README.md)。[Windows 自动路由与动态选卡](windows-docker.md#自动路由与动态选卡专项)覆盖 Wintun 及签名 UWP，需独立取证。现有 WSL 直连结果仅适用于固定出口。
 

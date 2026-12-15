@@ -1,4 +1,4 @@
-# OpenWrt 25 综合压测
+# OpenWrt 综合压测
 
 本适配器验证 Apple Container 内的 OpenWrt 25.12 ARM64 用户空间。Linux Mihomo 仅作容量参考，Linux 原站、DNS、协议对端和构建容器提供测试设施。
 

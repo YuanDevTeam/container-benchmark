@@ -4,7 +4,7 @@
 
 普通矩阵为 CN 和 OTHER 提供两个独立原站，CN 原站同时承载测试 DNS，PROXY 窗另启协议对端。DIRECT 窗核对客户端出口，PROXY 窗核对协议对端出口，DNS 始终检查实际直连来源。仅在需要容量对照时保留本窗原站与对端，切换到 Linux Mihomo 客户端。
 
-- Linux、macOS、Android 和 [OpenWrt 25](openwrt-25.md) 可使用 Apple Container 的自有 NAT 网络。Linux 和 OpenWrt 的 Vole CLI 均在客户端容器内自建 TUN，发生器在独立 LAN 命名空间中运行。OpenWrt 客户端使用独立路由器镜像。
+- Linux、macOS、Android 和 [OpenWrt 25](openwrt.md) 可使用 Apple Container 的自有 NAT 网络。Linux 和 OpenWrt 的 Vole CLI 均在客户端容器内自建 TUN，发生器在独立 LAN 命名空间中运行。OpenWrt 客户端使用独立路由器镜像。
 - Windows UWP 使用本地 Docker Desktop Linux 引擎。IPvlan 业务网与管理链路由 [Windows 适配器](windows-docker.md)管理。
 - 独立互通的客户端与服务端在同一自有容器网络中运行。控制文件由本次会话的工作目录传递，接收端按实际客户端容器地址核对来源。
 
